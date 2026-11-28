@@ -1,5 +1,6 @@
 #pragma once
 #include "desktop_timeline.h"
+#include "fullscreen_commands_transition.h"
 #include "fullscreen_title_transition.h"
 #include <windows.h>
 #include <memory>
@@ -23,6 +24,7 @@ class DesktopPlaybackSurface {
     HANDLE mounted_{};
     std::unique_ptr<DesktopTimeline> timeline_;
     std::shared_ptr<FullscreenTitleTransition> title_;
+    std::shared_ptr<FullscreenCommandsTransition> commands_;
 
 public:
     DesktopPlaybackSurface() = default;
@@ -40,7 +42,20 @@ public:
         }
         return title_;
     }
-    void cancelTitleTransition() noexcept { if (title_) title_->cancel(); }
+    std::shared_ptr<FullscreenCommandsTransition> fullscreenCommands(winrt::Microsoft::UI::WindowId owner,
+        winrt::Microsoft::UI::Xaml::FrameworkElement const& bar,
+        std::array<winrt::Microsoft::UI::Xaml::FrameworkElement,3> const& elements) {
+        if (target_ && !commands_) {
+            auto transition=std::make_shared<FullscreenCommandsTransition>();
+            transition->open(owner,target_.Root().as<winrt::Windows::UI::Composition::ContainerVisual>(),bar,elements);
+            commands_=std::move(transition);
+        }
+        return commands_;
+    }
+    void cancelFullscreenTransitions() noexcept {
+        if (title_) title_->cancel();
+        if (commands_) commands_->cancel();
+    }
     DesktopTimeline* timeline() const noexcept { return timeline_.get(); }
     // Submit the two endpoint layouts before AppWindow changes its presenter.
     // Ordinary clock and pointer changes are committed by CommitNeeded.
@@ -103,6 +118,7 @@ public:
     }
 
     void close() noexcept {
+        commands_.reset();
         title_.reset();
         timeline_.reset();
         if (target_) {
