@@ -1,0 +1,190 @@
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index d3fcd4f..9b1778c 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -233,9 +233,9 @@ void UpdateRects(vout_display_t *vd,
+ #if !VLC_WINSTORE_APP
+     if (likely(sys->event)) // internal rendering
+     {
+-        EventThreadUpdateSourceAndPlace(sys->event, source, &place);
++        EventThreadUpdateSourceAndPlace(sys->event, source, &place_cfg, &place);
+ 
+-        if (sys->hvideownd)
++        if (sys->hvideownd && !EventThreadFitHost(sys->event, false))
+             SetWindowPos(sys->hvideownd, 0,
+                 place.x, place.y, place.width, place.height,
+                 SWP_NOCOPYBITS | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+@@ -436,7 +436,8 @@ void CommonManage(vout_display_t *vd)
+              * For directdraw, it is still important to call UpdateRects
+              * on a move of the parent window, even if no resize occurred
+              */
+-            SetWindowPos(sys->hwnd, 0, 0, 0,
++            if (!EventThreadFitHost(sys->event, true))
++                SetWindowPos(sys->hwnd, 0, 0, 0,
+                          rect_parent.right - rect_parent.left,
+                          rect_parent.bottom - rect_parent.top,
+                          SWP_NOZORDER);
+@@ -685,7 +686,7 @@ int CommonControl(vout_display_t *vd, int query, va_list args)
+             .bottom = cfg->display.height,
+         };
+ 
+-        if (!cfg->is_fullscreen) {
++        if (!cfg->is_fullscreen && !EventThreadFitHost(sys->event, true)) {
+             AdjustWindowRect(&rect_window, EventThreadGetWindowStyle(sys->event), 0);
+             SetWindowPos(sys->hwnd, 0, 0, 0,
+                          rect_window.right - rect_window.left,
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 049b9d6..b05110f 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -87,6 +87,10 @@ struct event_thread_t
+     int i_window_style;
+     int x, y;
+     unsigned width, height;
++#ifdef MODULE_NAME_IS_direct3d11
++    UINT host_size_message;
++    vout_display_cfg_t place_cfg;
++#endif
+ 
+     /* */
+     vout_window_t *parent_window;
+@@ -444,11 +448,17 @@ void EventThreadUpdateWindowPosition( event_thread_t *p_event,
+ 
+ void EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+                                       const video_format_t *p_source,
++                                      const vout_display_cfg_t *p_cfg,
+                                       const vout_display_place_t *p_place )
+ {
+     vlc_mutex_lock( &p_event->lock );
+     p_event->source = *p_source;
+     p_event->place  = *p_place;
++#ifdef MODULE_NAME_IS_direct3d11
++    p_event->place_cfg = *p_cfg;
++#else
++    VLC_UNUSED(p_cfg);
++#endif
+     vlc_mutex_unlock( &p_event->lock );
+ }
+ 
+@@ -458,6 +468,19 @@ void EventThreadUseOverlay( event_thread_t *p_event, bool b_used )
+     p_event->use_overlay = b_used;
+     vlc_mutex_unlock( &p_event->lock );
+ }
++
++bool EventThreadFitHost(event_thread_t *event, bool synchronous)
++{
++#ifdef MODULE_NAME_IS_direct3d11
++    if (event && event->host_size_message &&
++        GetPropW(event->hwnd, L"MediaPlayer.VlcAcceptedHost.v1") == (HANDLE)(UINT_PTR)event->host_size_message)
++        return synchronous ? SendMessageW(event->hwnd, event->host_size_message, 0, 0) != 0
++                           : PostMessageW(event->hwnd, event->host_size_message, 0, 0) != 0;
++#else
++    VLC_UNUSED(event); VLC_UNUSED(synchronous);
++#endif
++    return false;
++}
+ bool EventThreadGetAndResetHasMoved( event_thread_t *p_event )
+ {
+     return atomic_exchange(&p_event->has_moved, false);
+@@ -485,7 +508,13 @@ event_thread_t *EventThreadCreate( vout_display_t *vd)
+     p_event->button_pressed = 0;
+     p_event->psz_title = NULL;
+     p_event->source = vd->source;
++#ifdef MODULE_NAME_IS_direct3d11
++    p_event->place_cfg = *vd->cfg;
++    p_event->host_size_message = GetEnvironmentVariableW(L"MEDIA_PLAYER_VLC_ACCEPTED_SIZE_EVENT", NULL, 0)
++        ? RegisterWindowMessageW(L"MediaPlayer.VlcAcceptedHost.v1") : 0;
++#endif
+     p_event->hwnd = NULL;
++    p_event->hvideownd = NULL;
+     atomic_init(&p_event->has_moved, false);
+     vout_display_PlacePicture(&p_event->place, &vd->source, vd->cfg, false);
+ 
+@@ -814,6 +843,10 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+     }
+ 
+     bool b_isProjected  = (vd->fmt.projection_mode != PROJECTION_MODE_RECTANGULAR);
++#ifdef MODULE_NAME_IS_direct3d11
++    if (p_event->host_size_message && p_event->hparent && !b_isProjected)
++        SetPropW(p_event->hwnd, L"MediaPlayer.VlcAcceptedHost.v1", (HANDLE)(UINT_PTR)p_event->host_size_message);
++#endif
+     InitGestures( p_event->hwnd, &p_event->p_gesture, b_isProjected );
+ 
+     p_event->p_sensors = HookWindowsSensors(vd, p_event->hwnd);
+@@ -878,6 +911,9 @@ static void Win32VoutCloseWindow( event_thread_t *p_event )
+     vout_display_t *vd = p_event->vd;
+     msg_Dbg( vd, "Win32VoutCloseWindow" );
+ 
++#ifdef MODULE_NAME_IS_direct3d11
++    RemovePropW(p_event->hwnd, L"MediaPlayer.VlcAcceptedHost.v1");
++#endif
+     #if defined(MODULE_NAME_IS_direct3d9) || defined(MODULE_NAME_IS_direct3d11)
+     DestroyWindow( p_event->hvideownd );
+     #endif
+@@ -916,6 +952,40 @@ static void Win32VoutCloseWindow( event_thread_t *p_event )
+  * Nonqueued Messages are those that Windows will send directly to this
+  * procedure (like WM_DESTROY, WM_WINDOWPOSCHANGED...)
+  *****************************************************************************/
++#ifdef MODULE_NAME_IS_direct3d11
++/* Run on the thread that owns both windows. Windows does not support a
++ * single DeferWindowPos transaction for a parent and its child. Re-read the
++ * host here so a queued request can never restore an obsolete size. */
++static bool FitAcceptedHost(event_thread_t *event)
++{
++    RECT host, main, picture;
++    if (!event->hparent || !event->hvideownd || GetParent(event->hwnd) != event->hparent ||
++        GetParent(event->hvideownd) != event->hwnd || !GetClientRect(event->hparent, &host) ||
++        !GetClientRect(event->hwnd, &main) || !GetWindowRect(event->hvideownd, &picture) ||
++        IsRectEmpty(&host))
++        return false;
++    vlc_mutex_lock(&event->lock);
++    video_format_t source = event->source;
++    vout_display_cfg_t cfg = event->place_cfg;
++    vlc_mutex_unlock(&event->lock);
++    if (!source.i_visible_width || !source.i_visible_height)
++        return false;
++    cfg.display.width = host.right;
++    cfg.display.height = host.bottom;
++    vout_display_place_t place;
++    vout_display_PlacePicture(&place, &source, &cfg, false);
++    if (!place.width || !place.height)
++        return false;
++    MapWindowPoints(NULL, event->hwnd, (POINT *)&picture, 2);
++    const UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
++    if (!EqualRect(&host, &main) && !SetWindowPos(event->hwnd, NULL, 0, 0,
++                                                   host.right, host.bottom, flags))
++        return false;
++    RECT fitted = { place.x, place.y, place.x + (LONG)place.width, place.y + (LONG)place.height };
++    return EqualRect(&picture, &fitted) || SetWindowPos(event->hvideownd, NULL,
++           place.x, place.y, place.width, place.height, flags | SWP_NOCOPYBITS);
++}
++#endif
+ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+                                          WPARAM wParam, LPARAM lParam )
+ {
+@@ -940,6 +1010,10 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+         }
+     }
+     vout_display_t *vd = p_event->vd;
++#ifdef MODULE_NAME_IS_direct3d11
++    if (p_event->host_size_message && message == p_event->host_size_message && hwnd == p_event->hwnd)
++        return FitAcceptedHost(p_event);
++#endif
+ 
+ #if 0
+     if( message == WM_SETCURSOR )
+diff --git a/modules/video_output/win32/events.h b/modules/video_output/win32/events.h
+index 635f75c..fcf962d 100644
+--- a/modules/video_output/win32/events.h
++++ b/modules/video_output/win32/events.h
+@@ -55,8 +55,10 @@ void            EventThreadUpdateTitle( event_thread_t *, const char *psz_fallba
+ int             EventThreadGetWindowStyle( event_thread_t * );
+ void            EventThreadUpdateWindowPosition( event_thread_t *, bool *pb_moved, bool *pb_resized,
+                                                  int x, int y, unsigned w, unsigned h );
++bool            EventThreadFitHost( event_thread_t *, bool synchronous );
+ void            EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+                                                  const video_format_t *p_source,
++                                                 const vout_display_cfg_t *p_cfg,
+                                                  const vout_display_place_t *p_place );
+ void            EventThreadUseOverlay( event_thread_t *, bool b_used );
+ bool            EventThreadGetAndResetHasMoved( event_thread_t * );

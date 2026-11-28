@@ -1,0 +1,178 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index b86a349..a0223ba 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2973,7 +2973,7 @@ HRESULT CDX11VideoProcessor::RenderFrame(int field, REFERENCE_TIME frameStartTim
+ 		if (m_iRotation == 90 || m_iRotation == 270) std::swap(displayW, displayH);
+ 		const bool standardOutput = (field || m_pFilter->m_bValidBuffer) && !m_bExclusiveScreen &&
+ 			(m_SwapChainFmt == DXGI_FORMAT_B8G8R8A8_UNORM || m_SwapChainFmt == DXGI_FORMAT_R10G10B10A2_UNORM) &&
+-			m_srcRect.left == 0 && m_srcRect.top == 0 && !m_renderRect.IsRectEmpty();
++			FullSourceAperture() && !m_renderRect.IsRectEmpty();
+ 		composition = m_composition.target(m_hWnd, standardOutput, displayW, displayH,
+ 			m_windowRect, m_videoRect, m_pDXGIFactory2, m_pDevice, m_SwapChainFmt);
+ 	}
+diff --git a/Source/VideoProcessor.h b/Source/VideoProcessor.h
+index 08192b4..7ebd5d4 100644
+--- a/Source/VideoProcessor.h
++++ b/Source/VideoProcessor.h
+@@ -239,6 +239,17 @@ public:
+ 	ColorFormat_t GetColorFormat() const { return m_srcParams.cformat; }
+ 
+ 	void GetSourceRect(CRect& sourceRect) const { sourceRect = m_srcRect; }
++	bool FullSourceAperture() const {
++		return m_srcWidth && m_srcHeight && m_srcRect.left == 0 && m_srcRect.top == 0 &&
++			m_srcRect.right == static_cast<LONG>(m_srcWidth) && m_srcRect.bottom == static_cast<LONG>(m_srcHeight);
++	}
++	DWORD NaturalDisplaySize() const {
++		if (!FullSourceAperture()) return 0;
++		LONG w = m_srcRectWidth, h = m_srcRectHeight;
++		if (m_srcAnamorphic && m_srcAspectRatioY > 0) w = MulDiv(h, m_srcAspectRatioX, m_srcAspectRatioY);
++		if (m_iRotation == 90 || m_iRotation == 270) std::swap(w, h);
++		return (w > 0 && w <= 16384 && h > 0 && h <= 16384) ? (DWORD(w) << 16) | DWORD(h) : 0;
++	}
+ 	void GetVideoRect(CRect& videoRect) const { videoRect = m_videoRect; }
+ 	virtual void SetVideoRect(const CRect& videoRect) = 0;
+ 	virtual HRESULT SetWindowRect(const CRect& windowRect) = 0;
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index ac9b8ba..c1ecbef 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -386,7 +386,8 @@ void CMpcVideoRenderer::NewSegment(REFERENCE_TIME startTime, double rate)
+ HRESULT CMpcVideoRenderer::EndOfStream()
+ {
+ 	const auto hr = __super::EndOfStream();
+-	if (auto clock = m_pictureClock.get(); clock && IsEndOfStream() && !m_pMediaSample)
++	CAutoLock sampleLock(&m_RendererLock);
++	if (auto clock = m_pictureClock.get(); SUCCEEDED(hr) && clock && IsEndOfStream() && !m_pMediaSample)
+ 		InterlockedExchange(&clock->atEnd, 1);
+ 	return hr;
+ }
+@@ -541,6 +542,8 @@ HRESULT CMpcVideoRenderer::SetMediaType(const CMediaType *pmt)
+ 
+ 	m_videoSize = framesizeNew;
+ 	m_videoAspectRatio = aspectNew;
++	if (m_hWndWindow) RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
++	ScheduleFittedAspect();
+ 
+ 	return S_OK;
+ }
+@@ -576,8 +579,7 @@ bool CMpcVideoRenderer::SampleTime(IMediaSample* sample, REFERENCE_TIME& pts) co
+ {
+ 	REFERENCE_TIME first{}, last{};
+ 	if (!sample || FAILED(sample->GetTime(&first, &last))) return false;
+-	pts = m_rtStartTime + static_cast<REFERENCE_TIME>(std::llround(first * m_pictureRate));
+-	return true;
++	return media::mpc_picture::scaledPictureTime(first, m_pictureRate, m_rtStartTime, pts);
+ }
+ 
+ void CMpcVideoRenderer::ConfirmPausedPicture(IMediaSample* sample, HRESULT rendered)
+@@ -1011,9 +1013,12 @@ static UINT FittedAspectMessage()
+ void CMpcVideoRenderer::ScheduleFittedAspect()
+ {
+ 	if (m_pictureClock.get() && m_hWndWindow) {
++		RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++		if (m_aspectMessagePending.exchange(true)) return;
+ 		const UINT id = FittedAspectMessage();
+ 		if (!id || !PostMessageW(m_hWndWindow, id, 0, 0)) {
+-			RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++			m_aspectMessagePending.store(false);
++			RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
+ 		}
+ 	}
+ }
+@@ -1026,19 +1031,19 @@ void CMpcVideoRenderer::PublishFittedAspect()
+ 	CAutoLock lock(&m_RendererLock);
+ 	if (!m_VideoProcessor) {
+ 		RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++		RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
+ 		return;
+ 	}
+ 	LONG ax = 0, ay = 0;
+ 	m_VideoProcessor->GetAspectRatio(ax, ay);
+ 	RECT client = {}, frame = {}, pane = {};
+-	CRect aperture;
+-	m_VideoProcessor->GetSourceRect(aperture);
++	const DWORD natural = m_VideoProcessor->NaturalDisplaySize();
+ 	const HWND root = GetAncestor(m_hWndWindow, GA_ROOT);
+ 	if (ax > 0 && ax <= 65535 && ay > 0 && ay <= 65535 &&
+ 		::GetClientRect(m_hWndWindow, &client) && ::GetClientRect(root, &frame) &&
+ 		client.right > 0 && client.bottom > 0 && EqualRect(&client, &frame) &&
+ 		::GetClientRect(GetParent(m_hWndWindow), &pane) && EqualRect(&client, &pane) &&
+-		aperture.left == 0 && aperture.top == 0 && !aperture.IsRectEmpty()) {
++		natural) {
+ 		POINT origin{};
+ 		SetLastError(ERROR_SUCCESS);
+ 		const bool mapped = MapWindowPoints(m_hWndWindow, root, &origin, 1) != 0 || GetLastError() == ERROR_SUCCESS;
+@@ -1051,10 +1056,15 @@ void CMpcVideoRenderer::PublishFittedAspect()
+ 			abs(m_videoRect.left - (w - width) / 2) <= 1 && abs(m_videoRect.top - (h - height) / 2) <= 1) {
+ 			const DWORD ratio = DWORD(WORD(ax)) | (DWORD(WORD(ay)) << 16);
+ 			if (SetPropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty,
+-				reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ratio)))) return;
++				reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ratio)))) {
++				SetPropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty,
++					reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(natural)));
++				return;
++			}
+ 		}
+ 	}
+ 	RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++	RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
+ }
+ 
+ STDMETHODIMP CMpcVideoRenderer::SetDestinationPosition(long Left, long Top, long Width, long Height)
+@@ -1996,28 +2006,34 @@ void CMpcVideoRenderer::DoAfterChangingDevice()
+ 
+ #include "video-track-query.h"
+ 
++bool CMpcVideoRenderer::TrackQueryAvailable(HWND hwnd)
++{
++	CAutoLock graphLock(&m_InterfaceLock);
++	CAutoLock sampleLock(&m_RendererLock);
++	return hwnd == m_hWndWindow && m_State != State_Stopped && !m_bFlushing &&
++		m_pInputPin && m_pInputPin->IsConnected();
++}
++
+ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+ {
+ 	// MPC updates the destination and the source HWND separately. Read the
+ 	// completed layout once on the renderer window thread after both settle.
+ 	if (const UINT fit = FittedAspectMessage(); fit) {
+ 		if (uMsg == fit) {
+-			if (m_pictureClock.get() && hwnd == m_hWndWindow && !SetTimer(hwnd, fit, 32, nullptr))
+-				RemovePropW(hwnd, media::mpc_picture::fittedAspectProperty);
+-			return 0;
+-		}
+-		if (uMsg == WM_TIMER && wParam == fit) {
+-			KillTimer(hwnd, fit);
++			m_aspectMessagePending.store(false);
+ 			if (hwnd == m_hWndWindow) PublishFittedAspect();
+ 			return 0;
+ 		}
++		if (uMsg == WM_SIZE && hwnd == m_hWndWindow) ScheduleFittedAspect();
+ 		if (uMsg == WM_NCDESTROY) {
+-			KillTimer(hwnd, fit);
++			m_aspectMessagePending.store(false);
+ 			RemovePropW(hwnd, media::mpc_picture::fittedAspectProperty);
++			RemovePropW(hwnd, media::mpc_picture::naturalSizeProperty);
+ 		}
+ 	}
+ 	if (const UINT query=media::mpc_tracks::queryMessage(); query && uMsg==query)
+-		return ReplyWithVideoTracks(*this,hwnd,reinterpret_cast<HWND>(wParam),static_cast<DWORD>(lParam));
++		return ReplyWithVideoTracks(*this,hwnd,reinterpret_cast<HWND>(wParam),static_cast<DWORD>(lParam),
++			[this, hwnd] { return TrackQueryAvailable(hwnd); });
+ 	if (m_hWndDrain && !InSendMessage() && !m_bExclusiveScreen) {
+ 		switch (uMsg) {
+ 			case WM_CHAR:
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+index 3bf8346..65efb49 100644
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -219,6 +219,8 @@ public:
+ 	STDMETHODIMP SetDestinationPosition(long Left, long Top, long Width, long Height);
+ 	void PublishFittedAspect();
+ 	void ScheduleFittedAspect();
++	std::atomic_bool m_aspectMessagePending{false};
++	bool TrackQueryAvailable(HWND hwnd);
+ 	STDMETHODIMP GetDestinationPosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultDestinationPosition(void) { return E_NOTIMPL; }
+ 	STDMETHODIMP GetVideoSize(long *pWidth, long *pHeight);

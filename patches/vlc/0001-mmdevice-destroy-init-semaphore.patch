@@ -1,0 +1,18 @@
+--- a/modules/audio_output/mmdevice.c
++++ b/modules/audio_output/mmdevice.c
+@@ -1372,6 +1372,7 @@
+ 
+ error:
+     free(audio_device);
++    vlc_sem_destroy(&sys->init_passed);
+     DeleteCriticalSection(&sys->lock);
+     free(sys);
+     return VLC_EGENERIC;
+@@ -1393,6 +1394,7 @@
+         free(previous);
+ 
+     vlc_join(sys->thread, NULL);
++    vlc_sem_destroy(&sys->init_passed);
+     DeleteCriticalSection(&sys->lock);
+ 
+     free(sys);

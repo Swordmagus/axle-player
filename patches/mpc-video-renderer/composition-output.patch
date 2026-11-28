@@ -1,0 +1,162 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index aca692e..b86a349 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -786,6 +786,8 @@ void CDX11VideoProcessor::ReleaseDevice()
+ 
+ void CDX11VideoProcessor::ReleaseSwapChain()
+ {
++	m_composition.detach();
++	m_compositionHdr10 = {};
+ 	if (m_pDXGISwapChain1) {
+ 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
+ 	}
+@@ -2949,6 +2951,11 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ }
+ 
+ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
++{
++	return RenderFrame(field, frameStartTime, true);
++}
++
++HRESULT CDX11VideoProcessor::RenderFrame(int field, REFERENCE_TIME frameStartTime, bool allowComposition)
+ {
+ 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
+ 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
+@@ -2957,8 +2964,26 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		m_FieldDrawn = field;
+ 	}
+ 
++	const bool owned = allowComposition && m_pFilter->m_pictureClock.get() != nullptr;
++	IDXGISwapChain1* composition = nullptr;
++	if (owned) {
++		LONG displayW = m_srcRectWidth, displayH = m_srcRectHeight;
++		if (m_srcAnamorphic && m_srcAspectRatioY > 0)
++			displayW = MulDiv(displayH, m_srcAspectRatioX, m_srcAspectRatioY);
++		if (m_iRotation == 90 || m_iRotation == 270) std::swap(displayW, displayH);
++		const bool standardOutput = (field || m_pFilter->m_bValidBuffer) && !m_bExclusiveScreen &&
++			(m_SwapChainFmt == DXGI_FORMAT_B8G8R8A8_UNORM || m_SwapChainFmt == DXGI_FORMAT_R10G10B10A2_UNORM) &&
++			m_srcRect.left == 0 && m_srcRect.top == 0 && !m_renderRect.IsRectEmpty();
++		composition = m_composition.target(m_hWnd, standardOutput, displayW, displayH,
++			m_windowRect, m_videoRect, m_pDXGIFactory2, m_pDevice, m_SwapChainFmt);
++	}
+ 	CComPtr<ID3D11Texture2D> pBackBuffer;
+-	HRESULT hr = m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
++	HRESULT hr = composition ? composition->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer)) : E_FAIL;
++	if (!composition || FAILED(hr)) {
++		if (composition) m_composition.block();
++		composition = nullptr;
++		hr = m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
++	}
+ 	if (FAILED(hr)) {
+ 		DLog(L"CDX11VideoProcessor::Render() : GetBuffer() failed with error {}", HR2Str(hr));
+ 		return hr;
+@@ -3012,7 +3037,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 					if (!m_bVPUseRTXVideoHDR) {
+ 						if (m_hdr10.bValid) {
+ 							if (m_bHdrPassthrough) {
+-								hr = m_pDXGISwapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(DXGI_HDR_METADATA_HDR10), &m_hdr10.hdr10);
++								hr = m_compositionHdr10.set(m_pDXGISwapChain4.p, m_hdr10.hdr10);
+ 								DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : SetHDRMetaData(hdr) failed with error {}", HR2Str(hr));
+ 							}
+ 
+@@ -3020,7 +3045,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 							UpdateStatsStatic();
+ 						} else if (m_lastHdr10.bValid) {
+ 							if (m_bHdrPassthrough) {
+-								hr = m_pDXGISwapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(DXGI_HDR_METADATA_HDR10), &m_lastHdr10.hdr10);
++								hr = m_compositionHdr10.set(m_pDXGISwapChain4.p, m_lastHdr10.hdr10);
+ 								DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : SetHDRMetaData(lastHdr) failed with error {}", HR2Str(hr));
+ 							}
+ 						} else {
+@@ -3044,7 +3069,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 							}
+ 
+ 							if (m_bHdrPassthrough) {
+-								hr = m_pDXGISwapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(DXGI_HDR_METADATA_HDR10), &m_lastHdr10.hdr10);
++								hr = m_compositionHdr10.set(m_pDXGISwapChain4.p, m_lastHdr10.hdr10);
+ 								DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : SetHDRMetaData(Display P3 standard) failed with error {}", HR2Str(hr));
+ 							}
+ 
+@@ -3056,7 +3081,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		} else if (m_currentSwapChainColorSpace == colorSpace && m_hdr10.bValid) {
+ 			if (memcmp(&m_hdr10.hdr10, &m_lastHdr10.hdr10, sizeof(m_hdr10.hdr10)) != 0) {
+ 				if (m_bHdrPassthrough) {
+-					hr = m_pDXGISwapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(DXGI_HDR_METADATA_HDR10), &m_hdr10.hdr10);
++					hr = m_compositionHdr10.set(m_pDXGISwapChain4.p, m_hdr10.hdr10);
+ 					DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : SetHDRMetaData(hdr) failed with error {}", HR2Str(hr));
+ 				}
+ 
+@@ -3078,9 +3103,17 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		}
+ 	}
+ 
++	const bool expectsPq = m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping) &&
++		(SourceIsHDR() || m_bVPUseRTXVideoHDR);
++	if (composition && !m_composition.setColor(m_currentSwapChainColorSpace, expectsPq, m_compositionHdr10)) {
++		pBackBuffer.Release();
++		m_composition.block();
++		return RenderFrame(0, frameStartTime, false);
++	}
+ 	if (!m_renderRect.IsRectEmpty()) {
+ 		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
+ 	}
++	const bool drewPicture = hr == S_OK && !m_renderRect.IsRectEmpty();
+ 
+ 	if (!m_pPSHalfOUtoInterlace) {
+ 		DrawSubtitles(pBackBuffer);
+@@ -3151,8 +3184,23 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	}
+ 
+ 	g_bPresent = true;
+-	hr = m_pDXGISwapChain1->Present(1, 0);
++	if (composition) {
++		DXGI_PRESENT_PARAMETERS params{};
++		hr = drewPicture ? composition->Present1(1, 0, &params) : E_FAIL;
++	} else {
++		hr = m_pDXGISwapChain1->Present(1, 0);
++	}
+ 	g_bPresent = false;
++	if (composition) {
++		if (hr == S_OK) m_composition.publish();
++		else if (FAILED(hr)) {
++			pBackBuffer.Release();
++			m_composition.block();
++			// The current sample may be paused. Paint the same sample once on
++			// the native target immediately while composition is suspended.
++			return RenderFrame(0, frameStartTime, false);
++		}
++	}
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+ 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
+@@ -3166,6 +3214,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 
+ HRESULT CDX11VideoProcessor::FillBlack()
+ {
++	m_composition.withdraw();
+ 	CheckPointer(m_pDXGISwapChain1, E_ABORT);
+ 
+ 	CComPtr<ID3D11Texture2D> pBackBuffer;
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index 6f15817..d4ee514 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -32,6 +32,7 @@
+ #include "D3DUtil/D3D11Geometry.h"
+ #include "VideoProcessor.h"
+ #include "SubPic/DX11SubPic.h"
++#include "composition-output.h"
+ 
+ #include <atomic>
+ 
+@@ -172,6 +173,9 @@ private:
+ 
+ 	CComPtr<IDXGIFactory2>   m_pDXGIFactory2;
+ 	CComPtr<IDXGISwapChain1> m_pDXGISwapChain1;
++	MpcCompositionOutput m_composition;
++	MpcNativeHdr10 m_compositionHdr10;
++	HRESULT RenderFrame(int field, REFERENCE_TIME frameStartTime, bool allowComposition);
+ 	CComPtr<IDXGISwapChain4> m_pDXGISwapChain4;
+ 	CComPtr<IDXGIOutput>    m_pDXGIOutput;
+ 	DXGI_COLOR_SPACE_TYPE m_currentSwapChainColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;

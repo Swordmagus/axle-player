@@ -1,0 +1,15 @@
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -1857,8 +1857,12 @@
+ 	}
+ }
+ 
++#include "video-track-query.h"
++
+ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+ {
++	if (const UINT query=media::mpc_tracks::queryMessage(); query && uMsg==query)
++		return ReplyWithVideoTracks(*this,hwnd,reinterpret_cast<HWND>(wParam),static_cast<DWORD>(lParam));
+ 	if (m_hWndDrain && !InSendMessage() && !m_bExclusiveScreen) {
+ 		switch (uMsg) {
+ 			case WM_CHAR:

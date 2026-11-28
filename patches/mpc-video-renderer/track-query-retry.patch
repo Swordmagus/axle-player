@@ -1,0 +1,71 @@
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 5ee62e1..f009b10 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -2007,13 +2007,14 @@ void CMpcVideoRenderer::DoAfterChangingDevice()
+ 
+ #include "video-track-query.h"
+ 
+-bool CMpcVideoRenderer::TrackQueryAvailable(HWND hwnd)
++HRESULT CMpcVideoRenderer::TrackQueryState(HWND hwnd)
+ {
+ 	CAutoTryLock graphLock(&m_InterfaceLock);
+-	if (!graphLock) return false;
++	if (!graphLock) return E_PENDING;
+ 	CAutoTryLock sampleLock(&m_RendererLock);
+-	return sampleLock && hwnd == m_hWndWindow && m_State != State_Stopped && !m_bFlushing &&
+-		m_pInputPin && m_pInputPin->IsConnected();
++	if (!sampleLock) return E_PENDING;
++	return hwnd == m_hWndWindow && m_State != State_Stopped && !m_bFlushing &&
++		m_pInputPin && m_pInputPin->IsConnected() ? S_OK : S_FALSE;
+ }
+ 
+ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+@@ -2033,9 +2034,22 @@ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam,
+ 			RemovePropW(hwnd, media::mpc_picture::naturalSizeProperty);
+ 		}
+ 	}
+-	if (const UINT query=media::mpc_tracks::queryMessage(); query && uMsg==query)
+-		return ReplyWithVideoTracks(*this,hwnd,reinterpret_cast<HWND>(wParam),static_cast<DWORD>(lParam),
+-			[this, hwnd] { return TrackQueryAvailable(hwnd); });
++	if (const UINT query=media::mpc_tracks::queryMessage(); query) {
++		if (uMsg==query || (uMsg==WM_TIMER && wParam==query)) {
++			if (uMsg==query) {
++				const auto controller=reinterpret_cast<HWND>(wParam);
++				const auto serial=static_cast<DWORD>(lParam);
++				if (!IsTrackQueryCaller(hwnd,controller,serial)) return 0;
++				m_trackQuery.start(hwnd,query,controller,serial);
++			}
++			m_trackQuery.run(hwnd,query,[&](HWND controller,DWORD serial,bool finalAttempt) {
++				return ReplyWithVideoTracks(*this,hwnd,controller,serial,finalAttempt,
++					[this, hwnd] { return TrackQueryState(hwnd); });
++			});
++			return 0;
++		}
++		if (uMsg==WM_NCDESTROY) m_trackQuery.cancel(hwnd,query);
++	}
+ 	if (m_hWndDrain && !InSendMessage() && !m_bExclusiveScreen) {
+ 		switch (uMsg) {
+ 			case WM_CHAR:
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+index 7bb0e10..831be59 100644
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -26,6 +26,7 @@
+ #include "renbase2.h"
+ #include "mpc_picture_clock.h"
+ #include "fitted-aspect-dispatch.h"
++#include "track-query-dispatch.h"
+ #include "IVideoRenderer.h"
+ #include "DX9VideoProcessor.h"
+ #include "DX11VideoProcessor.h"
+@@ -221,7 +222,8 @@ public:
+ 	bool TryPublishFittedAspect();
+ 	void ScheduleFittedAspect();
+ 	FittedAspectDispatch m_aspectDispatch;
+-	bool TrackQueryAvailable(HWND hwnd);
++	TrackQueryDispatch m_trackQuery;
++	HRESULT TrackQueryState(HWND hwnd);
+ 	STDMETHODIMP GetDestinationPosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultDestinationPosition(void) { return E_NOTIMPL; }
+ 	STDMETHODIMP GetVideoSize(long *pWidth, long *pHeight);

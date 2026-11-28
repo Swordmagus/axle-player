@@ -1,0 +1,117 @@
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index f902ae0..30798f1 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -159,6 +159,8 @@ struct vout_display_sys_t
+ 
+     ID3D11RenderTargetView   *d3drenderTargetView;
+     ID3D11DepthStencilView   *d3ddepthStencilView;
++    bool                     frame_ready;
++    bool                     check_first_fit;
+ 
+     ID3D11InputLayout         *pVertexLayout;
+     ID3D11VertexShader        *flatVSShader;
+@@ -344,6 +346,7 @@ static int Open(vlc_object_t *object)
+     }
+ 
+ #if !VLC_WINSTORE_APP
++    sys->check_first_fit = !external_device;
+     if (!external_device)
+         EventThreadUpdateTitle(vd->sys->sys.event, VOUT_TITLE " (Direct3D11 output)");
+ #endif
+@@ -670,7 +673,10 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+         }
+     }
+ 
+-    if (dsc.Width == window_width && dsc.Height == window_height)
++    /* A hidden/minimized viewport may temporarily have no drawable extent. */
++    if (!window_width || !window_height)
++        return S_FALSE;
++    if (sys->d3ddepthStencilView && dsc.Width == window_width && dsc.Height == window_height)
+         return S_OK; /* nothing changed */
+ 
+     if (sys->d3drenderTargetView) {
+@@ -896,7 +902,8 @@ static void UpdateSize(vout_display_t *vd)
+     msg_Dbg(vd, "Detected size change %dx%d", RECTWidth(sys->sys.rect_dest_clipped),
+             RECTHeight(sys->sys.rect_dest_clipped));
+ 
+-    UpdateBackBuffer(vd);
++    if (UpdateBackBuffer(vd) != S_OK)
++        return;
+ 
+     d3d11_device_lock( &sys->d3d_dev );
+ 
+@@ -1059,6 +1066,25 @@ static int CreateStaging(vout_display_t *vd, ID3D11DeviceContext *shared_context
+ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
++    sys->frame_ready = false;
++#if !VLC_WINSTORE_APP
++    if (sys->check_first_fit) {
++        sys->check_first_fit = false;
++        /* The parent can accept a new size during device creation. The event
++         * thread may already have moved the windows, so a later Manage pass
++         * need not observe any new rectangle. The pool is now ready: fit the
++         * target and its quad before drawing the first picture. */
++        if (EventThreadFitHost(sys->sys.event, true)) {
++            UpdateRects(vd, NULL, true);
++            UpdateSize(vd);
++        }
++    }
++#endif
++    if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView) {
++        UpdateSize(vd);
++        if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView)
++            return;
++    }
+ 
+     if (sys->picQuad.formatInfo->formatTexture == DXGI_FORMAT_UNKNOWN)
+     {
+@@ -1107,13 +1133,13 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         if (sys->scaleProc && D3D11_UpscalerUsed(sys->scaleProc))
+         {
+             if (D3D11_UpscalerScale(VLC_OBJECT(vd), sys->scaleProc, p_sys) != VLC_SUCCESS)
+-                return;
++                goto unlock;
+             p_sys = D3D11_UpscalerGetOutput(sys->scaleProc);
+         }
+         if (sys->tonemapProc)
+         {
+             if (FAILED(D3D11_TonemapperProcess(VLC_OBJECT(vd), sys->tonemapProc, p_sys)))
+-                return;
++                goto unlock;
+             p_sys = D3D11_TonemapperGetOutput(sys->tonemapProc);
+         }
+ 
+@@ -1207,6 +1233,9 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+             ID3D11Resource_Release(newResource);
+     }
+ 
++    /* A decoder format change can also resize the targets during Prepare. */
++    if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView)
++        goto unlock;
+     if (subpicture) {
+         int subpicture_region_count    = 0;
+         picture_t **subpicture_regions = NULL;
+@@ -1306,6 +1335,8 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     }
+ #endif
+ 
++    sys->frame_ready = true;
++unlock:
+     if (is_d3d11_opaque(picture->format.i_chroma))
+         d3d11_device_unlock( &sys->d3d_dev );
+ }
+@@ -1314,6 +1345,12 @@ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
++    if (!sys->frame_ready) {
++        picture_Release(picture);
++        if (subpicture)
++            subpicture_Delete(subpicture);
++        return;
++    }
+     DXGI_PRESENT_PARAMETERS presentParams;
+     memset(&presentParams, 0, sizeof(presentParams));
+     d3d11_device_lock( &sys->d3d_dev );

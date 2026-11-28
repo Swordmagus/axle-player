@@ -1,0 +1,183 @@
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index 9b1778c..2859d78 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -513,6 +513,12 @@ static void CommonChangeThumbnailClip(vout_display_t *vd, bool show)
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
++#ifdef MODULE_NAME_IS_direct3d11
++    /* The embedding player owns its taskbar preview. Avoid synchronous shell
++     * COM work on the render thread when its native window changes size. */
++    if (sys->hparent && GetPropW(sys->hwnd, L"MediaPlayer.VlcAcceptedHost.v1"))
++        return;
++#endif
+     /* Windows 7 taskbar thumbnail code */
+     OSVERSIONINFO winVer;
+     winVer.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index d077b71..f4a72e2 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -160,6 +160,8 @@ struct vout_display_sys_t
+     ID3D11RenderTargetView   *d3drenderTargetView;
+     bool                     frame_ready;
+     bool                     check_first_fit;
++    bool                     accepted_host;
++    bool                     size_pending;
+ 
+     ID3D11InputLayout         *pVertexLayout;
+     ID3D11VertexShader        *flatVSShader;
+@@ -346,6 +348,8 @@ static int Open(vlc_object_t *object)
+ 
+ #if !VLC_WINSTORE_APP
+     sys->check_first_fit = !external_device;
++    sys->accepted_host = !external_device && sys->sys.hparent &&
++        GetPropW(sys->sys.hwnd, L"MediaPlayer.VlcAcceptedHost.v1") != NULL;
+     if (!external_device)
+         EventThreadUpdateTitle(vd->sys->sys.event, VOUT_TITLE " (Direct3D11 output)");
+ #endif
+@@ -678,6 +682,18 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+         return S_OK; /* nothing changed */
+ 
+     if (sys->d3drenderTargetView) {
++        /* A resize can arrive after Prepare bound this private output and
++         * before Present unbound it. Release that binding before ResizeBuffers. */
++        if (sys->accepted_host) {
++            ID3D11RenderTargetView *bound = NULL;
++            d3d11_device_lock(&sys->d3d_dev);
++            ID3D11DeviceContext_OMGetRenderTargets(sys->d3d_dev.d3dcontext, 1, &bound, NULL);
++            if (bound == sys->d3drenderTargetView)
++                ID3D11DeviceContext_OMSetRenderTargets(sys->d3d_dev.d3dcontext, 0, NULL, NULL);
++            if (bound)
++                ID3D11RenderTargetView_Release(bound);
++            d3d11_device_unlock(&sys->d3d_dev);
++        }
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
+         sys->d3drenderTargetView = NULL;
+     }
+@@ -859,6 +875,7 @@ static void SetQuadVSProjection(vout_display_t *vd, d3d_quad_t *quad, const vlc_
+ static void UpdateSize(vout_display_t *vd)
+ {
+     vout_display_sys_t *sys = vd->sys;
++    sys->size_pending = true;
+     msg_Dbg(vd, "Detected size change %dx%d", RECTWidth(sys->sys.rect_dest_clipped),
+             RECTHeight(sys->sys.rect_dest_clipped));
+ 
+@@ -869,8 +886,8 @@ static void UpdateSize(vout_display_t *vd)
+ 
+     UpdatePicQuadPosition(vd);
+ 
+-    D3D11_UpdateQuadPosition(vd, &sys->d3d_dev, &sys->picQuad, &sys->sys.rect_src_clipped,
+-                             vd->fmt.orientation);
++    sys->size_pending = !D3D11_UpdateQuadPosition(vd, &sys->d3d_dev, &sys->picQuad,
++                                                 &sys->sys.rect_src_clipped, vd->fmt.orientation);
+ 
+     d3d11_device_unlock( &sys->d3d_dev );
+ }
+@@ -1023,7 +1040,7 @@ static int CreateStaging(vout_display_t *vd, ID3D11DeviceContext *shared_context
+     return VLC_SUCCESS;
+ }
+ 
+-static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
++static void PreparePicture(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture, bool reprepare)
+ {
+     vout_display_sys_t *sys = vd->sys;
+     sys->frame_ready = false;
+@@ -1040,9 +1057,9 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         }
+     }
+ #endif
+-    if (!sys->d3drenderTargetView) {
++    if (sys->size_pending || !sys->d3drenderTargetView) {
+         UpdateSize(vd);
+-        if (!sys->d3drenderTargetView)
++        if (sys->size_pending || !sys->d3drenderTargetView)
+             return;
+     }
+ 
+@@ -1054,7 +1071,6 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         HRESULT hr;
+         plane_t planes[PICTURE_PLANE_MAX];
+ 
+-        bool b_mapped = true;
+         for (i = 0; i < picture->i_planes; i++) {
+             hr = ID3D11DeviceContext_Map(sys->d3d_dev.d3dcontext, sys->stagingSys.resource[i],
+                                          0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
+@@ -1062,8 +1078,7 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+             {
+                 while (i-- > 0)
+                     ID3D11DeviceContext_Unmap(sys->d3d_dev.d3dcontext, sys->stagingSys.resource[i], 0);
+-                b_mapped = false;
+-                break;
++                return;
+             }
+             ID3D11Texture2D_GetDesc(sys->stagingSys.texture[i], &texDesc);
+             planes[i].i_lines = texDesc.Height;
+@@ -1074,14 +1089,11 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+             planes[i].i_visible_pitch = picture->p[i].i_visible_pitch;
+         }
+ 
+-        if (b_mapped)
+-        {
+-            for (i = 0; i < picture->i_planes; i++)
+-                plane_CopyPixels(&planes[i], &picture->p[i]);
++        for (i = 0; i < picture->i_planes; i++)
++            plane_CopyPixels(&planes[i], &picture->p[i]);
+ 
+-            for (i = 0; i < picture->i_planes; i++)
+-                ID3D11DeviceContext_Unmap(sys->d3d_dev.d3dcontext, sys->stagingSys.resource[i], 0);
+-        }
++        for (i = 0; i < picture->i_planes; i++)
++            ID3D11DeviceContext_Unmap(sys->d3d_dev.d3dcontext, sys->stagingSys.resource[i], 0);
+     }
+     else
+     {
+@@ -1149,7 +1161,7 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+ 
+         if (!is_d3d11_opaque(picture->format.i_chroma) || sys->legacy_shader) {
+             D3D11_TEXTURE2D_DESC texDesc;
+-            if (!is_d3d11_opaque(picture->format.i_chroma))
++            if (!is_d3d11_opaque(picture->format.i_chroma) && !reprepare)
+                 Direct3D11UnmapPoolTexture(picture);
+             ID3D11Texture2D_GetDesc(sys->stagingSys.texture[0], &texDesc);
+             D3D11_BOX box = {
+@@ -1194,7 +1206,7 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     }
+ 
+     /* A decoder format change can also resize the targets during Prepare. */
+-    if (!sys->d3drenderTargetView)
++    if (sys->size_pending || !sys->d3drenderTargetView)
+         goto unlock;
+     if (subpicture) {
+         int subpicture_region_count    = 0;
+@@ -1299,10 +1311,29 @@ unlock:
+         d3d11_device_unlock( &sys->d3d_dev );
+ }
+ 
++static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
++{
++    PreparePicture(vd, picture, subpicture, false);
++}
++
+ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
++#if !VLC_WINSTORE_APP
++    if (sys->frame_ready && sys->accepted_host) {
++        RECT host;
++        if (GetClientRect(sys->sys.hparent, &host) &&
++            (host.right != RECTWidth(sys->sys.rect_parent) ||
++             host.bottom != RECTHeight(sys->sys.rect_parent))) {
++            /* The host changed while this picture was being prepared or
++             * waiting for its presentation time. Fit and prepare that same
++             * picture, including its subtitle, once at the accepted size. */
++            Manage(vd);
++            PreparePicture(vd, picture, subpicture, true);
++        }
++    }
++#endif
+     if (!sys->frame_ready) {
+         picture_Release(picture);
+         if (subpicture)

@@ -1,0 +1,146 @@
+#pragma once
+#ifndef UNICODE
+#define UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <string>
+#include <vector>
+#include <memory>
+#include <filesystem>
+#include <future>
+#include <array>
+#include <optional>
+#include <algorithm>
+#include <cmath>
+#include "timing_commands.h"
+
+namespace media {
+enum class Status { stopped, opening, playing, paused, ended, error };
+struct Track { int id; std::wstring name; bool selected = false; };
+enum class NavigationKind { videoTrack, title, chapter, discMenu };
+enum class DiscAction { activate, up, down, left, right, open };
+enum class SubmissionResult { submitted, rejected, unknown };
+using NavigationSubmission = SubmissionResult;
+struct EqualizerSettings {
+    bool enabled{};
+    int preampDb{};
+    std::array<int, 10> bandDb{};
+    bool valid() const noexcept {
+        const auto inRange=[](int db) { return db>=-20 && db<=20; };
+        return inRange(preampDb) && std::all_of(bandDb.begin(),bandDb.end(),inRange);
+    }
+    bool operator==(const EqualizerSettings&) const = default;
+};
+struct NavigationChoices {
+    std::vector<Track> videoTracks, titles, chapters;
+    int title = -1; // Chapters belong to the title that provided this table.
+    int interactiveMenu = -1; // Native title explicitly marked both interactive and a menu.
+    std::optional<bool> seekable;
+    // An acknowledged catalogue with no streams is different from a missing reply.
+    bool received = true;
+    static NavigationChoices unavailable() {
+        NavigationChoices choices;
+        choices.received = false;
+        return choices;
+    }
+};
+struct Capabilities {
+    bool externalSubtitles=false;
+    bool videoSnapshot=false;
+    bool frameStep=false;
+    bool chapters=false;
+    bool timingDelays=false;
+    bool nativeSettings=false;
+};
+struct Snapshot {
+    Status status = Status::stopped;
+    std::wstring path, title, error;
+    double position = 0, duration = 0, rate = 1;
+    int volume = 70;
+    bool muted = false;
+};
+class Backend {
+public:
+    virtual ~Backend() = default;
+    virtual const wchar_t* id() const = 0;
+    virtual const wchar_t* name() const = 0;
+    virtual Capabilities capabilities() const { return {}; }
+    // Open returns promptly. MPC connects asynchronously through WM_COPYDATA.
+    virtual bool open(const std::wstring& path, HWND video, HWND controller, std::wstring& error) = 0;
+    virtual Snapshot poll() = 0;
+    virtual void play() = 0;
+    virtual void pause() = 0;
+    virtual void stop() = 0;
+    virtual void seek(double seconds) = 0;
+    virtual bool scrub(double seconds,bool) { seek(seconds); return true; }
+    virtual void volume(int value) = 0;
+    virtual void mute(bool value) = 0;
+    virtual void rate(double value) = 0;
+    virtual std::vector<Track> audioTracks() = 0;
+    virtual std::vector<Track> subtitleTracks() = 0;
+    virtual void audioTrack(int id) = 0;
+    virtual void subtitleTrack(int id) = 0;
+    virtual void resize(int width, int height) = 0;
+    virtual void beginPresentationResize() {}
+    virtual void presentationGeometryChanged(bool = false) {}
+    virtual void settings(HWND owner) = 0;
+    virtual void shutdown() = 0;
+    virtual bool copyData(HWND, const COPYDATASTRUCT&) { return false; }
+    virtual bool addSubtitle(const std::wstring&) { return false; }
+    virtual bool snapshot(const std::wstring&) { return false; }
+    virtual bool equalizerSupported() const { return false; }
+    virtual std::shared_future<SubmissionResult> applyEqualizer(EqualizerSettings const&) { return {}; }
+    virtual void nextFrame() {}
+    virtual bool frameStepPending() const { return false; }
+    virtual void chapter(int) {}
+    virtual std::shared_future<NavigationChoices> requestNavigation() { return {}; }
+    virtual bool selectNavigation(NavigationKind, int, int) { return false; }
+    virtual std::shared_future<NavigationSubmission> submitNavigation(NavigationKind kind, int id, int title) {
+        std::promise<NavigationSubmission> completed;
+        completed.set_value(selectNavigation(kind,id,title) ? NavigationSubmission::submitted : NavigationSubmission::rejected);
+        return completed.get_future().share();
+    }
+    virtual void audioDelay(long long) {}
+    virtual void subtitleDelay(long long) {}
+    // Explicit session action with observable submission status. Legacy void
+    // delay methods remain for the classic host; new UI uses this result API.
+    virtual timing::Outcome setTimingDelay(timing::Target, std::int64_t) {
+        return timing::Outcome::unsupported;
+    }
+    virtual DWORD ownedProcessId() const { return 0; }
+};
+std::unique_ptr<Backend> makeVlc(const std::filesystem::path& runtime);
+std::unique_ptr<Backend> makeMpc(const std::filesystem::path& runtime, const std::filesystem::path& config);
+}
+
+namespace media::navigation {
+inline constexpr size_t maxEntries=4096, maxLabelUnits=256, pageSize=128;
+// Three catalogs share one 1 MiB worker frame. Reserve count/metadata space,
+// nine wire bytes per entry, and the worst-case UTF-8 size per UTF-16 unit.
+inline size_t labelLimit(size_t count) {
+    constexpr size_t listBudget=(1024*1024-64)/3;
+    return count ? std::min(maxLabelUnits,(listBudget/std::min(count,maxEntries)-9)/3) : maxLabelUnits;
+}
+template<typename C> inline size_t boundedLength(const C* text,size_t limit) {
+    size_t n=0;
+    while (text && n<limit && text[n]) ++n;
+    return n;
+}
+inline std::wstring clippedLabel(const wchar_t* text,size_t limit=maxLabelUnits,bool more=false) {
+    if (!limit) return {};
+    const auto length=boundedLength(text,limit+1);
+    if (!length) return {};
+    if (length<=limit && !more) return {text,length};
+    auto keep=std::min(length,limit-1);
+    if (keep && text[keep-1]>=0xd800 && text[keep-1]<=0xdbff) --keep;
+    return std::wstring(text,keep)+L"…";
+}
+template<class Chapters> inline size_t usableChapters(const Chapters& chapters,double duration) {
+    if (!std::isfinite(duration) || duration<=0) return 0;
+    return static_cast<size_t>(std::lower_bound(chapters.begin(),chapters.end(),duration,
+        [](const auto& chapter,double end){return chapter.seconds<end;})-chapters.begin());
+}
+}

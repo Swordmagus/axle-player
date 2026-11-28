@@ -1,0 +1,206 @@
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -166,6 +166,7 @@
+ 	: CBaseVideoRenderer2(__uuidof(this), L"MPC Video Renderer", pUnk, phr)
+ {
+ 	DLog(L"CMpcVideoRenderer::CMpcVideoRenderer()");
++	m_pictureClock.attach(GetCurrentProcessId(), false);
+ 
+ 	auto nPrevInstance = g_nInstance++; // always increment g_nInstance in the constructor
+ 	if (nPrevInstance > 0) {
+@@ -372,11 +373,22 @@
+ 	g_nInstance--; // always decrement g_nInstance in the destructor
+ }
+ 
+-void CMpcVideoRenderer::NewSegment(REFERENCE_TIME startTime)
++void CMpcVideoRenderer::NewSegment(REFERENCE_TIME startTime, double rate)
+ {
+ 	DLog(L"CMpcVideoRenderer::NewSegment()");
+ 
+ 	m_rtStartTime = startTime;
++	m_pictureRate = rate;
++	m_releasedStep = 0;
++	if (auto clock = m_pictureClock.get()) InterlockedExchange(&clock->atEnd, 0);
++}
++
++HRESULT CMpcVideoRenderer::EndOfStream()
++{
++	const auto hr = __super::EndOfStream();
++	if (auto clock = m_pictureClock.get(); clock && IsEndOfStream() && !m_pMediaSample)
++		InterlockedExchange(&clock->atEnd, 1);
++	return hr;
+ }
+ 
+ HRESULT CMpcVideoRenderer::BeginFlush()
+@@ -548,12 +560,69 @@
+ 	if (SUCCEEDED(hr)) {
+ 		m_bValidBuffer = true;
+ 	}
++	if (auto clock = m_pictureClock.get(); clock && hr == S_OK) {
++		REFERENCE_TIME pts{};
++		if (SampleTime(pSample, pts)) InterlockedExchange64(&clock->picture, pts);
++	}
+ 
+ 	if (m_Stepping && !(--m_Stepping)) {
+ 		this->NotifyEvent(EC_STEP_COMPLETE, 0, 0);
+ 	}
+ 
+ 	return hr;
++}
++
++bool CMpcVideoRenderer::SampleTime(IMediaSample* sample, REFERENCE_TIME& pts) const
++{
++	REFERENCE_TIME first{}, last{};
++	if (!sample || FAILED(sample->GetTime(&first, &last))) return false;
++	pts = m_rtStartTime + static_cast<REFERENCE_TIME>(std::llround(first * m_pictureRate));
++	return true;
++}
++
++void CMpcVideoRenderer::ConfirmPausedPicture(IMediaSample* sample, HRESULT rendered)
++{
++	auto clock = m_pictureClock.get();
++	const LONG request = std::exchange(m_releasedStep, 0);
++	REFERENCE_TIME pts{};
++	if (!clock || !request || InterlockedCompareExchange(&clock->request, 0, 0) != request) return;
++	if (rendered != S_OK || !SampleTime(sample, pts)) {
++		InterlockedExchange(&clock->failedRequest, request);
++	} else {
++		InterlockedExchange64(&clock->pausedPicture, pts);
++		InterlockedExchange(&clock->pausedRequest, request);
++	}
++}
++
++// A private request releases exactly one parked input sample. The next decoded
++// picture acknowledges it. The graph remains paused, including its audio renderer.
++HRESULT CMpcVideoRenderer::WaitForPicture(IMediaSample* sample, bool alreadyRendered, bool& privatePresentation)
++{
++	auto clock = m_pictureClock.get();
++	if (!clock) return WaitForRenderTime();
++	HANDLE events[] = { m_ThreadSignal, m_RenderEvent, m_pictureClock.wake() };
++	for (;;) {
++		OnWaitStart();
++		const auto result = WaitForMultipleObjects(3, events, FALSE, INFINITE);
++		OnWaitEnd();
++		if (result == WAIT_OBJECT_0) return VFW_E_STATE_CHANGED;
++		if (result == WAIT_OBJECT_0 + 1) {
++			SignalTimerFired();
++			return S_OK;
++		}
++		if (result != WAIT_OBJECT_0 + 2) return E_FAIL;
++
++		CAutoLock renderLock(&m_RendererLock);
++		const LONG request = InterlockedCompareExchange(&clock->request, 0, 0);
++		if (!request || m_State != State_Paused || m_bFlushing || m_pMediaSample != sample ||
++			InterlockedCompareExchange(&clock->started, 0, 0) == request) continue;
++		InterlockedExchange(&clock->started, request);
++		m_releasedStep = request;
++		if (alreadyRendered) return S_OK; // Retire this sample through Receive's normal cleanup.
++		const auto rendered = DoRenderSample(sample);
++		ConfirmPausedPicture(sample, rendered);
++		privatePresentation = alreadyRendered = rendered == S_OK;
++	}
+ }
+ 
+ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+@@ -594,18 +663,22 @@
+ 		Ready();
+ 	}
+ 
++	bool renderedHere = false;
+ 	if (m_State == State_Paused) {
+ 		m_bInReceive = FALSE;
+ 
+ 		CAutoLock cRendererLock(&m_RendererLock);
+-		DoRenderSample(m_pMediaSample);
++		const auto rendered = DoRenderSample(m_pMediaSample);
++		renderedHere = rendered == S_OK;
++		if (m_releasedStep) ConfirmPausedPicture(m_pMediaSample, rendered);
+ 	}
+ 
+ 	// Having set an advise link with the clock we sit and wait. We may be
+ 	// awoken by the clock firing or by a state change. The rendering call
+ 	// will lock the critical section and check we can still render the data
+ 
+-	hr = WaitForRenderTime();
++	bool privatePresentation = false;
++	hr = WaitForPicture(pSample, renderedHere, privatePresentation);
+ 	if (FAILED(hr)) {
+ 		m_bInReceive = FALSE;
+ 		return NOERROR;
+@@ -629,11 +702,12 @@
+ 
+ 	// Deal with this sample
+ 
+-	if (m_State == State_Running) {
++	if (m_State == State_Running && !privatePresentation) {
+ 		Render(m_pMediaSample);
+ 	}
+ 
+ 	ClearPendingSample();
++	if (auto clock = m_pictureClock.get(); clock && IsEndOfStream()) InterlockedExchange(&clock->atEnd, 1);
+ 	SendEndOfStream();
+ 	CancelNotification();
+ 	return NOERROR;
+@@ -751,7 +825,10 @@
+ 
+ 	m_filterState = State_Paused;
+ 
+-	return CBaseVideoRenderer2::Pause();
++	auto hr = CBaseVideoRenderer2::Pause();
++	if (auto clock = m_pictureClock.get(); clock && InterlockedCompareExchange(&clock->request, 0, 0))
++		SetEvent(m_pictureClock.wake());
++	return hr;
+ }
+ 
+ STDMETHODIMP CMpcVideoRenderer::Stop()
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -24,6 +24,7 @@
+ #include <dxva2api.h>
+ #include <thread>
+ #include "renbase2.h"
++#include "mpc_picture_clock.h"
+ #include "IVideoRenderer.h"
+ #include "DX9VideoProcessor.h"
+ #include "DX11VideoProcessor.h"
+@@ -113,6 +114,12 @@
+ 	bool m_bPrimaryDisplay = false;
+ 	DisplayConfig_t m_DisplayConfig = {};
+ 
++	media::mpc_picture::Mapping m_pictureClock;
++	double m_pictureRate = 1.;
++	LONG m_releasedStep = 0; // Only the input streaming thread consumes app requests.
++	bool SampleTime(IMediaSample* sample, REFERENCE_TIME& pts) const;
++	void ConfirmPausedPicture(IMediaSample* sample, HRESULT rendered);
++	HRESULT WaitForPicture(IMediaSample* sample, bool alreadyRendered, bool& privatePresentation);
+ 	int m_Stepping = 0;
+ 	REFERENCE_TIME m_rtStartTime = 0;
+ 
+@@ -145,7 +152,7 @@
+ 	CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr);
+ 	~CMpcVideoRenderer();
+ 
+-	void NewSegment(REFERENCE_TIME startTime);
++	void NewSegment(REFERENCE_TIME startTime, double rate);
+ 	long CalcImageSize(CMediaType& mt, bool redefine_mt);
+ 
+ 	// CBaseRenderer
+@@ -154,6 +161,7 @@
+ 	HRESULT DoRenderSample(IMediaSample* pSample) override;
+ 	HRESULT Receive(IMediaSample* pMediaSample) override;
+ 
++	HRESULT EndOfStream() override;
+ 	HRESULT BeginFlush() override;
+ 	HRESULT EndFlush() override;
+ 
+--- a/Source/VideoRendererInputPin.cpp
++++ b/Source/VideoRendererInputPin.cpp
+@@ -140,7 +140,7 @@
+ {
+ 	CAutoLock cReceiveLock(&m_csReceive);
+ 
+-	m_pBaseRenderer->NewSegment(startTime);
++	m_pBaseRenderer->NewSegment(startTime, rate);
+ 	return CRendererInputPin::NewSegment(startTime, stopTime, rate);
+ }
+ 

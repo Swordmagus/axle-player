@@ -1,0 +1,119 @@
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -999,6 +999,64 @@
+ 	return S_OK;
+ }
+ 
++// Publish only a centered, uncropped native aspect fit on the renderer's own
++// window. Unrecognized geometry (zoom, pan, or another renderer) uses the
++// controller's ordinary viewport-sized presentation path.
++static UINT FittedAspectMessage()
++{
++	static const UINT id = RegisterWindowMessageW(L"MediaPlayer.Mpc.RefreshFittedAspect.v1");
++	return id;
++}
++
++void CMpcVideoRenderer::ScheduleFittedAspect()
++{
++	if (m_pictureClock.get() && m_hWndWindow) {
++		const UINT id = FittedAspectMessage();
++		if (!id || !PostMessageW(m_hWndWindow, id, 0, 0)) {
++			RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++		}
++	}
++}
++
++void CMpcVideoRenderer::PublishFittedAspect()
++{
++	if (!m_pictureClock.get() || !m_hWndWindow) {
++		return;
++	}
++	CAutoLock lock(&m_RendererLock);
++	if (!m_VideoProcessor) {
++		RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++		return;
++	}
++	LONG ax = 0, ay = 0;
++	m_VideoProcessor->GetAspectRatio(ax, ay);
++	RECT client = {}, frame = {}, pane = {};
++	CRect aperture;
++	m_VideoProcessor->GetSourceRect(aperture);
++	const HWND root = GetAncestor(m_hWndWindow, GA_ROOT);
++	if (ax > 0 && ax <= 65535 && ay > 0 && ay <= 65535 &&
++		::GetClientRect(m_hWndWindow, &client) && ::GetClientRect(root, &frame) &&
++		client.right > 0 && client.bottom > 0 && EqualRect(&client, &frame) &&
++		::GetClientRect(GetParent(m_hWndWindow), &pane) && EqualRect(&client, &pane) &&
++		aperture.left == 0 && aperture.top == 0 && !aperture.IsRectEmpty()) {
++		POINT origin{};
++		SetLastError(ERROR_SUCCESS);
++		const bool mapped = MapWindowPoints(m_hWndWindow, root, &origin, 1) != 0 || GetLastError() == ERROR_SUCCESS;
++		const LONG w = client.right, h = client.bottom;
++		const bool widthLimited = LONGLONG(w) * ay <= LONGLONG(h) * ax;
++		const LONG width = widthLimited ? w : MulDiv(h, ax, ay);
++		const LONG height = widthLimited ? MulDiv(w, ay, ax) : h;
++		if (mapped && origin.x == 0 && origin.y == 0 &&
++			abs(m_videoRect.Width() - width) <= 1 && abs(m_videoRect.Height() - height) <= 1 &&
++			abs(m_videoRect.left - (w - width) / 2) <= 1 && abs(m_videoRect.top - (h - height) / 2) <= 1) {
++			const DWORD ratio = DWORD(WORD(ax)) | (DWORD(WORD(ay)) << 16);
++			if (SetPropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty,
++				reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ratio)))) return;
++		}
++	}
++	RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
++}
++
+ STDMETHODIMP CMpcVideoRenderer::SetDestinationPosition(long Left, long Top, long Width, long Height)
+ {
+ 	const CRect videoRect(Left, Top, Left + Width, Top + Height);
+@@ -1018,6 +1072,7 @@
+ 		Redraw();
+ 	}
+ 
++	ScheduleFittedAspect();
+ 	return S_OK;
+ }
+ 
+@@ -1334,6 +1389,7 @@
+ 		Redraw();
+ 	}
+ 
++	ScheduleFittedAspect();
+ 	return S_OK;
+ }
+ 
+@@ -1938,6 +1994,24 @@
+ 
+ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+ {
++	// MPC updates the destination and the source HWND separately. Read the
++	// completed layout once on the renderer window thread after both settle.
++	if (const UINT fit = FittedAspectMessage(); fit) {
++		if (uMsg == fit) {
++			if (m_pictureClock.get() && hwnd == m_hWndWindow && !SetTimer(hwnd, fit, 32, nullptr))
++				RemovePropW(hwnd, media::mpc_picture::fittedAspectProperty);
++			return 0;
++		}
++		if (uMsg == WM_TIMER && wParam == fit) {
++			KillTimer(hwnd, fit);
++			if (hwnd == m_hWndWindow) PublishFittedAspect();
++			return 0;
++		}
++		if (uMsg == WM_NCDESTROY) {
++			KillTimer(hwnd, fit);
++			RemovePropW(hwnd, media::mpc_picture::fittedAspectProperty);
++		}
++	}
+ 	if (const UINT query=media::mpc_tracks::queryMessage(); query && uMsg==query)
+ 		return ReplyWithVideoTracks(*this,hwnd,reinterpret_cast<HWND>(wParam),static_cast<DWORD>(lParam));
+ 	if (m_hWndDrain && !InSendMessage() && !m_bExclusiveScreen) {
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -217,6 +217,8 @@
+ 	STDMETHODIMP GetSourcePosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultSourcePosition(void) { return E_NOTIMPL; }
+ 	STDMETHODIMP SetDestinationPosition(long Left, long Top, long Width, long Height);
++	void PublishFittedAspect();
++	void ScheduleFittedAspect();
+ 	STDMETHODIMP GetDestinationPosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultDestinationPosition(void) { return E_NOTIMPL; }
+ 	STDMETHODIMP GetVideoSize(long *pWidth, long *pHeight);

@@ -1,0 +1,290 @@
+diff --git b/src/video_output/host_resize_wait.h b/src/video_output/host_resize_wait.h
+new file mode 100644
+index 0000000..f26854f
+--- /dev/null
++++ b/src/video_output/host_resize_wait.h
+@@ -0,0 +1,77 @@
++/* Private Windows vout helper. The vout thread owns registration, consumption
++ * and teardown. The named auto-reset event remains owned by its caller. */
++#ifndef VLC_HOST_RESIZE_WAIT_H
++#define VLC_HOST_RESIZE_WAIT_H
++#include <windows.h>
++
++typedef struct
++{
++    PTP_WAIT wait;
++    HANDLE event;
++    volatile LONG pending;
++    void (*wake)(void *);
++    void *opaque;
++} host_resize_wait;
++
++static VOID CALLBACK HostResizeSignaled(PTP_CALLBACK_INSTANCE instance, void *context,
++                                        PTP_WAIT wait, TP_WAIT_RESULT result)
++{
++    host_resize_wait *w = context;
++    (void)instance;
++    (void)wait;
++    (void)result;
++    InterlockedExchange(&w->pending, 1);
++    w->wake(w->opaque);
++}
++
++static inline BOOL StartHostResizeWait(host_resize_wait *w, HANDLE event,
++                                       void (*wake)(void *), void *opaque)
++{
++    w->event = event;
++    w->wake = wake;
++    w->opaque = opaque;
++    w->wait = CreateThreadpoolWait(HostResizeSignaled, w, NULL);
++    if (!w->wait)
++        return FALSE;
++    SetThreadpoolWait(w->wait, event, NULL);
++    return TRUE;
++}
++
++static inline BOOL ConsumeHostResize(host_resize_wait *w)
++{
++    return InterlockedExchange(&w->pending, 0) != 0;
++}
++
++static inline void RearmHostResizeWait(host_resize_wait *w)
++{
++    /* SetThreadpoolWait is single shot. Drain the previous wake before rearming
++     * so even a preempted callback cannot overlap its successor. Further input
++     * during the redraw folds into the signaled state of the auto-reset event. */
++    WaitForThreadpoolWaitCallbacks(w->wait, FALSE);
++    SetThreadpoolWait(w->wait, w->event, NULL);
++}
++
++static inline void StopHostResizeWait(host_resize_wait *w)
++{
++    if (!w->wait)
++        return;
++    SetThreadpoolWait(w->wait, NULL, NULL);
++    WaitForThreadpoolWaitCallbacks(w->wait, TRUE);
++    CloseThreadpoolWait(w->wait);
++    w->wait = NULL;
++}
++
++static inline BOOL TakeHostResize(host_resize_wait *w)
++{
++    if (!w->wait) return FALSE;
++    if (ConsumeHostResize(w)) {
++        /* Rearm before rendering so a second change can wake the next pass
++         * while the current picture is being prepared or presented. */
++        RearmHostResizeWait(w);
++        return TRUE;
++    }
++    /* When vout is already running it can observe the kernel signal before
++     * the threadpool dispatches it. An untriggered wait remains armed. */
++    return WaitForSingleObject(w->event, 0) == WAIT_OBJECT_0;
++}
++#endif
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index f419fa3..e882ce1 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -1268,7 +1268,8 @@ static bool ThreadHasPendingSteps(vout_thread_t *vout)
+         && vout->p->step.seek_state == VOUT_STEP_READY;
+ }
+ 
+-static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline, bool *advanced)
++static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline, bool *advanced,
++                                bool redraw_retained)
+ {
+     if (advanced)
+         *advanced = false;
+@@ -1315,12 +1316,12 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline, bool
+      *
+      * So it will be done later.
+      */
+-    bool refresh = false;
++    bool refresh = redraw_retained;
+ 
+     vlc_tick_t date_refresh = VLC_TICK_INVALID;
+     if (vout->p->displayed.date > VLC_TICK_INVALID) {
+         date_refresh = vout->p->displayed.date + VOUT_REDISPLAY_DELAY - render_delay;
+-        refresh = date_refresh <= date;
++        refresh |= date_refresh <= date;
+     }
+     bool force_refresh = !drop_next_frame && refresh;
+ 
+@@ -1514,7 +1515,7 @@ static void ThreadDisplayStep(vout_thread_t *vout, vlc_tick_t *duration)
+         vout->p->step.last = vout->p->displayed.timestamp;
+ 
+     bool advanced;
+-    int ret = ThreadDisplayPicture(vout, NULL, &advanced);
++    int ret = ThreadDisplayPicture(vout, NULL, &advanced, false);
+     if (advanced)
+         vout->p->step.pending--;
+     /* An unavailable picture keeps its request. A selected picture consumes
+@@ -2000,10 +2001,105 @@ static int ThreadControl(vout_thread_t *vout, vout_control_cmd_t cmd)
+  * terminated. It handles the pictures arriving in the video heap and the
+  * display device events.
+  *****************************************************************************/
++#ifdef _WIN32
++#include "host_resize_wait.h"
++#include <fcntl.h>
++#include <io.h>
++
++typedef struct
++{
++    LARGE_INTEGER before, managed, finished;
++    vlc_tick_t before_pts, after_pts, before_display, after_display;
++} resize_observation;
++
++typedef struct
++{
++    HANDLE event;
++    host_resize_wait signal;
++    FILE *trace;
++    resize_observation *rows;
++    unsigned count;
++    bool redraw_pending;
++} host_resize_watch;
++
++static void WakeForHostResize(void *control)
++{
++    vout_control_Wake(control);
++}
++
++static void WatchHostResize(host_resize_watch *watch, vout_control_t *control)
++{
++    wchar_t name[128];
++    DWORD length = GetEnvironmentVariableW(L"MEDIA_PLAYER_VLC_ACCEPTED_SIZE_EVENT",
++                                           name, ARRAY_SIZE(name));
++    if (!length || length >= ARRAY_SIZE(name))
++        return;
++    watch->event = OpenEventW(SYNCHRONIZE, FALSE, name);
++    if (watch->event && !StartHostResizeWait(&watch->signal, watch->event,
++                                             WakeForHostResize, control))
++    {
++        CloseHandle(watch->event);
++        watch->event = NULL;
++    }
++    wchar_t directory[MAX_PATH], path[MAX_PATH + 80];
++    length = GetEnvironmentVariableW(L"MEDIA_PLAYER_VLC_RESIZE_TRACE_DIR", directory, ARRAY_SIZE(directory));
++    if (watch->event && length > 2 && length < ARRAY_SIZE(directory) &&
++        ((directory[1] == L':' && (directory[2] == L'\\' || directory[2] == L'/')) ||
++         (directory[0] == L'\\' && directory[1] == L'\\')))
++    {
++        DWORD attrs = GetFileAttributesW(directory);
++        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
++            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
++        LARGE_INTEGER stamp;
++        QueryPerformanceCounter(&stamp);
++        int n = swprintf(path, ARRAY_SIZE(path), L"%ls\\vlc-redraw-%lu-%lld.csv", directory,
++                         (unsigned long)GetCurrentProcessId(), stamp.QuadPart);
++        if (n <= 0 || (size_t)n >= ARRAY_SIZE(path)) return;
++        watch->rows = calloc(512, sizeof(*watch->rows));
++        if (!watch->rows) return;
++        HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW,
++                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
++        if (file == INVALID_HANDLE_VALUE) return;
++        int fd = _open_osfhandle((intptr_t)file, _O_WRONLY | _O_BINARY);
++        if (fd < 0) CloseHandle(file);
++        else if (!(watch->trace = _fdopen(fd, "wb"))) _close(fd);
++    }
++}
++
++static void StopWatchingHostResize(host_resize_watch *watch)
++{
++    if (watch->event)
++    {
++        StopHostResizeWait(&watch->signal);
++        CloseHandle(watch->event);
++    }
++    if (watch->trace)
++    {
++        LARGE_INTEGER hz;
++        QueryPerformanceFrequency(&hz);
++        fprintf(watch->trace, "qpc_hz,before_manage,after_manage,after_scheduler,pts_before,pts_after,display_before,display_after\n");
++        for (unsigned i = 0; i < watch->count; ++i)
++        {
++            resize_observation *r = &watch->rows[i];
++            fprintf(watch->trace, "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", hz.QuadPart,
++                    r->before.QuadPart, r->managed.QuadPart, r->finished.QuadPart,
++                    (long long)r->before_pts, (long long)r->after_pts,
++                    (long long)r->before_display, (long long)r->after_display);
++        }
++        fclose(watch->trace);
++    }
++    free(watch->rows);
++}
++#endif
++
+ static void *Thread(void *object)
+ {
+     vout_thread_t *vout = object;
+     vout_thread_sys_t *sys = vout->p;
++#ifdef _WIN32
++    host_resize_watch resize_watch = {0};
++    WatchHostResize(&resize_watch, &sys->control);
++#endif
+ 
+     vlc_tick_t deadline = VLC_TICK_INVALID;
+     bool wait = false;
+@@ -2019,18 +2115,61 @@ static void *Thread(void *object)
+         }
+         while (!vout_control_Pop(&sys->control, &cmd, deadline))
+             if (ThreadControl(vout, cmd))
++            {
++#ifdef _WIN32
++                StopWatchingHostResize(&resize_watch);
++#endif
+                 return NULL;
++            }
+ 
+         deadline = VLC_TICK_INVALID;
++        bool redraw_retained = false;
++#ifdef _WIN32
++        resize_observation *row = NULL;
++        const bool consumed_resize = TakeHostResize(&resize_watch.signal);
++        if (consumed_resize && sys->display.vd)
++        {
++            /* Refresh the stock presenter's placement before preparing a frame.
++             * The normal display scheduler still selects the next due picture.
++             * Between deadlines, redraw the retained picture and subtitles.
++             * A resize must never consume or satisfy a seek or frame step. */
++            if (resize_watch.trace && resize_watch.count < 512)
++            {
++                row = &resize_watch.rows[resize_watch.count++];
++                row->before_pts = atomic_load(&sys->displayed_source_pts);
++                row->before_display = sys->displayed.date;
++                QueryPerformanceCounter(&row->before);
++            }
++            vout_ManageWrapper(vout);
++            if (row) QueryPerformanceCounter(&row->managed);
++            resize_watch.redraw_pending = true;
++        }
++        redraw_retained = resize_watch.redraw_pending && sys->displayed.current &&
++                          sys->step.seek_state == VOUT_STEP_READY && !ThreadHasPendingSteps(vout);
++        const vlc_tick_t previous_display = sys->displayed.date;
++#endif
+         if (ThreadHasPendingSteps(vout)) {
+             vlc_tick_t duration;
+             ThreadDisplayStep(vout, &duration);
+         }
+-        wait = ThreadDisplayPicture(vout, &deadline, NULL) != VLC_SUCCESS;
++        wait = ThreadDisplayPicture(vout, &deadline, NULL, redraw_retained) != VLC_SUCCESS;
++#ifdef _WIN32
++        if (row)
++        {
++            QueryPerformanceCounter(&row->finished);
++            row->after_pts = atomic_load(&sys->displayed_source_pts);
++            row->after_display = sys->displayed.date;
++        }
++        if (sys->displayed.date != previous_display || !sys->displayed.current)
++            resize_watch.redraw_pending = false;
++#endif
+ 
+         const bool picture_interlaced = sys->displayed.is_interlaced;
+ 
+         vout_SetInterlacingState(vout, picture_interlaced);
++        /* A size change may arrive while preparing a frame or waiting for
++         * its presentation time. Let the display consume that change before
++         * the next control wait, even after a leading geometry pass. */
+         vout_ManageWrapper(vout);
+     }
+ }

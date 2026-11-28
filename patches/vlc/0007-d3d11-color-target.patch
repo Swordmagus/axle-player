@@ -1,0 +1,124 @@
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index 30798f1..d077b71 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -158,7 +158,6 @@ struct vout_display_sys_t
+     HANDLE                   sharedHandle;
+ 
+     ID3D11RenderTargetView   *d3drenderTargetView;
+-    ID3D11DepthStencilView   *d3ddepthStencilView;
+     bool                     frame_ready;
+     bool                     check_first_fit;
+ 
+@@ -637,7 +636,6 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+ {
+     vout_display_sys_t *sys = vd->sys;
+     HRESULT hr;
+-    ID3D11Texture2D* pDepthStencil;
+     ID3D11Texture2D* pBackBuffer;
+     UINT window_width, window_height;
+     bool proc_upscale = sys->upscaleMode == upscale_VideoProcessor || sys->upscaleMode == upscale_SuperResolution;
+@@ -676,17 +674,13 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+     /* A hidden/minimized viewport may temporarily have no drawable extent. */
+     if (!window_width || !window_height)
+         return S_FALSE;
+-    if (sys->d3ddepthStencilView && dsc.Width == window_width && dsc.Height == window_height)
++    if (sys->d3drenderTargetView && dsc.Width == window_width && dsc.Height == window_height)
+         return S_OK; /* nothing changed */
+ 
+     if (sys->d3drenderTargetView) {
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
+         sys->d3drenderTargetView = NULL;
+     }
+-    if (sys->d3ddepthStencilView) {
+-        ID3D11DepthStencilView_Release(sys->d3ddepthStencilView);
+-        sys->d3ddepthStencilView = NULL;
+-    }
+ 
+     /* TODO detect is the size is the same as the output and switch to fullscreen mode */
+     hr = IDXGISwapChain_ResizeBuffers(sys->dxgiswapChain, 0, window_width, window_height,
+@@ -709,41 +703,7 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+         return hr;
+     }
+ 
+-    D3D11_TEXTURE2D_DESC deptTexDesc;
+-    memset(&deptTexDesc, 0,sizeof(deptTexDesc));
+-    deptTexDesc.ArraySize = 1;
+-    deptTexDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+-    deptTexDesc.CPUAccessFlags = 0;
+-    deptTexDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+-    deptTexDesc.Width = window_width;
+-    deptTexDesc.Height = window_height;
+-    deptTexDesc.MipLevels = 1;
+-    deptTexDesc.MiscFlags = 0;
+-    deptTexDesc.SampleDesc.Count = 1;
+-    deptTexDesc.SampleDesc.Quality = 0;
+-    deptTexDesc.Usage = D3D11_USAGE_DEFAULT;
+-
+-    hr = ID3D11Device_CreateTexture2D(sys->d3d_dev.d3ddevice, &deptTexDesc, NULL, &pDepthStencil);
+-    if (FAILED(hr)) {
+-       msg_Err(vd, "Could not create the depth stencil texture. (hr=0x%lX)", hr);
+-       return hr;
+-    }
+-
+-    D3D11_DEPTH_STENCIL_VIEW_DESC depthViewDesc;
+-    memset(&depthViewDesc, 0, sizeof(depthViewDesc));
+-
+-    depthViewDesc.Format = deptTexDesc.Format;
+-    depthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+-    depthViewDesc.Texture2D.MipSlice = 0;
+-
+-    hr = ID3D11Device_CreateDepthStencilView(sys->d3d_dev.d3ddevice, (ID3D11Resource *)pDepthStencil, &depthViewDesc, &sys->d3ddepthStencilView);
+-    ID3D11Texture2D_Release(pDepthStencil);
+-
+-    if (FAILED(hr)) {
+-       msg_Err(vd, "Could not create the depth stencil view. (hr=0x%lX)", hr);
+-       return hr;
+-    }
+-
++    /* D3D11_RenderQuad binds only the color target for both picture and subtitles. */
+     return S_OK;
+ }
+ 
+@@ -1080,9 +1040,9 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         }
+     }
+ #endif
+-    if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView) {
++    if (!sys->d3drenderTargetView) {
+         UpdateSize(vd);
+-        if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView)
++        if (!sys->d3drenderTargetView)
+             return;
+     }
+ 
+@@ -1234,7 +1194,7 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     }
+ 
+     /* A decoder format change can also resize the targets during Prepare. */
+-    if (!sys->d3drenderTargetView || !sys->d3ddepthStencilView)
++    if (!sys->d3drenderTargetView)
+         goto unlock;
+     if (subpicture) {
+         int subpicture_region_count    = 0;
+@@ -1277,8 +1237,6 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+ 
+     /* no ID3D11Device operations should come here */
+ 
+-    ID3D11DeviceContext_ClearDepthStencilView(sys->d3d_dev.d3dcontext, sys->d3ddepthStencilView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+-
+     ID3D11ShaderResourceView *SRV[D3D11_MAX_SHADER_VIEW];
+     /* Render the quad using the last stage of processing */
+     if (!is_d3d11_opaque(picture->format.i_chroma) || sys->legacy_shader)
+@@ -2294,11 +2252,6 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
+         sys->d3drenderTargetView = NULL;
+     }
+-    if (sys->d3ddepthStencilView)
+-    {
+-        ID3D11DepthStencilView_Release(sys->d3ddepthStencilView);
+-        sys->d3ddepthStencilView = NULL;
+-    }
+     if (sys->pSPUPixelShader)
+     {
+         ID3D11PixelShader_Release(sys->pSPUPixelShader);

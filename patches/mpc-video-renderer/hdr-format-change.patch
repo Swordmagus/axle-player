@@ -1,0 +1,22 @@
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2283,6 +2283,11 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
+ 		UpdatePostScaleTexures();
+ 		UpdateStatsStatic();
+ 
++		if (*pmt != m_pFilter->m_inputMT) {
++			m_compositionHdr10.newMediaType();
++			m_lastHdr10 = {};
++			m_hdr10 = {};
++		}
+ 		m_pFilter->m_inputMT = *pmt;
+ 
+ 		return TRUE;
+@@ -2976,6 +2981,7 @@
+ 	}
+ 
+ 	if (m_pDXGISwapChain4) {
++		m_compositionHdr10.clearOldMetadata(m_pDXGISwapChain4.p);
+ 		if (m_Dovi.bValid) {
+ 			if (!m_hdr10.bValid && m_lastHdr10.bValid) {
+ 				m_hdr10.bValid = true;

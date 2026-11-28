@@ -1,0 +1,139 @@
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index c1ecbef..5ee62e1 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -1014,25 +1014,25 @@ void CMpcVideoRenderer::ScheduleFittedAspect()
+ {
+ 	if (m_pictureClock.get() && m_hWndWindow) {
+ 		RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
+-		if (m_aspectMessagePending.exchange(true)) return;
+-		const UINT id = FittedAspectMessage();
+-		if (!id || !PostMessageW(m_hWndWindow, id, 0, 0)) {
+-			m_aspectMessagePending.store(false);
++		if (!m_aspectDispatch.schedule(m_hWndWindow, FittedAspectMessage())) {
+ 			RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
+ 		}
+ 	}
+ }
+ 
+-void CMpcVideoRenderer::PublishFittedAspect()
++bool CMpcVideoRenderer::TryPublishFittedAspect()
+ {
+ 	if (!m_pictureClock.get() || !m_hWndWindow) {
+-		return;
++		return true;
+ 	}
+-	CAutoLock lock(&m_RendererLock);
++	// Graph and render threads can synchronously send to this very HWND
++	// while holding the renderer lock. Keep its window procedure available.
++	CAutoTryLock lock(&m_RendererLock);
++	if (!lock) return false;
+ 	if (!m_VideoProcessor) {
+ 		RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
+ 		RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
+-		return;
++		return true;
+ 	}
+ 	LONG ax = 0, ay = 0;
+ 	m_VideoProcessor->GetAspectRatio(ax, ay);
+@@ -1059,12 +1059,13 @@ void CMpcVideoRenderer::PublishFittedAspect()
+ 				reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ratio)))) {
+ 				SetPropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty,
+ 					reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(natural)));
+-				return;
++				return true;
+ 			}
+ 		}
+ 	}
+ 	RemovePropW(m_hWndWindow, media::mpc_picture::fittedAspectProperty);
+ 	RemovePropW(m_hWndWindow, media::mpc_picture::naturalSizeProperty);
++	return true;
+ }
+ 
+ STDMETHODIMP CMpcVideoRenderer::SetDestinationPosition(long Left, long Top, long Width, long Height)
+@@ -2008,9 +2009,10 @@ void CMpcVideoRenderer::DoAfterChangingDevice()
+ 
+ bool CMpcVideoRenderer::TrackQueryAvailable(HWND hwnd)
+ {
+-	CAutoLock graphLock(&m_InterfaceLock);
+-	CAutoLock sampleLock(&m_RendererLock);
+-	return hwnd == m_hWndWindow && m_State != State_Stopped && !m_bFlushing &&
++	CAutoTryLock graphLock(&m_InterfaceLock);
++	if (!graphLock) return false;
++	CAutoTryLock sampleLock(&m_RendererLock);
++	return sampleLock && hwnd == m_hWndWindow && m_State != State_Stopped && !m_bFlushing &&
+ 		m_pInputPin && m_pInputPin->IsConnected();
+ }
+ 
+@@ -2019,14 +2021,14 @@ LRESULT CMpcVideoRenderer::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam,
+ 	// MPC updates the destination and the source HWND separately. Read the
+ 	// completed layout once on the renderer window thread after both settle.
+ 	if (const UINT fit = FittedAspectMessage(); fit) {
+-		if (uMsg == fit) {
+-			m_aspectMessagePending.store(false);
+-			if (hwnd == m_hWndWindow) PublishFittedAspect();
++		if (uMsg == fit || (uMsg == WM_TIMER && wParam == fit)) {
++			m_aspectDispatch.observe(hwnd, fit, uMsg == WM_TIMER,
++				[&] { return hwnd != m_hWndWindow || TryPublishFittedAspect(); });
+ 			return 0;
+ 		}
+ 		if (uMsg == WM_SIZE && hwnd == m_hWndWindow) ScheduleFittedAspect();
+ 		if (uMsg == WM_NCDESTROY) {
+-			m_aspectMessagePending.store(false);
++			m_aspectDispatch.cancel(hwnd, fit);
+ 			RemovePropW(hwnd, media::mpc_picture::fittedAspectProperty);
+ 			RemovePropW(hwnd, media::mpc_picture::naturalSizeProperty);
+ 		}
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+index 65efb49..7bb0e10 100644
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -25,6 +25,7 @@
+ #include <thread>
+ #include "renbase2.h"
+ #include "mpc_picture_clock.h"
++#include "fitted-aspect-dispatch.h"
+ #include "IVideoRenderer.h"
+ #include "DX9VideoProcessor.h"
+ #include "DX11VideoProcessor.h"
+@@ -217,9 +218,9 @@ public:
+ 	STDMETHODIMP GetSourcePosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultSourcePosition(void) { return E_NOTIMPL; }
+ 	STDMETHODIMP SetDestinationPosition(long Left, long Top, long Width, long Height);
+-	void PublishFittedAspect();
++	bool TryPublishFittedAspect();
+ 	void ScheduleFittedAspect();
+-	std::atomic_bool m_aspectMessagePending{false};
++	FittedAspectDispatch m_aspectDispatch;
+ 	bool TrackQueryAvailable(HWND hwnd);
+ 	STDMETHODIMP GetDestinationPosition(long *pLeft, long *pTop, long *pWidth, long *pHeight);
+ 	STDMETHODIMP SetDefaultDestinationPosition(void) { return E_NOTIMPL; }
+diff --git a/external/BaseClasses/wxutil.h b/external/BaseClasses/wxutil.h
+index 2686afe..a88181a 100644
+--- a/external/BaseClasses/wxutil.h
++++ b/external/BaseClasses/wxutil.h
+@@ -53,6 +53,24 @@ public:
+         LeaveCriticalSection(&m_CritSec);
+     };
+ #endif
++    bool TryLock() {
++        if (!TryEnterCriticalSection(&m_CritSec)) return false;
++#ifdef _DEBUG
++        if (m_lockCount++ == 0) m_currentOwner = GetCurrentThreadId();
++#endif
++        return true;
++    }
++};
++
++class CAutoTryLock final {
++    CCritSec* m_acquired;
++public:
++    explicit CAutoTryLock(CCritSec* section)
++        : m_acquired(section->TryLock() ? section : nullptr) {}
++    CAutoTryLock(const CAutoTryLock&) = delete;
++    CAutoTryLock& operator=(const CAutoTryLock&) = delete;
++    ~CAutoTryLock() { if (m_acquired) m_acquired->Unlock(); }
++    explicit operator bool() const { return m_acquired != nullptr; }
+ };
+ 
+ //

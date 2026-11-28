@@ -1,0 +1,267 @@
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -516,7 +516,7 @@
+ #ifdef MODULE_NAME_IS_direct3d11
+     /* The embedding player owns its taskbar preview. Avoid synchronous shell
+      * COM work on the render thread when its native window changes size. */
+-    if (sys->hparent && GetPropW(sys->hwnd, L"MediaPlayer.VlcAcceptedHost.v1"))
++    if (!sys->hwnd || (sys->hparent && GetPropW(sys->hwnd, L"MediaPlayer.VlcAcceptedHost.v1")))
+         return;
+ #endif
+     /* Windows 7 taskbar thumbnail code */
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -162,6 +162,15 @@
+     bool                     check_first_fit;
+     bool                     accepted_host;
+     bool                     size_pending;
++    HANDLE                   composition_surface;
++    HANDLE                   composition_ready;
++    HWND                     composition_host;
++    DWORD                    composition_host_pid;
++    UINT                     composition_message;
++    volatile LONG            *composition_extent;
++    LONG                     buffer_extent;
++    LONG                     published_extent;
++    const video_format_t     *composition_source;
+ 
+     ID3D11InputLayout         *pVertexLayout;
+     ID3D11VertexShader        *flatVSShader;
+@@ -302,6 +311,89 @@
+     return vd->sys->picQuad.i_height;
+ }
+ 
++static bool GetCompositionSize(const vout_display_sys_win32_t *win, UINT *width, UINT *height)
++{
++    const vout_display_sys_t *sys = (const vout_display_sys_t *)win;
++    const video_format_t *source = sys->composition_source;
++    if (!source || !source->i_visible_width || !source->i_visible_height ||
++        !source->i_sar_num || !source->i_sar_den)
++        return false;
++    vout_display_cfg_t cfg = { 0 };
++    cfg.display.sar.num = cfg.display.sar.den = cfg.zoom.num = cfg.zoom.den = 1;
++    vout_display_GetDefaultDisplaySize(width, height, source, &cfg);
++    return *width && *height && *width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
++           *height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
++}
++
++/* One isolated playback session can replace its vout. Only the current
++ * binding can publish readiness or clear it on destruction. The hot path
++ * for an unchanged extent never takes this lock or posts a message. */
++static SRWLOCK composition_lock = SRWLOCK_INIT;
++static vout_display_sys_t *composition_binding;
++
++static void NotifyCompositionHost(vout_display_sys_t *sys)
++{
++    DWORD pid = 0;
++    HWND root = GetAncestor(sys->composition_host, GA_ROOT);
++    if (root && sys->composition_message && GetWindowThreadProcessId(root, &pid) &&
++        pid == sys->composition_host_pid)
++        PostMessageW(root, sys->composition_message, 0, 0);
++}
++
++static void ResetComposition(vout_display_sys_t *sys, bool bind)
++{
++    if (!sys->composition_extent) return;
++    AcquireSRWLockExclusive(&composition_lock);
++    if (bind || composition_binding == sys) {
++        composition_binding = bind ? sys : NULL;
++        LONG previous = InterlockedExchange(sys->composition_extent, 0);
++        ResetEvent(sys->composition_ready);
++        if (previous) NotifyCompositionHost(sys);
++    }
++    ReleaseSRWLockExclusive(&composition_lock);
++}
++
++static void PublishComposition(vout_display_sys_t *sys)
++{
++    if (!sys->composition_extent || sys->buffer_extent == sys->published_extent) return;
++    AcquireSRWLockExclusive(&composition_lock);
++    if (composition_binding == sys) {
++        InterlockedExchange(sys->composition_extent, sys->buffer_extent);
++        if (SetEvent(sys->composition_ready)) {
++            sys->published_extent = sys->buffer_extent;
++            NotifyCompositionHost(sys);
++        }
++    }
++    ReleaseSRWLockExclusive(&composition_lock);
++}
++
++#if !VLC_WINSTORE_APP
++static bool ReadCompositionTarget(vout_display_sys_t *sys)
++{
++    wchar_t target[96], *next;
++    DWORD n = GetEnvironmentVariableW(L"MEDIA_PLAYER_VLC_COMPOSITION_TARGET_V1", target, 96);
++    if (!n) return GetLastError() == ERROR_ENVVAR_NOT_FOUND;
++    if (n >= 96) return false;
++    wchar_t *at = target;
++    HANDLE values[4];
++    for (unsigned i=0; i<4; ++i) {
++        if (*at < L'0' || *at > L'9') return false;
++        const unsigned long long value = wcstoull(at, &next, 10);
++        if (!value || value >= UINTPTR_MAX || *next != (i<3 ? L':' : L'\0')) return false;
++        values[i] = (HANDLE)(uintptr_t)value;
++        at = next + 1;
++    }
++    sys->composition_extent = MapViewOfFile(values[2], FILE_MAP_WRITE, 0, 0, sizeof(LONG));
++    if (!sys->composition_extent) return false;
++    sys->composition_surface = values[0];
++    sys->composition_ready = values[1];
++    sys->composition_host = (HWND)values[3];
++    GetWindowThreadProcessId(sys->composition_host, &sys->composition_host_pid);
++    sys->composition_message = RegisterWindowMessageW(L"MediaPlayer.CompositionChanged.v1");
++    return true;
++}
++#endif
++
+ static int Open(vlc_object_t *object)
+ {
+     vout_display_t *vd = (vout_display_t *)object;
+@@ -328,6 +420,16 @@
+ 
+     ret = OpenCoreW(vd);
+     bool external_device = ret == VLC_SUCCESS;
++#if !VLC_WINSTORE_APP
++    if (!ReadCompositionTarget(sys)) goto error;
++    if (sys->composition_surface) {
++        if (external_device) goto error;
++        sys->composition_source = &vd->source;
++        sys->sys.src_fmt = &vd->source;
++        sys->sys.pf_GetWindowSize = GetCompositionSize;
++    }
++    else
++#endif
+ #if VLC_WINSTORE_APP
+     if (!external_device)
+         return ret;
+@@ -347,10 +449,10 @@
+     }
+ 
+ #if !VLC_WINSTORE_APP
+-    sys->check_first_fit = !external_device;
++    sys->check_first_fit = !external_device && !sys->composition_surface;
+     sys->accepted_host = !external_device && sys->sys.hparent &&
+         GetPropW(sys->sys.hwnd, L"MediaPlayer.VlcAcceptedHost.v1") != NULL;
+-    if (!external_device)
++    if (!external_device && !sys->composition_surface)
+         EventThreadUpdateTitle(vd->sys->sys.event, VOUT_TITLE " (Direct3D11 output)");
+ #endif
+     msg_Dbg(vd, "Direct3D11 device adapter successfully initialized");
+@@ -388,9 +490,12 @@
+ {
+     vout_display_t * vd = (vout_display_t *)object;
+ 
++    ResetComposition(vd->sys, false);
+     Direct3D11Close(vd);
+     CommonClean(vd);
+     Direct3D11Destroy(vd);
++    if (vd->sys->composition_extent)
++        UnmapViewOfFile((const void *)vd->sys->composition_extent);
+     free(vd->sys);
+ }
+ 
+@@ -643,7 +748,10 @@
+     ID3D11Texture2D* pBackBuffer;
+     UINT window_width, window_height;
+     bool proc_upscale = sys->upscaleMode == upscale_VideoProcessor || sys->upscaleMode == upscale_SuperResolution;
+-    if ((sys->sys.pf_GetWindowSize != GetWinRTSize && !proc_upscale)
++    if (sys->composition_surface) {
++        if (!GetCompositionSize(&sys->sys, &window_width, &window_height)) return E_INVALIDARG;
++    }
++    else if ((sys->sys.pf_GetWindowSize != GetWinRTSize && !proc_upscale)
+     || !sys->sys.pf_GetWindowSize(&sys->sys, &window_width, &window_height))
+     {
+         window_width  = RECTWidth(sys->sys.rect_dest_clipped);
+@@ -684,7 +792,7 @@
+     if (sys->d3drenderTargetView) {
+         /* A resize can arrive after Prepare bound this private output and
+          * before Present unbound it. Release that binding before ResizeBuffers. */
+-        if (sys->accepted_host) {
++        if (sys->accepted_host || sys->composition_surface) {
+             ID3D11RenderTargetView *bound = NULL;
+             d3d11_device_lock(&sys->d3d_dev);
+             ID3D11DeviceContext_OMGetRenderTargets(sys->d3d_dev.d3dcontext, 1, &bound, NULL);
+@@ -720,6 +828,7 @@
+     }
+ 
+     /* D3D11_RenderQuad binds only the color target for both picture and subtitles. */
++    if (sys->composition_surface) sys->buffer_extent = (LONG)((window_width << 16) | window_height);
+     return S_OK;
+ }
+ 
+@@ -1344,6 +1453,7 @@
+     memset(&presentParams, 0, sizeof(presentParams));
+     d3d11_device_lock( &sys->d3d_dev );
+     HRESULT hr = IDXGISwapChain1_Present1(sys->dxgiswapChain, 0, 0, &presentParams);
++    if (hr == S_OK) PublishComposition(sys);
+     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+     {
+         /* TODO device lost */
+@@ -1418,7 +1528,7 @@
+ }
+ #endif
+ 
+-static IDXGIOutput *GetDXGIOutput(IDXGISwapChain1 *dxgiswapChain, d3d11_device_t *d3d_dev)
++static IDXGIOutput *GetDXGIOutput(IDXGISwapChain1 *dxgiswapChain, d3d11_device_t *d3d_dev, HWND host)
+ {
+     IDXGIOutput *dxgiOutput = NULL;
+     if (FAILED(IDXGISwapChain_GetContainingOutput( dxgiswapChain, &dxgiOutput )))
+@@ -1426,6 +1536,21 @@
+         // GetContainingOutput fails in UWP
+         IDXGIAdapter *dxgiadapter = D3D11DeviceAdapter(d3d_dev->d3ddevice);
+         if (likely(dxgiadapter!=NULL)) {
++            // A composition swap chain has no HWND. Match the shell monitor
++            // on its device adapter before consulting the existing fallback.
++            HMONITOR monitor = host ? MonitorFromWindow(GetAncestor(host,GA_ROOT),MONITOR_DEFAULTTONEAREST) : NULL;
++            if (monitor) {
++                for (UINT i=0;; ++i) {
++                    IDXGIOutput *candidate = NULL;
++                    if (FAILED(IDXGIAdapter_EnumOutputs(dxgiadapter,i,&candidate))) break;
++                    DXGI_OUTPUT_DESC desc;
++                    if (SUCCEEDED(IDXGIOutput_GetDesc(candidate,&desc)) && desc.Monitor == monitor) {
++                        IDXGIAdapter_Release(dxgiadapter);
++                        return candidate;
++                    }
++                    IDXGIOutput_Release(candidate);
++                }
++            }
+             // Get the first usable output (monitor)
+             for (UINT adapter=0;;adapter++)
+             {
+@@ -1512,7 +1637,7 @@
+ 
+ #ifdef HAVE_DXGI1_6_H
+     if (sys->hdrMode == hdr_Auto || sys->hdrMode == hdr_Fake) // match the screen
+-    if ((dxgiOutput = GetDXGIOutput( sys->dxgiswapChain, &sys->d3d_dev )) != NULL)
++    if ((dxgiOutput = GetDXGIOutput( sys->dxgiswapChain, &sys->d3d_dev, sys->composition_host )) != NULL)
+     {
+         IDXGIOutput6 *dxgiOutput6 = NULL;
+         if (SUCCEEDED(IDXGIOutput_QueryInterface( dxgiOutput, &IID_IDXGIOutput6, (void **)&dxgiOutput6 )))
+@@ -1747,9 +1872,25 @@
+ 
+         FillSwapChainDesc(vd, &scd);
+ 
+-        hr = IDXGIFactory2_CreateSwapChainForHwnd(dxgifactory, (IUnknown *)sys->d3d_dev.d3ddevice,
++        if (sys->composition_surface) {
++            IDXGIFactoryMedia *media = NULL;
++            hr = IDXGIFactory2_QueryInterface(dxgifactory, &IID_IDXGIFactoryMedia, (void **)&media);
++            if (SUCCEEDED(hr)) {
++                scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++                scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
++                scd.Scaling = DXGI_SCALING_STRETCH;
++                if (GetCompositionSize(&sys->sys, &scd.Width, &scd.Height))
++                    hr = IDXGIFactoryMedia_CreateSwapChainForCompositionSurfaceHandle(media,
++                        (IUnknown *)sys->d3d_dev.d3ddevice, sys->composition_surface, &scd, NULL, &sys->dxgiswapChain);
++                else
++                    hr = E_INVALIDARG;
++                IDXGIFactoryMedia_Release(media);
++                if (SUCCEEDED(hr)) ResetComposition(sys, true);
++            }
++        }
++        else hr = IDXGIFactory2_CreateSwapChainForHwnd(dxgifactory, (IUnknown *)sys->d3d_dev.d3ddevice,
+                                                 sys->sys.hvideownd, &scd, NULL, NULL, &sys->dxgiswapChain);
+-        if (hr == DXGI_ERROR_INVALID_CALL && scd.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
++        if (!sys->composition_surface && hr == DXGI_ERROR_INVALID_CALL && scd.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+         {
+             msg_Warn(vd, "10 bits swapchain failed, try 8 bits");
+             scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;

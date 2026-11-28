@@ -1,0 +1,405 @@
+diff --git a/src/input/decoder.h b/src/input/decoder.h
+index 5b39e3e..b1a5047 100644
+--- a/src/input/decoder.h
++++ b/src/input/decoder.h
+@@ -37,6 +37,7 @@ decoder_t *input_DecoderNew( input_thread_t *, es_format_t *, input_clock_t *,
+  * done for proper vout/aout pausing.
+  */
+ void input_DecoderChangePause( decoder_t *, bool b_paused, vlc_tick_t i_date );
++bool input_DecoderSetPausedVideoPreroll( decoder_t *, vlc_tick_t );
+ 
+ /**
+  * This function changes the delay.
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 0958e45..f6c0ceb 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -113,6 +113,10 @@ struct decoder_owner_sys_t
+     /* -- Theses variables need locking on read *and* write -- */
+     /* Preroll */
+     int64_t i_preroll_end;
++    /* Protected by lock. This is a demux display PTS in the decoder's
++     * original clock, tied to the current paused seek, never a DTS. */
++    vlc_tick_t paused_seek_target;
++    picture_t *paused_seek_last;
+     /* Pause */
+     vlc_tick_t pause_date;
+     unsigned frames_countdown;
+@@ -1005,19 +1009,45 @@ static int DecoderQueueCc( decoder_t *p_videodec, block_t *p_cc,
+ }
+ 
+ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+-                             unsigned *restrict pi_lost_sum )
++                             unsigned *restrict pi_lost_sum, uint64_t drained_seek )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+     vout_thread_t  *p_vout = p_owner->p_vout;
+     bool prerolled;
+ 
+     vlc_mutex_lock( &p_owner->lock );
+-    if( p_owner->i_preroll_end > p_picture->date )
++    const uint64_t generation = p_owner->video_seek_serial;
++    bool selecting = p_owner->paused_seek_target > VLC_TICK_INVALID;
++    bool flushing = false;
++    if( selecting )
++    {
++        vlc_fifo_Lock( p_owner->p_fifo );
++        flushing = p_owner->flushing;
++        vlc_fifo_Unlock( p_owner->p_fifo );
++    }
++    if( flushing || (drained_seek && (drained_seek != generation || !selecting)) ||
++        p_owner->i_preroll_end > p_picture->date )
+     {
+         vlc_mutex_unlock( &p_owner->lock );
+         picture_Release( p_picture );
+         return -1;
+     }
++    if( selecting && !drained_seek && p_picture->date < p_owner->paused_seek_target )
++    {
++        /* Retain at most one genuine decoded picture. At EOF the requested
++         * instant may fall in the final frame's interval, or a final reference
++         * packet may have failed to produce a displayed picture. */
++        picture_t *release = p_picture;
++        if( p_picture->date > VLC_TICK_INVALID &&
++            (!p_owner->paused_seek_last || p_picture->date > p_owner->paused_seek_last->date) )
++        {
++            release = p_owner->paused_seek_last;
++            p_owner->paused_seek_last = p_picture;
++        }
++        vlc_mutex_unlock( &p_owner->lock );
++        if( release ) picture_Release( release );
++        return -1;
++    }
+ 
+     prerolled = p_owner->i_preroll_end > INT64_MIN;
+     p_owner->i_preroll_end = INT64_MIN;
+@@ -1049,6 +1079,12 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+ 
+     DecoderWaitUnblock( p_dec );
+ 
++    if( generation != p_owner->video_seek_serial ||
++        (drained_seek && p_owner->paused_seek_target == VLC_TICK_INVALID) )
++    {
++        vlc_mutex_unlock( &p_owner->lock );
++        goto discard;
++    }
+     if( p_owner->b_waiting )
+     {
+         assert( p_owner->b_first );
+@@ -1063,7 +1099,16 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     DecoderFixTs( p_dec, &p_picture->date, NULL, NULL,
+                   &i_rate, DECODER_BOGUS_VIDEO_DELAY );
+ 
++    picture_t *last = NULL;
++    if( selecting && p_vout &&
++        (p_picture->b_force || p_picture->date > VLC_TICK_INVALID) )
++    {
++        p_owner->paused_seek_target = VLC_TICK_INVALID;
++        last = p_owner->paused_seek_last;
++        p_owner->paused_seek_last = NULL;
++    }
+     vlc_mutex_unlock( &p_owner->lock );
++    if( last ) picture_Release( last );
+ 
+     if( p_vout == NULL )
+         goto discard;
+@@ -1073,8 +1118,9 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         /* A picture from a decode already in progress must not spend the
+          * new seek's baseline/step budget. Decoder flush precedes new work. */
+         vlc_fifo_Lock( p_owner->p_fifo );
+-        const bool discard_old = p_owner->flushing && p_owner->video_seek_paused;
+-        if( !p_owner->flushing )
++        const bool discard_old = (p_owner->flushing && p_owner->video_seek_paused) ||
++                                 p_owner->video_seek_serial != generation;
++        if( !discard_old && !p_owner->flushing )
+         {
+             p_owner->video_seek_needs_picture = false;
+             if( p_owner->paused && p_owner->frames_countdown > 0 )
+@@ -1139,7 +1185,7 @@ static int DecoderQueueVideo( decoder_t *p_dec, picture_t *p_pic )
+     unsigned i_lost = 0;
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+ 
+-    int ret = DecoderPlayVideo( p_dec, p_pic, &i_lost );
++    int ret = DecoderPlayVideo( p_dec, p_pic, &i_lost, 0 );
+ 
+     p_owner->pf_update_stat( p_owner, 1, i_lost );
+     return ret;
+@@ -1636,6 +1682,7 @@ static void *DecoderThread( void *p_data )
+              * drain. Pass p_block = NULL to decoder just once. */
+         }
+ 
++        const uint64_t decode_generation = p_owner->video_seek_serial;
+         vlc_fifo_Unlock( p_owner->p_fifo );
+ 
+         int canc = vlc_savecancel();
+@@ -1644,6 +1691,22 @@ static void *DecoderThread( void *p_data )
+         if( p_block == NULL )
+         {   /* Draining: the decoder is drained and all decoded buffers are
+              * queued to the output at this point. Now drain the output. */
++            if( p_owner->input_category == VIDEO_ES )
++            {
++                vlc_mutex_lock( &p_owner->lock );
++                picture_t *last = NULL;
++                if( decode_generation == p_owner->video_seek_serial )
++                {
++                    last = p_owner->paused_seek_last;
++                    p_owner->paused_seek_last = NULL;
++                }
++                vlc_mutex_unlock( &p_owner->lock );
++                if( last )
++                {
++                    unsigned lost = 0;
++                    DecoderPlayVideo( p_dec, last, &lost, decode_generation );
++                }
++            }
+             if( p_owner->p_aout != NULL )
+                 aout_DecFlush( p_owner->p_aout, true );
+         }
+@@ -1651,12 +1714,13 @@ static void *DecoderThread( void *p_data )
+ 
+         /* TODO? Wait for draining instead of polling. */
+         vlc_mutex_lock( &p_owner->lock );
+-        if( p_owner->b_draining && (p_block == NULL) )
++        vlc_fifo_Lock( p_owner->p_fifo );
++        if( p_owner->b_draining && p_block == NULL &&
++            decode_generation == p_owner->video_seek_serial )
+         {
+             p_owner->b_draining = false;
+             p_owner->drained = true;
+         }
+-        vlc_fifo_Lock( p_owner->p_fifo );
+         vlc_cond_signal( &p_owner->wait_acknowledge );
+         vlc_mutex_unlock( &p_owner->lock );
+     }
+@@ -1722,6 +1786,8 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+     p_owner->b_draining = false;
+     p_owner->input_category = fmt->i_cat;
+     p_owner->video_seek_serial = 0;
++    p_owner->paused_seek_target = VLC_TICK_INVALID;
++    p_owner->paused_seek_last = NULL;
+     p_owner->video_seek_paused = false;
+     p_owner->video_seek_needs_picture = false;
+     p_owner->drained = false;
+@@ -1837,6 +1903,8 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+ static void DeleteDecoder( decoder_t * p_dec )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
++    if( p_owner->paused_seek_last )
++        picture_Release( p_owner->paused_seek_last );
+ 
+     msg_Dbg( p_dec, "killing decoder fourcc `%4.4s'",
+              (char*)&p_dec->fmt_in.i_codec );
+@@ -2136,6 +2204,19 @@ void input_DecoderDrain( decoder_t *p_dec )
+     vlc_fifo_Unlock( p_owner->p_fifo );
+ }
+ 
++bool input_DecoderSetPausedVideoPreroll( decoder_t *p_dec, vlc_tick_t target )
++{
++    decoder_owner_sys_t *p_owner = p_dec->p_owner;
++    vlc_mutex_lock( &p_owner->lock );
++    vlc_fifo_Lock( p_owner->p_fifo );
++    const bool active = p_owner->paused && p_owner->video_seek_needs_picture &&
++                        p_owner->video_seek_serial != 0 && target > VLC_TICK_INVALID;
++    if( active ) p_owner->paused_seek_target = target;
++    vlc_fifo_Unlock( p_owner->p_fifo );
++    vlc_mutex_unlock( &p_owner->lock );
++    return active;
++}
++
+ /**
+  * Requests that the decoder immediately discard all pending buffers.
+  * This is useful when seeking or when deselecting a stream.
+@@ -2145,6 +2226,7 @@ void input_DecoderFlush( decoder_t *p_dec )
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+     const bool video = p_owner->input_category == VIDEO_ES;
+ 
++    picture_t *last = NULL;
+     if( video )
+         vlc_mutex_lock( &p_owner->lock );
+     vlc_fifo_Lock( p_owner->p_fifo );
+@@ -2156,7 +2238,12 @@ void input_DecoderFlush( decoder_t *p_dec )
+         if( ++p_owner->video_seek_serial == 0 )
+             ++p_owner->video_seek_serial;
+         p_owner->video_seek_paused = p_owner->paused;
++        p_owner->b_draining = false;
++        p_owner->drained = false;
+         p_owner->video_seek_needs_picture = true;
++        p_owner->paused_seek_target = VLC_TICK_INVALID;
++        last = p_owner->paused_seek_last;
++        p_owner->paused_seek_last = NULL;
+         p_owner->frames_countdown = p_owner->video_seek_paused ? 1 : 0;
+         /* Queue the logical reset before releasing the decoder and before
+          * the input can accept a later step. This does not wait for vout. */
+@@ -2173,6 +2260,7 @@ void input_DecoderFlush( decoder_t *p_dec )
+     vlc_fifo_Unlock( p_owner->p_fifo );
+     if( video )
+         vlc_mutex_unlock( &p_owner->lock );
++    if( last ) picture_Release( last );
+     block_ChainRelease( discard );
+ }
+ 
+@@ -2285,6 +2373,7 @@ void input_DecoderChangePause( decoder_t *p_dec, bool b_paused, vlc_tick_t i_dat
+      * while the input is paused (e.g. add sub file), then b_paused is
+      * (incorrectly) false. FIXME: This is a bug in the decoder owner. */
+     const bool video = p_owner->input_category == VIDEO_ES;
++    picture_t *last = NULL;
+     if( video && !b_paused )
+         vlc_mutex_lock( &p_owner->lock );
+     vlc_fifo_Lock( p_owner->p_fifo );
+@@ -2292,12 +2381,19 @@ void input_DecoderChangePause( decoder_t *p_dec, bool b_paused, vlc_tick_t i_dat
+     p_owner->pause_date = i_date;
+     p_owner->frames_countdown =
+         b_paused && video && p_owner->video_seek_needs_picture ? 1 : 0;
++    if( video && !b_paused )
++    {
++        p_owner->paused_seek_target = VLC_TICK_INVALID;
++        last = p_owner->paused_seek_last;
++        p_owner->paused_seek_last = NULL;
++    }
+     if( video && !b_paused && p_owner->p_vout )
+         vout_ClearStepRequests( p_owner->p_vout );
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_fifo_Unlock( p_owner->p_fifo );
+     if( video && !b_paused )
+         vlc_mutex_unlock( &p_owner->lock );
++    if( last ) picture_Release( last );
+ }
+ 
+ void input_DecoderChangeDelay( decoder_t *p_dec, vlc_tick_t i_delay )
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index bb48fb9..62651d8 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -95,6 +95,7 @@ struct es_out_id_t
+     decoder_t   *p_dec_record;
+ 
+     vlc_tick_t  i_pts_level;
++    bool b_decoded_video_preroll;
+ 
+     /* Fields for Video with CC */
+     struct
+@@ -603,6 +604,8 @@ static void EsOutChangePause( es_out_t *out, bool b_paused, vlc_tick_t i_date )
+         }
+         EsOutProgramChangePause( out, false, i_date );
+         EsOutDecodersChangePause( out, false, i_date );
++        for( int i = 0; i < p_sys->i_es; ++i )
++            p_sys->es[i]->b_decoded_video_preroll = false;
+ 
+         EsOutProgramsChangeRate( out );
+     }
+@@ -639,6 +642,7 @@ static void EsOutChangePosition( es_out_t *out )
+             }
+         }
+         p_es->i_pts_level = VLC_TICK_INVALID;
++        p_es->b_decoded_video_preroll = false;
+     }
+ 
+     for( int i = 0; i < p_sys->i_pgrm; i++ ) {
+@@ -1629,6 +1633,7 @@ static es_out_id_t *EsOutAddSlave( es_out_t *out, const es_format_t *fmt, es_out
+     es->cc.i_bitmap = 0;
+     es->p_master = p_master;
+     es->i_pts_level = VLC_TICK_INVALID;
++    es->b_decoded_video_preroll = false;
+ 
+     TAB_APPEND( p_sys->i_es, p_sys->es, es );
+ 
+@@ -2098,8 +2103,11 @@ static int EsOutSend( es_out_t *out, es_out_id_t *es, block_t *p_block )
+ 
+         /* If i_date is still invalid (first/all non dated), expect to be in preroll */
+ 
+-        if( i_date == VLC_TICK_INVALID ||
+-            es->i_pts_level < p_sys->i_preroll_end )
++        /* B frames are submitted in decode order. While the paused video
++         * decoder selects by decoded PTS, allow delayed output from every
++         * packet, including the last packet before a drain. */
++        if( !(p_sys->b_paused && es->b_decoded_video_preroll) &&
++            (i_date == VLC_TICK_INVALID || es->i_pts_level < p_sys->i_preroll_end) )
+             p_block->i_flags |= BLOCK_FLAG_PREROLL;
+     }
+ 
+@@ -2633,6 +2641,12 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+             return VLC_EGENERIC;
+ 
+         p_sys->i_preroll_end = i_date;
++        for( int i = 0; p_sys->b_paused && i < p_sys->i_es; ++i )
++        {
++            es_out_id_t *es = p_sys->es[i];
++            if( es->p_dec && es->fmt.i_cat == VIDEO_ES )
++                es->b_decoded_video_preroll = input_DecoderSetPausedVideoPreroll( es->p_dec, i_date );
++        }
+ 
+         return VLC_SUCCESS;
+     }
+@@ -2912,11 +2926,20 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+     }
+     case ES_OUT_SET_EOS:
+     {
++        bool paused_video_seek = false;
+         for (int i = 0; i < p_sys->i_es; i++) {
+             es_out_id_t *id = p_sys->es[i];
+             if (id->p_dec != NULL)
++            {
+                 input_DecoderDrain(id->p_dec);
++                paused_video_seek |= id->b_decoded_video_preroll;
++            }
+         }
++        /* A paused input no longer polls the buffer after demux EOF. Its
++         * final decoded pictures still need the normal clock reference. */
++        if (p_sys->b_paused && p_sys->b_buffering && p_sys->p_pgrm &&
++            paused_video_seek)
++            EsOutDecodersStopBuffering(out, true);
+         return VLC_SUCCESS;
+     }
+ 
+diff --git a/src/input/input.c b/src/input/input.c
+index 3f0f769..3fd33fd 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -2022,6 +2022,23 @@ static void ControlInsertDemuxFilter( input_thread_t* p_input, const char* psz_d
+         msg_Dbg(p_input, "Failed to create demux filter %s", psz_demux_chain);
+ }
+ 
++/* Duration is the exclusive end of the media timeline. A paused video
++ * inspection there needs the last addressable tick; the decoder supplies
++ * the actual presentation timestamp when its delayed pictures drain. */
++static bool PausedVideoEndTime( input_thread_t *input, vlc_tick_t *last )
++{
++    input_thread_private_t *priv = input_priv( input );
++    if( priv->i_state != PAUSE_S || priv->b_fast_seek ||
++        var_GetInteger( input, "video-es" ) < 0 )
++        return false;
++    vlc_tick_t duration;
++    if( demux_Control( priv->master->p_demux, DEMUX_GET_LENGTH, &duration ) ||
++        duration <= 0 )
++        return false;
++    *last = duration - 1;
++    return true;
++}
++
+ static bool Control( input_thread_t *p_input,
+                      int i_type, vlc_value_t val )
+ {
+@@ -2047,6 +2064,12 @@ static bool Control( input_thread_t *p_input,
+                 f_pos = 0.f;
+             else if( f_pos > 1.f )
+                 f_pos = 1.f;
++            vlc_tick_t last;
++            if( f_pos == 1.f && PausedVideoEndTime( p_input, &last ) )
++            {
++                val.i_int = last;
++                return Control( p_input, INPUT_CONTROL_SET_TIME, val );
++            }
+             /* Reset the decoders states and clock sync (before calling the demuxer */
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );
+             if( demux_Control( input_priv(p_input)->master->p_demux, DEMUX_SET_POSITION,
+@@ -2081,6 +2104,10 @@ static bool Control( input_thread_t *p_input,
+             i_time = val.i_int;
+             if( i_time < 0 )
+                 i_time = 0;
++            vlc_tick_t last;
++            if( i_time >= var_GetInteger( p_input, "length" ) &&
++                PausedVideoEndTime( p_input, &last ) && i_time > last )
++                i_time = last;
+ 
+             /* Reset the decoders states and clock sync (before calling the demuxer */
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );

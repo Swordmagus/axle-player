@@ -1,0 +1,1084 @@
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -2813,6 +2813,8 @@
+         const vlc_tick_t i_date = va_arg( args, vlc_tick_t );
+ 
+         assert( i_date == -1 );
++        /* A seek flush ends output frame-next mode; decoders stay paused. */
++        p_sys->p_next_frame_es = NULL;
+         EsOutChangePosition( out );
+ 
+         return VLC_SUCCESS;
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -320,6 +320,7 @@
+     priv->is_stopped = false;
+     priv->b_recording = false;
+     priv->b_next_frame = false;
++    atomic_init( &priv->display_time_origin, VLC_TICK_INVALID );
+     priv->i_rate = INPUT_RATE_DEFAULT;
+     memset( &priv->bookmark, 0, sizeof(priv->bookmark) );
+     TAB_INIT( priv->i_bookmark, priv->pp_bookmark );
+@@ -1342,6 +1343,19 @@
+     }
+ }
+ 
++static vlc_tick_t InputDisplayTimeOrigin( const demux_t *demux )
++{
++    const module_t *module = demux->p_module;
++    if( module == NULL || !module_provides( module, "demux" ) )
++        return VLC_TICK_INVALID;
++
++    /* Inspect the actual demuxer. Its byte stream is a different object,
++     * and a demux filter can change the upstream timeline. */
++    const char *name = module_get_object( module );
++    return !strcmp( name, "mkv" ) || !strcmp( name, "mp4" )
++        ? VLC_TICK_0 : VLC_TICK_INVALID;
++}
++
+ static int Init( input_thread_t * p_input )
+ {
+     input_thread_private_t *priv = input_priv(p_input);
+@@ -1379,6 +1393,7 @@
+     if( master == NULL )
+         goto error;
+     priv->master = master;
++    atomic_store( &priv->display_time_origin, InputDisplayTimeOrigin( master->p_demux ) );
+ 
+     InitTitle( p_input );
+ 
+@@ -1998,7 +2013,11 @@
+     input_source_t *p_inputSource = input_priv(p_input)->master;
+     demux_t *p_filtered_demux = demux_FilterChainNew( p_inputSource->p_demux, psz_demux_chain );
+     if ( p_filtered_demux != NULL )
++    {
++        if ( p_filtered_demux != p_inputSource->p_demux )
++            atomic_store( &input_priv(p_input)->display_time_origin, VLC_TICK_INVALID );
+         p_inputSource->p_demux = p_filtered_demux;
++    }
+     else if ( psz_demux_chain != NULL )
+         msg_Dbg(p_input, "Failed to create demux filter %s", psz_demux_chain);
+ }
+@@ -2042,6 +2061,7 @@
+                     SlaveSeek( p_input );
+                 input_priv(p_input)->master->b_eof = false;
+ 
++                input_priv(p_input)->b_next_frame = false;
+                 b_force_update = true;
+             }
+             break;
+@@ -2094,6 +2114,7 @@
+                     SlaveSeek( p_input );
+                 input_priv(p_input)->master->b_eof = false;
+ 
++                input_priv(p_input)->b_next_frame = false;
+                 b_force_update = true;
+             }
+             break;
+@@ -2281,8 +2302,9 @@
+                 break;
+ 
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );
+-            demux_Control( input_priv(p_input)->master->p_demux,
+-                           DEMUX_SET_TITLE, i_title );
++            if( demux_Control( input_priv(p_input)->master->p_demux,
++                           DEMUX_SET_TITLE, i_title ) == VLC_SUCCESS )
++                input_priv(p_input)->b_next_frame = false;
+             input_SendEventTitle( p_input, i_title );
+             break;
+         }
+@@ -2324,8 +2346,9 @@
+                 break;
+ 
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );
+-            demux_Control( input_priv(p_input)->master->p_demux,
+-                           DEMUX_SET_SEEKPOINT, i_seekpoint );
++            if( demux_Control( input_priv(p_input)->master->p_demux,
++                           DEMUX_SET_SEEKPOINT, i_seekpoint ) == VLC_SUCCESS )
++                input_priv(p_input)->b_next_frame = false;
+             input_SendEventSeekpoint( p_input, i_title, i_seekpoint );
+             if( input_priv(p_input)->i_slave > 0 )
+                 SlaveSeek( p_input );
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -39,6 +39,7 @@
+ #include <stdlib.h>                                                /* free() */
+ #include <string.h>
+ #include <assert.h>
++#include <limits.h>
+ 
+ #include <vlc_vout.h>
+ 
+@@ -54,6 +55,7 @@
+ #include "display.h"
+ #include "window.h"
+ #include "../misc/variables.h"
++#include "../misc/picture.h"
+ 
+ /*****************************************************************************
+  * Local prototypes
+@@ -131,6 +133,8 @@
+ 
+     /* */
+     vout->p = (vout_thread_sys_t*)&vout[1];
++    atomic_init(&vout->p->displayed_source_pts, VLC_TICK_INVALID);
++    atomic_init(&vout->p->source_generation, 1);
+ 
+     vout->p->original = original;
+     vout->p->dpb_size = cfg->dpb_size;
+@@ -285,6 +289,8 @@
+ {
+     vout_thread_t *vout = (vout_thread_t *)object;
+ 
++    vout->p->step.pending = 0;
++
+     /* Make sure the vout was stopped first */
+     //assert(!vout->p_module);
+ 
+@@ -331,6 +337,49 @@
+ void vout_Flush(vout_thread_t *vout, vlc_tick_t date)
+ {
+     vout_control_PushTime(&vout->p->control, VOUT_CONTROL_FLUSH, date);
++    vout_control_WaitEmpty(&vout->p->control);
++}
++
++static void VoutQueueSeek(vout_thread_t *vout, int type, uint64_t serial, bool paused)
++{
++    vout_control_cmd_t cmd;
++    vout_control_cmd_Init(&cmd, type);
++    cmd.u.seek.serial = serial;
++    cmd.u.seek.paused = paused;
++    vout_control_Push(&vout->p->control, &cmd);
++}
++
++void vout_BeginVideoSeek(vout_thread_t *vout, uint64_t serial, bool already_paused)
++{
++    VoutQueueSeek(vout, VOUT_CONTROL_SEEK_BEGIN, serial, already_paused);
++}
++
++void vout_ApplyVideoSeek(vout_thread_t *vout, uint64_t serial, bool already_paused)
++{
++    VoutQueueSeek(vout, VOUT_CONTROL_SEEK_APPLY, serial, already_paused);
++    vout_control_WaitEmpty(&vout->p->control);
++}
++
++void vout_ClearStepRequests(vout_thread_t *vout)
++{
++    vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_CLEAR_STEPS);
++}
++
++void vout_FlushDecoderPreroll(vout_thread_t *vout)
++{
++    vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_DECODER_PREROLL_FLUSH);
++    vout_control_WaitEmpty(&vout->p->control);
++}
++
++void vout_FlushDecodedDate(vout_thread_t *vout, vlc_tick_t date)
++{
++    vout_control_PushTime(&vout->p->control, VOUT_CONTROL_DECODED_DATE_FLUSH, date);
++    vout_control_WaitEmpty(&vout->p->control);
++}
++
++void vout_CancelDecoderPictures(vout_thread_t *vout, bool canceled)
++{
++    vout_control_PushBool(&vout->p->control, VOUT_CONTROL_DECODER_POOL_CANCEL, canceled);
+     vout_control_WaitEmpty(&vout->p->control);
+ }
+ 
+@@ -422,11 +471,14 @@
+  * Becareful, after vout_PutPicture is called, picture_t::p_next cannot be
+  * read/used.
+  */
+-void vout_PutPicture(vout_thread_t *vout, picture_t *picture)
++static void VoutPutPicture(vout_thread_t *vout, picture_t *picture, vlc_tick_t source_pts)
+ {
+     picture->p_next = NULL;
+     if (picture_pool_OwnsPic(vout->p->decoder_pool, picture))
+     {
++        picture_priv_t *owned = (picture_priv_t *)picture;
++        owned->source_pts = source_pts;
++        owned->source_generation = atomic_load(&vout->p->source_generation);
+         picture_fifo_Push(vout->p->decoder_fifo, picture);
+ 
+         vout_control_Wake(&vout->p->control);
+@@ -438,6 +490,22 @@
+          * "vout display" API change. */
+         picture_Release(picture);
+     }
++}
++
++void vout_PutPicture(vout_thread_t *vout, picture_t *picture)
++{
++    VoutPutPicture(vout, picture, VLC_TICK_INVALID);
++}
++
++void vout_PutDecodedPicture(vout_thread_t *vout, picture_t *picture, vlc_tick_t source_pts)
++{
++    VoutPutPicture(vout, picture, source_pts);
++}
++
++vlc_tick_t vout_DisplayedSourceTime(vout_thread_t *vout, const vlc_object_t *input)
++{
++    return vout->p->input == input ? atomic_load(&vout->p->displayed_source_pts)
++                                   : VLC_TICK_INVALID;
+ }
+ 
+ /* */
+@@ -845,7 +913,8 @@
+ 
+ 
+ /* */
+-static int ThreadDisplayPreparePicture(vout_thread_t *vout, bool reuse, bool frame_by_frame)
++static int ThreadDisplayPreparePicture(vout_thread_t *vout, bool reuse, bool frame_by_frame,
++                                       bool allow_fifo)
+ {
+     bool is_late_dropped = vout->p->is_late_dropped && !vout->p->pause.is_on && !frame_by_frame;
+ 
+@@ -859,6 +928,8 @@
+         if (reuse && vout->p->displayed.decoded) {
+             decoded = picture_Hold(vout->p->displayed.decoded);
+         } else {
++            if (!allow_fifo)
++                break;
+             decoded = picture_fifo_Pop(vout->p->decoder_fifo);
+             if (decoded) {
+                 if (is_late_dropped && !decoded->b_force) {
+@@ -979,6 +1050,12 @@
+ 
+     if (!filtered)
+         return VLC_EGENERIC;
++
++    /* A transformed or buffered output cannot inherit an unrelated input PTS. */
++    const picture_priv_t *current = (const picture_priv_t *)sys->displayed.current;
++    const vlc_tick_t source_pts = filtered == sys->displayed.current &&
++        current->source_generation == atomic_load(&sys->source_generation)
++        ? current->source_pts : VLC_TICK_INVALID;
+ 
+     if (filtered->date != vout->p->displayed.current->date)
+         msg_Warn(vout, "Unsupported timestamp modifications done by chain_interactive");
+@@ -1176,30 +1253,52 @@
+     /* Display the direct buffer returned by vout_RenderPicture */
+     vout->p->displayed.date = mdate();
+     vout_display_Display(vd, todisplay, subpic);
++    atomic_store(&sys->displayed_source_pts, source_pts);
++    if (sys->step.seek_state == VOUT_STEP_AWAIT_SEEK_PICTURE)
++        sys->step.seek_state = VOUT_STEP_READY;
+ 
+     vout_statistic_AddDisplayed(&vout->p->statistic, 1);
+ 
+     return VLC_SUCCESS;
+ }
+ 
+-static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+-{
++static bool ThreadHasPendingSteps(vout_thread_t *vout)
++{
++    return vout->p->pause.is_on && vout->p->step.pending > 0
++        && vout->p->step.seek_state == VOUT_STEP_READY;
++}
++
++static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline, bool *advanced)
++{
++    if (advanced)
++        *advanced = false;
+     bool frame_by_frame = !deadline;
+     bool paused = vout->p->pause.is_on;
+     bool first = !vout->p->displayed.current;
+ 
+-    if (first)
+-        if (ThreadDisplayPreparePicture(vout, true, frame_by_frame)) /* FIXME not sure it is ok */
++    if (first) {
++        /* While a step is active, ordinary refresh may reuse the cached
++         * picture. A fresh FIFO arrival belongs to the step path. */
++        const bool allow_fifo = frame_by_frame ||
++            (vout->p->step.seek_state != VOUT_STEP_AWAIT_SEEK_FLUSH &&
++             !ThreadHasPendingSteps(vout));
++        if (ThreadDisplayPreparePicture(vout, !frame_by_frame, frame_by_frame, allow_fifo))
+             return VLC_EGENERIC;
+-
+-    if (!paused || frame_by_frame)
+-        while (!vout->p->displayed.next && !ThreadDisplayPreparePicture(vout, false, frame_by_frame))
++    }
++
++    /* With no current image, one fresh FIFO/filter output is the step.
++     * Do not reuse displayed.decoded or require a second image. */
++    if (frame_by_frame && first && advanced)
++        *advanced = true;
++
++    if (!paused || (frame_by_frame && !first))
++        while (!vout->p->displayed.next && !ThreadDisplayPreparePicture(vout, false, frame_by_frame, true))
+             ;
+ 
+     const vlc_tick_t date = mdate();
+     const vlc_tick_t render_delay = vout_chrono_GetHigh(&vout->p->render) + VOUT_MWAIT_TOLERANCE;
+ 
+-    bool drop_next_frame = frame_by_frame;
++    bool drop_next_frame = frame_by_frame && !first;
+     vlc_tick_t date_next = VLC_TICK_INVALID;
+     if (!paused && vout->p->displayed.next) {
+         date_next = vout->p->displayed.next->date - render_delay;
+@@ -1236,7 +1335,12 @@
+         return VLC_EGENERIC;
+     }
+ 
++    if (frame_by_frame && !first && !vout->p->displayed.next)
++        return VLC_EGENERIC;
++
+     if (drop_next_frame) {
++        if (advanced)
++            *advanced = true;
+         picture_Release(vout->p->displayed.current);
+         vout->p->displayed.current = vout->p->displayed.next;
+         vout->p->displayed.next    = NULL;
+@@ -1316,8 +1420,19 @@
+         vout_window_SetInhibition(window, !is_paused);
+ }
+ 
+-static void ThreadFlush(vout_thread_t *vout, bool below, vlc_tick_t date)
+-{
++static void ThreadResetSteps(vout_thread_t *vout)
++{
++    atomic_store(&vout->p->displayed_source_pts, VLC_TICK_INVALID);
++    atomic_fetch_add(&vout->p->source_generation, 1);
++    vout->p->step.pending = 0;
++    vout->p->step.seek_serial = 0;
++    vout->p->step.seek_state = VOUT_STEP_READY;
++}
++
++static void ThreadFlush(vout_thread_t *vout, bool below, vlc_tick_t date, bool reset_steps)
++{
++    if (reset_steps)
++        ThreadResetSteps(vout);
+     vout->p->step.timestamp = VLC_TICK_INVALID;
+     vout->p->step.last      = VLC_TICK_INVALID;
+ 
+@@ -1339,14 +1454,73 @@
+     vout_FilterFlush(vout->p->display.vd);
+ }
+ 
+-static void ThreadStep(vout_thread_t *vout, vlc_tick_t *duration)
++static void ThreadBeginVideoSeek(vout_thread_t *vout, uint64_t serial, bool paused)
++{
++    ThreadResetSteps(vout);
++    vout->p->step.seek_serial = serial;
++    if (paused) {
++        /* Release stale output so that a decoder already waiting for a pool
++         * picture can reach its own flush. Apply performs the final purge. */
++        ThreadFlush(vout, true, INT64_MAX, false);
++        vout->p->step.seek_state = VOUT_STEP_AWAIT_SEEK_FLUSH;
++    }
++}
++
++static void ThreadApplyVideoSeek(vout_thread_t *vout, uint64_t serial, bool paused)
++{
++    if (serial != vout->p->step.seek_serial) {
++        if (vout->p->step.seek_serial != 0)
++            return; /* A newer reset will purge this output before decode. */
++        /* The vout may have been replaced between begin and apply. */
++        ThreadResetSteps(vout);
++        vout->p->step.seek_serial = serial;
++        if (paused)
++            vout->p->step.seek_state = VOUT_STEP_AWAIT_SEEK_FLUSH;
++    }
++    if (vout->p->step.seek_state != VOUT_STEP_AWAIT_SEEK_FLUSH) {
++        /* A playing seek or a seek superseded by resume has ordinary
++         * presentation timing and uses the original decoder flush. */
++        ThreadFlush(vout, false, VLC_TICK_INVALID + 1, false);
++        return;
++    }
++
++    /* Purge all old output, including forced pictures with invalid dates.
++     * The decoder waits for this control before queuing post-flush output. */
++    ThreadFlush(vout, true, INT64_MAX, false);
++    vout->p->step.seek_state = VOUT_STEP_AWAIT_SEEK_PICTURE;
++}
++
++static void ThreadPreserveSeekPicture(vout_thread_t *vout)
++{
++    if (vout->p->step.seek_state != VOUT_STEP_AWAIT_SEEK_PICTURE || !vout->p->pause.is_on)
++        return;
++
++    /* The decoder can queue the forced base, then request a dated flush
++     * before the following picture. Hand off the base before that flush
++     * can discard it. This is ordinary seek output and spends no credit. */
++    if (!vout->p->displayed.current &&
++        ThreadDisplayPreparePicture(vout, false, true, true))
++        return;
++    ThreadDisplayRenderPicture(vout, true);
++}
++
++/* Vout-thread-owned requests; no caller's duration pointer is retained. */
++static void ThreadDisplayStep(vout_thread_t *vout, vlc_tick_t *duration)
+ {
+     *duration = 0;
++    assert(vout->p->step.pending > 0);
+ 
+     if (vout->p->step.last <= VLC_TICK_INVALID)
+         vout->p->step.last = vout->p->displayed.timestamp;
+ 
+-    if (ThreadDisplayPicture(vout, NULL))
++    bool advanced;
++    int ret = ThreadDisplayPicture(vout, NULL, &advanced);
++    if (advanced)
++        vout->p->step.pending--;
++    /* An unavailable picture keeps its request. A selected picture consumes
++     * exactly one request even if rendering fails; never skip another frame
++     * by silently retrying the same request after a renderer error. */
++    if (ret)
+         return;
+ 
+     vout->p->step.timestamp = vout->p->displayed.timestamp;
+@@ -1357,6 +1531,16 @@
+         vout->p->step.last = vout->p->step.timestamp;
+         /* TODO advance subpicture by the duration ... */
+     }
++}
++
++static void ThreadStep(vout_thread_t *vout, vlc_tick_t *duration)
++{
++    *duration = 0;
++    if (vout->p->step.pending == UINT_MAX)
++        return; /* Saturate fixed-size bookkeeping rather than wrap. */
++    vout->p->step.pending++;
++    if (ThreadHasPendingSteps(vout))
++        ThreadDisplayStep(vout, duration);
+ }
+ 
+ static void ThreadChangeFullscreen(vout_thread_t *vout, bool fullscreen)
+@@ -1546,6 +1730,7 @@
+     vout->p->displayed.timestamp     = VLC_TICK_INVALID;
+     vout->p->displayed.is_interlaced = false;
+ 
++    ThreadResetSteps(vout);
+     vout->p->step.last               = VLC_TICK_INVALID;
+     vout->p->step.timestamp          = VLC_TICK_INVALID;
+ 
+@@ -1570,13 +1755,14 @@
+ 
+ static void ThreadStop(vout_thread_t *vout, vout_display_state_t *state)
+ {
++    ThreadResetSteps(vout);
+     if (vout->p->spu_blend)
+         filter_DeleteBlend(vout->p->spu_blend);
+ 
+     /* Destroy translation tables */
+     if (vout->p->display.vd) {
+         if (vout->p->decoder_pool) {
+-            ThreadFlush(vout, true, INT64_MAX);
++            ThreadFlush(vout, true, INT64_MAX, true);
+             vout_EndWrapper(vout);
+         }
+         vout_CloseWrapper(vout, state);
+@@ -1596,6 +1782,7 @@
+ 
+ static void ThreadInit(vout_thread_t *vout)
+ {
++    ThreadResetSteps(vout);
+     vout->p->dead            = false;
+     vout->p->is_late_dropped = var_InheritBool(vout, "drop-late-frames");
+     vout->p->pause.is_on     = false;
+@@ -1606,6 +1793,7 @@
+ 
+ static void ThreadClean(vout_thread_t *vout)
+ {
++    ThreadResetSteps(vout);
+     vout_chrono_Clean(&vout->p->render);
+     vout->p->dead = true;
+     vout_control_Dead(&vout->p->control);
+@@ -1614,6 +1802,7 @@
+ static int ThreadReinit(vout_thread_t *vout,
+                         const vout_configuration_t *cfg)
+ {
++    ThreadResetSteps(vout);
+     video_format_t original;
+ 
+     vout->p->pause.is_on = false;
+@@ -1675,8 +1864,10 @@
+     return VLC_SUCCESS;
+ }
+ 
+-static void ThreadCancel(vout_thread_t *vout, bool canceled)
+-{
++static void ThreadCancel(vout_thread_t *vout, bool canceled, bool codec_pool_only)
++{
++    if (canceled && !codec_pool_only)
++        ThreadResetSteps(vout);
+     picture_pool_Cancel(vout->p->decoder_pool, canceled);
+ }
+ 
+@@ -1700,7 +1891,10 @@
+             return 1;
+         break;
+     case VOUT_CONTROL_CANCEL:
+-        ThreadCancel(vout, cmd.u.boolean);
++        ThreadCancel(vout, cmd.u.boolean, false);
++        break;
++    case VOUT_CONTROL_DECODER_POOL_CANCEL:
++        ThreadCancel(vout, cmd.u.boolean, true);
+         break;
+     case VOUT_CONTROL_SUBPICTURE:
+         ThreadDisplaySubpicture(vout, cmd.u.subpicture);
+@@ -1735,7 +1929,25 @@
+         ThreadChangePause(vout, cmd.u.pause.is_on, cmd.u.pause.date);
+         break;
+     case VOUT_CONTROL_FLUSH:
+-        ThreadFlush(vout, false, cmd.u.time);
++        ThreadFlush(vout, false, cmd.u.time, cmd.u.time <= VLC_TICK_INVALID + 1);
++        break;
++    case VOUT_CONTROL_DECODER_PREROLL_FLUSH:
++        ThreadFlush(vout, false, VLC_TICK_INVALID + 1, false);
++        break;
++    case VOUT_CONTROL_DECODED_DATE_FLUSH:
++        ThreadPreserveSeekPicture(vout);
++        ThreadFlush(vout, false, cmd.u.time, false);
++        break;
++    case VOUT_CONTROL_SEEK_BEGIN:
++        ThreadBeginVideoSeek(vout, cmd.u.seek.serial, cmd.u.seek.paused);
++        break;
++    case VOUT_CONTROL_SEEK_APPLY:
++        ThreadApplyVideoSeek(vout, cmd.u.seek.serial, cmd.u.seek.paused);
++        break;
++    case VOUT_CONTROL_CLEAR_STEPS:
++        atomic_store(&vout->p->displayed_source_pts, VLC_TICK_INVALID);
++        vout->p->step.pending = 0;
++        vout->p->step.seek_state = VOUT_STEP_READY;
+         break;
+     case VOUT_CONTROL_STEP:
+         ThreadStep(vout, cmd.u.time_ptr);
+@@ -1810,7 +2022,11 @@
+                 return NULL;
+ 
+         deadline = VLC_TICK_INVALID;
+-        wait = ThreadDisplayPicture(vout, &deadline) != VLC_SUCCESS;
++        if (ThreadHasPendingSteps(vout)) {
++            vlc_tick_t duration;
++            ThreadDisplayStep(vout, &duration);
++        }
++        wait = ThreadDisplayPicture(vout, &deadline, NULL) != VLC_SUCCESS;
+ 
+         const bool picture_interlaced = sys->displayed.is_interlaced;
+ 
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -26,6 +26,7 @@
+ #define LIBVLC_VOUT_INTERNAL_H 1
+ 
+ #include <vlc_picture_fifo.h>
++#include <vlc_atomic.h>
+ #include <vlc_picture_pool.h>
+ #include <vlc_vout_display.h>
+ #include <vlc_vout_wrapper.h>
+@@ -92,9 +93,19 @@
+         picture_t   *next;
+     } displayed;
+ 
++    atomic_int_least64_t displayed_source_pts;
++    atomic_uint_least64_t source_generation;
++
+     struct {
+         vlc_tick_t  last;
+         vlc_tick_t  timestamp;
++        unsigned    pending; /* Vout-thread-owned, saturates at UINT_MAX. */
++        uint64_t    seek_serial;
++        enum {
++            VOUT_STEP_READY,
++            VOUT_STEP_AWAIT_SEEK_FLUSH,
++            VOUT_STEP_AWAIT_SEEK_PICTURE,
++        } seek_state;
+     } step;
+ 
+     struct {
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -30,6 +30,7 @@
+ # include "config.h"
+ #endif
+ #include <assert.h>
++#include <limits.h>
+ 
+ #include <vlc_common.h>
+ 
+@@ -124,8 +125,14 @@
+     bool b_first;
+     bool b_has_data;
+ 
++    int input_category; /* Immutable after CreateDecoder. */
++
+     /* Flushing */
+     bool flushing;
++    /* Protected by the input FIFO lock. Zero precedes the first video reset. */
++    uint64_t video_seek_serial;
++    bool video_seek_paused;
++    bool video_seek_needs_picture;
+     bool b_draining;
+     atomic_bool drained;
+     bool b_idle;
+@@ -729,7 +736,7 @@
+ 
+     vlc_mutex_lock( &p_owner->lock );
+     if( p_owner->p_vout != NULL )
+-        vout_Cancel( p_owner->p_vout, b_abort );
++        vout_CancelDecoderPictures( p_owner->p_vout, b_abort );
+     vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+@@ -1021,7 +1028,7 @@
+         msg_Dbg( p_dec, "end of video preroll" );
+ 
+         if( p_vout )
+-            vout_Flush( p_vout, VLC_TICK_INVALID+1 );
++            vout_FlushDecoderPreroll( p_vout );
+     }
+ 
+     if( p_picture->date <= VLC_TICK_INVALID )
+@@ -1050,6 +1057,7 @@
+         p_picture->b_force = true;
+     }
+ 
++    const vlc_tick_t source_pts = p_picture->date;
+     const bool b_dated = p_picture->date > VLC_TICK_INVALID;
+     int i_rate = INPUT_RATE_DEFAULT;
+     DecoderFixTs( p_dec, &p_picture->date, NULL, NULL,
+@@ -1057,27 +1065,32 @@
+ 
+     vlc_mutex_unlock( &p_owner->lock );
+ 
+-    /* FIXME: The *input* FIFO should not be locked here. This will not work
+-     * properly if/when pictures are queued asynchronously. */
+-    vlc_fifo_Lock( p_owner->p_fifo );
+-    if( unlikely(p_owner->paused) && likely(p_owner->frames_countdown > 0) )
+-        p_owner->frames_countdown--;
+-    vlc_fifo_Unlock( p_owner->p_fifo );
+-
+-    /* */
+     if( p_vout == NULL )
+         goto discard;
+ 
+     if( p_picture->b_force || p_picture->date > VLC_TICK_INVALID )
+-        /* FIXME: VLC_TICK_INVALID -- verify video_output */
+-    {
++    {
++        /* A picture from a decode already in progress must not spend the
++         * new seek's baseline/step budget. Decoder flush precedes new work. */
++        vlc_fifo_Lock( p_owner->p_fifo );
++        const bool discard_old = p_owner->flushing && p_owner->video_seek_paused;
++        if( !p_owner->flushing )
++        {
++            p_owner->video_seek_needs_picture = false;
++            if( p_owner->paused && p_owner->frames_countdown > 0 )
++                p_owner->frames_countdown--;
++        }
++        vlc_fifo_Unlock( p_owner->p_fifo );
++        if( discard_old )
++            goto discard;
++
+         if( i_rate != p_owner->i_last_rate || b_first_after_wait )
+         {
+             /* Be sure to not display old picture after our own */
+-            vout_Flush( p_vout, p_picture->date );
++            vout_FlushDecodedDate( p_vout, p_picture->date );
+             p_owner->i_last_rate = i_rate;
+         }
+-        vout_PutPicture( p_vout, p_picture );
++        vout_PutDecodedPicture( p_vout, p_picture, source_pts );
+     }
+     else
+     {
+@@ -1473,7 +1486,7 @@
+         block_Release( p_block );
+ }
+ 
+-static void DecoderProcessFlush( decoder_t *p_dec )
++static void DecoderProcessFlush( decoder_t *p_dec, uint64_t seek_serial, bool seek_paused )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+     decoder_t *p_packetizer = p_owner->p_packetizer;
+@@ -1512,7 +1525,12 @@
+     else if( p_dec->fmt_out.i_cat == VIDEO_ES )
+     {
+         if( p_owner->p_vout )
+-            vout_Flush( p_owner->p_vout, VLC_TICK_INVALID+1 );
++        {
++            if( seek_serial != 0 )
++                vout_ApplyVideoSeek( p_owner->p_vout, seek_serial, seek_paused );
++            else
++                vout_Flush( p_owner->p_vout, VLC_TICK_INVALID+1 );
++        }
+     }
+     else if( p_dec->fmt_out.i_cat == SPU_ES )
+     {
+@@ -1555,18 +1573,18 @@
+              * for the sake of flushing (glitches could otherwise happen). */
+             int canc = vlc_savecancel();
+ 
++            const uint64_t seek_serial = p_owner->video_seek_serial;
++            const bool seek_paused = p_owner->video_seek_paused;
+             vlc_fifo_Unlock( p_owner->p_fifo );
+ 
+             /* Flush the decoder (and the output) */
+-            DecoderProcessFlush( p_dec );
++            DecoderProcessFlush( p_dec, seek_serial, seek_paused );
+ 
+             vlc_fifo_Lock( p_owner->p_fifo );
+             vlc_restorecancel( canc );
+ 
+-            /* Reset flushing after DecoderProcess in case input_DecoderFlush
+-             * is called again. This will avoid a second useless flush (but
+-             * harmless). */
+-            p_owner->flushing = false;
++            /* A newer video reset must reach the output before more decode. */
++            p_owner->flushing = p_owner->video_seek_serial != seek_serial;
+ 
+             continue;
+         }
+@@ -1702,6 +1720,10 @@
+ 
+     p_owner->flushing = false;
+     p_owner->b_draining = false;
++    p_owner->input_category = fmt->i_cat;
++    p_owner->video_seek_serial = 0;
++    p_owner->video_seek_paused = false;
++    p_owner->video_seek_needs_picture = false;
+     p_owner->drained = false;
+     atomic_init( &p_owner->reload, RELOAD_NO_REQUEST );
+     p_owner->b_idle = false;
+@@ -2121,29 +2143,37 @@
+ void input_DecoderFlush( decoder_t *p_dec )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+-
++    const bool video = p_owner->input_category == VIDEO_ES;
++
++    if( video )
++        vlc_mutex_lock( &p_owner->lock );
+     vlc_fifo_Lock( p_owner->p_fifo );
+ 
+-    /* Empty the fifo */
+-    block_ChainRelease( vlc_fifo_DequeueAllUnlocked( p_owner->p_fifo ) );
+-
+-    /* Don't need to wait for the DecoderThread to flush. Indeed, if called a
+-     * second time, this function will clear the FIFO again before anything was
+-     * dequeued by DecoderThread and there is no need to flush a second time in
+-     * a row. */
++    block_t *discard = vlc_fifo_DequeueAllUnlocked( p_owner->p_fifo );
+     p_owner->flushing = true;
+-
+-    /* Flush video/spu decoder when paused: increment frames_countdown in order
+-     * to display one frame/subtitle */
+-    if( p_owner->paused
+-     && ( p_owner->fmt.i_cat == VIDEO_ES || p_owner->fmt.i_cat == SPU_ES )
+-     && p_owner->frames_countdown == 0 )
++    if( video )
++    {
++        if( ++p_owner->video_seek_serial == 0 )
++            ++p_owner->video_seek_serial;
++        p_owner->video_seek_paused = p_owner->paused;
++        p_owner->video_seek_needs_picture = true;
++        p_owner->frames_countdown = p_owner->video_seek_paused ? 1 : 0;
++        /* Queue the logical reset before releasing the decoder and before
++         * the input can accept a later step. This does not wait for vout. */
++        if( p_owner->p_vout )
++            vout_BeginVideoSeek( p_owner->p_vout, p_owner->video_seek_serial,
++                                 p_owner->video_seek_paused );
++    }
++    else if( p_owner->paused && p_owner->input_category == SPU_ES
++          && p_owner->frames_countdown == 0 )
+         p_owner->frames_countdown++;
+ 
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_cond_signal( &p_owner->wait_timed );
+-
+     vlc_fifo_Unlock( p_owner->p_fifo );
++    if( video )
++        vlc_mutex_unlock( &p_owner->lock );
++    block_ChainRelease( discard );
+ }
+ 
+ void input_DecoderGetCcDesc( decoder_t *p_dec, decoder_cc_desc_t *p_desc )
+@@ -2254,12 +2284,20 @@
+     /* Normally, p_owner->b_paused != b_paused here. But if a track is added
+      * while the input is paused (e.g. add sub file), then b_paused is
+      * (incorrectly) false. FIXME: This is a bug in the decoder owner. */
++    const bool video = p_owner->input_category == VIDEO_ES;
++    if( video && !b_paused )
++        vlc_mutex_lock( &p_owner->lock );
+     vlc_fifo_Lock( p_owner->p_fifo );
+     p_owner->paused = b_paused;
+     p_owner->pause_date = i_date;
+-    p_owner->frames_countdown = 0;
++    p_owner->frames_countdown =
++        b_paused && video && p_owner->video_seek_needs_picture ? 1 : 0;
++    if( video && !b_paused && p_owner->p_vout )
++        vout_ClearStepRequests( p_owner->p_vout );
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_fifo_Unlock( p_owner->p_fifo );
++    if( video && !b_paused )
++        vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+ void input_DecoderChangeDelay( decoder_t *p_dec, vlc_tick_t i_delay )
+@@ -2327,21 +2365,26 @@
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+ 
++    const bool video = p_owner->input_category == VIDEO_ES;
++    *pi_duration = 0;
++
++    if( video )
++    {
++        vlc_mutex_lock( &p_owner->lock );
++        if( p_owner->p_vout )
++            vout_NextPicture( p_owner->p_vout, pi_duration );
++    }
++
++    /* Publish the output request before allowing the decoder to produce
++     * its picture. The FIFO lock is never held across the vout wait. */
++    vlc_fifo_Lock( p_owner->p_fifo );
+     assert( p_owner->paused );
+-    *pi_duration = 0;
+-
+-    vlc_fifo_Lock( p_owner->p_fifo );
+-    p_owner->frames_countdown++;
++    if( p_owner->frames_countdown != UINT_MAX )
++        p_owner->frames_countdown++;
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_fifo_Unlock( p_owner->p_fifo );
+-
+-    vlc_mutex_lock( &p_owner->lock );
+-    if( p_owner->fmt.i_cat == VIDEO_ES )
+-    {
+-        if( p_owner->p_vout )
+-            vout_NextPicture( p_owner->p_vout, pi_duration );
+-    }
+-    vlc_mutex_unlock( &p_owner->lock );
++    if( video )
++        vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+ bool input_DecoderHasFormatChanged( decoder_t *p_dec, es_format_t *p_fmt, vlc_meta_t **pp_meta )
+--- a/src/video_output/control.h
++++ b/src/video_output/control.h
+@@ -51,6 +51,12 @@
+     VOUT_CONTROL_PAUSE,
+     VOUT_CONTROL_FLUSH,                 /* time */
+     VOUT_CONTROL_STEP,                  /* time_ptr */
++    VOUT_CONTROL_SEEK_BEGIN,            /* seek */
++    VOUT_CONTROL_SEEK_APPLY,            /* seek */
++    VOUT_CONTROL_DECODER_PREROLL_FLUSH,
++    VOUT_CONTROL_DECODED_DATE_FLUSH,    /* time */
++    VOUT_CONTROL_DECODER_POOL_CANCEL,   /* boolean */
++    VOUT_CONTROL_CLEAR_STEPS,
+ 
+     VOUT_CONTROL_FULLSCREEN,            /* bool */
+     VOUT_CONTROL_WINDOW_STATE,          /* unsigned */
+@@ -72,6 +78,10 @@
+         bool    boolean;
+         vlc_tick_t time;
+         vlc_tick_t *time_ptr;
++        struct {
++            uint64_t serial;
++            bool paused;
++        } seek;
+         char    *string;
+         int     integer;
+         struct {
+--- a/src/video_output/vout_control.h
++++ b/src/video_output/vout_control.h
+@@ -50,6 +50,15 @@
+  */
+ void vout_Flush( vout_thread_t *p_vout, vlc_tick_t i_date );
+ 
++/* Begin and clear are ordered producers and never wait for the vout thread.
++ * Apply retains the existing decoder-to-vout flush synchronization. */
++void vout_BeginVideoSeek( vout_thread_t *, uint64_t seek_serial, bool already_paused );
++void vout_ApplyVideoSeek( vout_thread_t *, uint64_t seek_serial, bool already_paused );
++void vout_ClearStepRequests( vout_thread_t * );
++void vout_FlushDecoderPreroll( vout_thread_t * );
++void vout_FlushDecodedDate( vout_thread_t *, vlc_tick_t date );
++void vout_CancelDecoderPictures( vout_thread_t *, bool canceled );
++
+ /*
+  * Cancel the vout, if cancel is true, it won't return any pictures after this
+  * call.
+@@ -73,5 +82,7 @@
+  * This function will return true if no more pictures are to be displayed.
+  */
+ bool vout_IsEmpty( vout_thread_t *p_vout );
++void vout_PutDecodedPicture( vout_thread_t *, picture_t *, vlc_tick_t source_pts );
++vlc_tick_t vout_DisplayedSourceTime( vout_thread_t *, const vlc_object_t *input );
+ 
+ #endif
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -25,6 +25,7 @@
+ #define LIBVLC_INPUT_INTERNAL_H 1
+ 
+ #include <stddef.h>
++#include <vlc_atomic.h>
+ 
+ #include <vlc_access.h>
+ #include <vlc_demux.h>
+@@ -98,6 +99,7 @@
+     bool        is_stopped;
+     bool        b_recording;
+     bool        b_next_frame;
++    atomic_int_least64_t display_time_origin;
+     int         i_rate;
+ 
+     /* Playtime configuration and state */
+--- a/src/input/resource.c
++++ b/src/input/resource.c
+@@ -474,6 +474,19 @@
+ 
+     return p_ret;
+ }
++vlc_tick_t input_resource_DisplayedSourceTime( input_resource_t *p_resource,
++                                             input_thread_t *p_input )
++{
++    vlc_tick_t time = VLC_TICK_INVALID;
++    /* Active vouts leave this list before rebinding or destruction.
++     * The timestamp read cannot run graphics callbacks or wait on vout. */
++    vlc_mutex_lock( &p_resource->lock_hold );
++    if( p_resource->i_vout == 1 )
++        time = vout_DisplayedSourceTime( p_resource->pp_vout[0], VLC_OBJECT(p_input) );
++    vlc_mutex_unlock( &p_resource->lock_hold );
++    return time;
++}
++
+ vout_thread_t *input_resource_HoldVout( input_resource_t *p_resource )
+ {
+     return HoldVout( p_resource );
+--- a/src/input/resource.h
++++ b/src/input/resource.h
+@@ -48,6 +48,7 @@
+  * You must call vlc_object_release on the value returned (if non NULL).
+  */
+ vout_thread_t *input_resource_HoldVout( input_resource_t * );
++vlc_tick_t input_resource_DisplayedSourceTime( input_resource_t *, input_thread_t * );
+ 
+ /**
+  * This function returns all current vouts if any.
+--- a/src/input/var.c
++++ b/src/input/var.c
+@@ -35,6 +35,8 @@
+ #include <stdlib.h>
+ 
+ #include "input_internal.h"
++#include "misc/variables.h"
++#include "resource.h"
+ 
+ /*****************************************************************************
+  * Callbacks
+@@ -45,6 +47,20 @@
+                              vlc_value_t oldval, vlc_value_t newval, void * );
+ static int PositionCallback( vlc_object_t *p_this, char const *psz_cmd,
+                              vlc_value_t oldval, vlc_value_t newval, void * );
++static int64_t DisplayedTime( vlc_object_t *obj, int64_t demux_time )
++{
++    input_thread_t *input = (input_thread_t *)obj;
++    input_thread_private_t *priv = input_priv( input );
++    const vlc_tick_t origin = atomic_load( &priv->display_time_origin );
++    if( origin == VLC_TICK_INVALID || var_GetInteger( input, "state" ) != PAUSE_S )
++        return demux_time;
++
++    const vlc_tick_t pts = input_resource_DisplayedSourceTime( priv->p_resource, input );
++    if( pts < origin || var_GetInteger( input, "state" ) != PAUSE_S )
++        return demux_time;
++    return pts - origin; /* VLC_TICK_0 is a valid movie time of zero. */
++}
++
+ static int TimeCallback    ( vlc_object_t *p_this, char const *psz_cmd,
+                              vlc_value_t oldval, vlc_value_t newval, void * );
+ static int TimeOffsetCallback( vlc_object_t *p_this, char const *psz_cmd,
+@@ -145,6 +161,7 @@
+ 
+     /* Time */
+     var_Create( p_input, "time", VLC_VAR_INTEGER );
++    var_SetIntegerReadCallback( VLC_OBJECT(p_input), "time", DisplayedTime );
+     var_Create( p_input, "time-offset", VLC_VAR_INTEGER );    /* relative */
+ 
+     /* Bookmark */
+--- a/src/misc/picture.c
++++ b/src/misc/picture.c
+@@ -211,6 +211,8 @@
+ 
+     atomic_init( &priv->gc.refs, 1 );
+     priv->gc.opaque = NULL;
++    priv->source_pts = VLC_TICK_INVALID;
++    priv->source_generation = 0;
+ 
+     return priv;
+ }
+--- a/src/misc/picture.h
++++ b/src/misc/picture.h
+@@ -30,4 +30,7 @@
+         void (*destroy)(picture_t *);
+         void *opaque;
+     } gc;
++    /* Tags on decoder-owned pool pictures. Scheduling changes picture.date. */
++    vlc_tick_t source_pts;
++    uint64_t source_generation;
+ } picture_priv_t;
+--- a/src/misc/variables.c
++++ b/src/misc/variables.c
+@@ -77,6 +77,7 @@
+ 
+     /** The variable's exported value */
+     vlc_value_t  val;
++    int64_t (*read_integer)(vlc_object_t *, int64_t);
+ 
+     /** The variable display name, mainly for use by the interfaces */
+     char *       psz_text;
+@@ -777,6 +778,15 @@
+     return var_SetChecked( p_this, psz_name, 0, val );
+ }
+ 
++void var_SetIntegerReadCallback( vlc_object_t *obj, const char *name,
++                                int64_t (*read_integer)(vlc_object_t *, int64_t) )
++{
++    variable_t *var = Lookup( obj, name );
++    if( var != NULL && (var->i_type & VLC_VAR_CLASS) == VLC_VAR_INTEGER )
++        var->read_integer = read_integer;
++    vlc_mutex_unlock( &vlc_internals(obj)->var_lock );
++}
++
+ #undef var_GetChecked
+ int var_GetChecked( vlc_object_t *p_this, const char *psz_name,
+                     int expected_type, vlc_value_t *p_val )
+@@ -786,6 +796,7 @@
+     vlc_object_internals_t *p_priv = vlc_internals( p_this );
+     variable_t *p_var;
+     int err = VLC_SUCCESS;
++    int64_t (*read_integer)(vlc_object_t *, int64_t) = NULL;
+ 
+     p_var = Lookup( p_this, psz_name );
+     if( p_var != NULL )
+@@ -799,11 +810,15 @@
+ 
+         /* Duplicate value if needed */
+         p_var->ops->pf_dup( p_val );
++        read_integer = p_var->read_integer;
+     }
+     else
+         err = VLC_ENOVAR;
+ 
+     vlc_mutex_unlock( &p_priv->var_lock );
++    /* An integer observer may consult other objects and variables. */
++    if( read_integer != NULL )
++        p_val->i_int = read_integer( p_this, p_val->i_int );
+     return err;
+ }
+ 
+--- a/src/misc/variables.h
++++ b/src/misc/variables.h
+@@ -64,6 +64,10 @@
+ 
+ extern void var_DestroyAll( vlc_object_t * );
+ 
++/* Internal read observer. Setters and callbacks retain the stored value. */
++void var_SetIntegerReadCallback( vlc_object_t *, const char *,
++                                int64_t (*)(vlc_object_t *, int64_t) );
++
+ /**
+  * Return a list of all variable names
+  *

@@ -1,0 +1,117 @@
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index f08ad52..1e90d7f 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -235,7 +235,7 @@ void UpdateRects(vout_display_t *vd,
+     {
+         EventThreadUpdateSourceAndPlace(sys->event, source, &place_cfg, &place);
+ 
+-        if (sys->hvideownd && !EventThreadFitHost(sys->event, false))
++        if (sys->hvideownd && EventThreadFitHost(sys->event, false) == HOST_FIT_UNMANAGED)
+             SetWindowPos(sys->hvideownd, 0,
+                 place.x, place.y, place.width, place.height,
+                 SWP_NOCOPYBITS | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+@@ -436,7 +436,7 @@ void CommonManage(vout_display_t *vd)
+              * For directdraw, it is still important to call UpdateRects
+              * on a move of the parent window, even if no resize occurred
+              */
+-            if (!EventThreadFitHost(sys->event, true))
++            if (EventThreadFitHost(sys->event, true) == HOST_FIT_UNMANAGED)
+                 SetWindowPos(sys->hwnd, 0, 0, 0,
+                          rect_parent.right - rect_parent.left,
+                          rect_parent.bottom - rect_parent.top,
+@@ -692,7 +692,7 @@ int CommonControl(vout_display_t *vd, int query, va_list args)
+             .bottom = cfg->display.height,
+         };
+ 
+-        if (!cfg->is_fullscreen && !EventThreadFitHost(sys->event, true)) {
++        if (!cfg->is_fullscreen && EventThreadFitHost(sys->event, true) == HOST_FIT_UNMANAGED) {
+             AdjustWindowRect(&rect_window, EventThreadGetWindowStyle(sys->event), 0);
+             SetWindowPos(sys->hwnd, 0, 0, 0,
+                          rect_window.right - rect_window.left,
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index 5ce6b60..72bd030 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -1160,7 +1160,9 @@ static void PreparePicture(vout_display_t *vd, picture_t *picture, subpicture_t
+          * thread may already have moved the windows, so a later Manage pass
+          * need not observe any new rectangle. The pool is now ready: fit the
+          * target and its quad before drawing the first picture. */
+-        if (EventThreadFitHost(sys->sys.event, true)) {
++        const host_fit_result fit = EventThreadFitHost(sys->sys.event, true);
++        sys->check_first_fit = fit == HOST_FIT_FAILED;
++        if (fit == HOST_FIT_REQUESTED) {
+             UpdateRects(vd, NULL, true);
+             sys->size_pending = true;
+         }
+@@ -1889,10 +1891,17 @@ static int Direct3D11Open(vout_display_t *vd, bool external_device)
+                 scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                 scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                 scd.Scaling = DXGI_SCALING_STRETCH;
+-                if (GetCompositionSize(&sys->sys, &scd.Width, &scd.Height))
++                if (GetCompositionSize(&sys->sys, &scd.Width, &scd.Height)) {
+                     hr = IDXGIFactoryMedia_CreateSwapChainForCompositionSurfaceHandle(media,
+                         (IUnknown *)sys->d3d_dev.d3ddevice, sys->composition_surface, &scd, NULL, &sys->dxgiswapChain);
+-                else
++                    if ((hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_UNSUPPORTED) &&
++                        scd.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
++                        msg_Warn(vd, "10-bit composition swapchain unavailable, trying 8-bit");
++                        scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++                        hr = IDXGIFactoryMedia_CreateSwapChainForCompositionSurfaceHandle(media,
++                            (IUnknown *)sys->d3d_dev.d3ddevice, sys->composition_surface, &scd, NULL, &sys->dxgiswapChain);
++                    }
++                } else
+                     hr = E_INVALIDARG;
+                 IDXGIFactoryMedia_Release(media);
+                 if (SUCCEEDED(hr)) ResetComposition(sys, true);
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 985daa5..060cc67 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -469,27 +469,26 @@ void EventThreadUseOverlay( event_thread_t *p_event, bool b_used )
+     vlc_mutex_unlock( &p_event->lock );
+ }
+ 
+-bool EventThreadFitHost(event_thread_t *event, bool synchronous)
++host_fit_result EventThreadFitHost(event_thread_t *event, bool synchronous)
+ {
+ #ifdef MODULE_NAME_IS_direct3d11
+     if (event && event->host_size_message &&
+         GetPropW(event->hwnd, L"MediaPlayer.VlcAcceptedHost.v1") == (HANDLE)(UINT_PTR)event->host_size_message)
+     {
+         if (!synchronous)
+-            return PostMessageW(event->hwnd, event->host_size_message, 0, 0) != 0;
++            return PostMessageW(event->hwnd, event->host_size_message, 0, 0) ? HOST_FIT_REQUESTED : HOST_FIT_FAILED;
+         DWORD_PTR fitted = 0;
+         if (SendMessageTimeoutW(event->hwnd, event->host_size_message, 0, 0,
+                                 SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, &fitted) && fitted)
+-            return true;
++            return HOST_FIT_REQUESTED;
+         /* The marked event thread owns both child windows. Leave a retry on
+          * its queue; the rendering thread must not block in SetWindowPos. */
+-        PostMessageW(event->hwnd, event->host_size_message, 0, 0);
+-        return true;
++        return PostMessageW(event->hwnd, event->host_size_message, 0, 0) ? HOST_FIT_REQUESTED : HOST_FIT_FAILED;
+     }
+ #else
+     VLC_UNUSED(event); VLC_UNUSED(synchronous);
+ #endif
+-    return false;
++    return HOST_FIT_UNMANAGED;
+ }
+ bool EventThreadGetAndResetHasMoved( event_thread_t *p_event )
+ {
+diff --git a/modules/video_output/win32/events.h b/modules/video_output/win32/events.h
+index fcf962d..a2aa984 100644
+--- a/modules/video_output/win32/events.h
++++ b/modules/video_output/win32/events.h
+@@ -55,7 +55,8 @@ void            EventThreadUpdateTitle( event_thread_t *, const char *psz_fallba
+ int             EventThreadGetWindowStyle( event_thread_t * );
+ void            EventThreadUpdateWindowPosition( event_thread_t *, bool *pb_moved, bool *pb_resized,
+                                                  int x, int y, unsigned w, unsigned h );
+-bool            EventThreadFitHost( event_thread_t *, bool synchronous );
++typedef enum { HOST_FIT_UNMANAGED, HOST_FIT_FAILED, HOST_FIT_REQUESTED } host_fit_result;
++host_fit_result EventThreadFitHost( event_thread_t *, bool synchronous );
+ void            EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+                                                  const video_format_t *p_source,
+                                                  const vout_display_cfg_t *p_cfg,

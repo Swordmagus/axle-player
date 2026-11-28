@@ -1,0 +1,59 @@
+diff --git a/Source/renbase2.h b/Source/renbase2.h
+--- a/Source/renbase2.h
++++ b/Source/renbase2.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <atomic>
+ #include "FrameStats.h"
+ 
+ // based on CBaseVideoRenderer from DirectShow base classes
+@@ -26,6 +27,8 @@
+                            public IQualityControl   // Allow throttling
+ {
+ protected:
++    std::atomic_bool m_fastOwnedPlayback{false};
++
+     // Hungarian:
+     //     tFoo is the time Foo in mSec (beware m_tStart from filter.h)
+     //     trBar is the time Bar by the reference clock
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -379,6 +379,7 @@
+ 
+ 	m_rtStartTime = startTime;
+ 	m_pictureRate = rate;
++	m_fastOwnedPlayback.store(m_pictureClock.get() && rate > 1.0, std::memory_order_relaxed);
+ 	m_releasedStep = 0;
+ 	if (auto clock = m_pictureClock.get()) InterlockedExchange(&clock->atEnd, 0);
+ }
+diff --git a/Source/renbase2.cpp b/Source/renbase2.cpp
+--- a/Source/renbase2.cpp
++++ b/Source/renbase2.cpp
+@@ -593,6 +593,12 @@
+         trFrame = int(tr);
+     }
+ 
++    // At accelerated rates a compressed sample interval can leave every frame
++    // late. Service the latest incoming sample at least every two measured
++    // render times, with a 30 Hz ceiling on these forced refreshes.
++    const REFERENCE_TIME maxDrawGap = m_fastOwnedPlayback.load(std::memory_order_relaxed) && m_State == State_Running
++        ? std::clamp<REFERENCE_TIME>(2LL * m_trRenderAvg, UNITS / 30, UNITS) : UNITS;
++
+     // We will DRAW this frame IF...
+     if (
+           // ...the time we are spending drawing is a small fraction of the total
+@@ -611,10 +617,8 @@
+           // this may be just a glitch.  Draw it and we'll hope to catch up.
+        || (m_trWaitAvg > 80000)
+ 
+-          // ...or we haven't drawn an image for over a second.  We will update
+-          // the display, which stops the video looking hung.
+-          // Do this regardless of how late this media sample is.
+-       || ((trRealStream - m_trLastDraw) > UNITS)
++          // ...or rendering has been starved despite incoming samples.
++       || ((trRealStream - m_trLastDraw) > maxDrawGap)
+ 
+     ) {
+         HRESULT Result;

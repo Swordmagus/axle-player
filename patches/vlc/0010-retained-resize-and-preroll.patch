@@ -1,0 +1,41 @@
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -2150,7 +2150,7 @@
+         }
+         redraw_retained = resize_watch.redraw_pending && sys->displayed.current &&
+                           sys->step.seek_state == VOUT_STEP_READY && !ThreadHasPendingSteps(vout);
+-        const vlc_tick_t previous_display = sys->displayed.date;
++
+ #endif
+         if (ThreadHasPendingSteps(vout)) {
+             vlc_tick_t duration;
+@@ -2164,7 +2164,9 @@
+             row->after_pts = atomic_load(&sys->displayed_source_pts);
+             row->after_display = sys->displayed.date;
+         }
+-        if (sys->displayed.date != previous_display || !sys->displayed.current)
++        /* One immediate redraw per accepted resize. If preparation fails, the
++         * normal paused-picture refresh deadline retries without polling. */
++        if (redraw_retained || !sys->displayed.current)
+             resize_watch.redraw_pending = false;
+ #endif
+ 
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1018,6 +1018,16 @@
+     vlc_mutex_lock( &p_owner->lock );
+     const uint64_t generation = p_owner->video_seek_serial;
+     bool selecting = p_owner->paused_seek_target > VLC_TICK_INVALID;
++    if( selecting && !p_vout )
++    {
++        picture_t *last = p_owner->paused_seek_last;
++        p_owner->paused_seek_last = NULL;
++        p_owner->paused_seek_target = VLC_TICK_INVALID;
++        vlc_mutex_unlock( &p_owner->lock );
++        if( last ) picture_Release( last );
++        picture_Release( p_picture );
++        return -1;
++    }
+     bool flushing = false;
+     if( selecting )
+     {

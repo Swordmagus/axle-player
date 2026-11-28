@@ -1,0 +1,99 @@
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -474,8 +474,18 @@
+ #ifdef MODULE_NAME_IS_direct3d11
+     if (event && event->host_size_message &&
+         GetPropW(event->hwnd, L"MediaPlayer.VlcAcceptedHost.v1") == (HANDLE)(UINT_PTR)event->host_size_message)
+-        return synchronous ? SendMessageW(event->hwnd, event->host_size_message, 0, 0) != 0
+-                           : PostMessageW(event->hwnd, event->host_size_message, 0, 0) != 0;
++    {
++        if (!synchronous)
++            return PostMessageW(event->hwnd, event->host_size_message, 0, 0) != 0;
++        DWORD_PTR fitted = 0;
++        if (SendMessageTimeoutW(event->hwnd, event->host_size_message, 0, 0,
++                                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 100, &fitted) && fitted)
++            return true;
++        /* The marked event thread owns both child windows. Leave a retry on
++         * its queue; the rendering thread must not block in SetWindowPos. */
++        PostMessageW(event->hwnd, event->host_size_message, 0, 0);
++        return true;
++    }
+ #else
+     VLC_UNUSED(event); VLC_UNUSED(synchronous);
+ #endif
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -161,6 +161,7 @@
+     bool                     frame_ready;
+     bool                     check_first_fit;
+     bool                     accepted_host;
++    bool                     verify_host_fit;
+     bool                     size_pending;
+     HANDLE                   composition_surface;
+     HANDLE                   composition_ready;
+@@ -790,19 +791,17 @@
+         return S_OK; /* nothing changed */
+ 
+     if (sys->d3drenderTargetView) {
+-        /* A resize can arrive after Prepare bound this private output and
+-         * before Present unbound it. Release that binding before ResizeBuffers. */
+-        if (sys->accepted_host || sys->composition_surface) {
+-            ID3D11RenderTargetView *bound = NULL;
+-            d3d11_device_lock(&sys->d3d_dev);
+-            ID3D11DeviceContext_OMGetRenderTargets(sys->d3d_dev.d3dcontext, 1, &bound, NULL);
+-            if (bound == sys->d3drenderTargetView)
+-                ID3D11DeviceContext_OMSetRenderTargets(sys->d3d_dev.d3dcontext, 0, NULL, NULL);
+-            if (bound)
+-                ID3D11RenderTargetView_Release(bound);
+-            d3d11_device_unlock(&sys->d3d_dev);
+-        }
++        /* Remove only this output's binding from the shared decoder context.
++         * Submit deferred destruction before asking DXGI for new buffers. */
++        ID3D11RenderTargetView *bound = NULL;
++        d3d11_device_lock(&sys->d3d_dev);
++        ID3D11DeviceContext_OMGetRenderTargets(sys->d3d_dev.d3dcontext, 1, &bound, NULL);
++        if (bound == sys->d3drenderTargetView)
++            ID3D11DeviceContext_OMSetRenderTargets(sys->d3d_dev.d3dcontext, 0, NULL, NULL);
++        if (bound) ID3D11RenderTargetView_Release(bound);
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
++        ID3D11DeviceContext_Flush(sys->d3d_dev.d3dcontext);
++        d3d11_device_unlock(&sys->d3d_dev);
+         sys->d3drenderTargetView = NULL;
+     }
+ 
+@@ -1076,6 +1075,7 @@
+         !RectEquals(&before_dest_clipped, &sys->sys.rect_dest_clipped) ||
+         !RectEquals(&before_dest, &sys->sys.rect_dest))
+     {
++        if (sys->accepted_host) sys->verify_host_fit = true;
+         UpdateSize(vd);
+     }
+ }
+@@ -1162,7 +1162,7 @@
+          * target and its quad before drawing the first picture. */
+         if (EventThreadFitHost(sys->sys.event, true)) {
+             UpdateRects(vd, NULL, true);
+-            UpdateSize(vd);
++            sys->size_pending = true;
+         }
+     }
+ #endif
+@@ -1438,8 +1438,18 @@
+             /* The host changed while this picture was being prepared or
+              * waiting for its presentation time. Fit and prepare that same
+              * picture, including its subtitle, once at the accepted size. */
++            sys->verify_host_fit = true;
+             Manage(vd);
+             PreparePicture(vd, picture, subpicture, true);
++        }
++        if (sys->verify_host_fit) {
++            RECT parent, main, child;
++            const bool fitted = GetClientRect(sys->sys.hparent, &parent) &&
++                GetClientRect(sys->sys.hwnd, &main) && EqualRect(&parent, &main) &&
++                GetClientRect(sys->sys.hvideownd, &child) &&
++                child.right == RECTWidth(sys->sys.rect_dest) && child.bottom == RECTHeight(sys->sys.rect_dest);
++            sys->verify_host_fit = !fitted;
++            if (!fitted) sys->frame_ready = false;
+         }
+     }
+ #endif

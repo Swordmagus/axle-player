@@ -1,0 +1,109 @@
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index e03c476..0958e45 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -2368,11 +2368,23 @@ void input_DecoderFrameNext( decoder_t *p_dec, vlc_tick_t *pi_duration )
+     const bool video = p_owner->input_category == VIDEO_ES;
+     *pi_duration = 0;
+ 
++    vout_thread_t *step_vout = NULL;
+     if( video )
+     {
+         vlc_mutex_lock( &p_owner->lock );
+         if( p_owner->p_vout )
+-            vout_NextPicture( p_owner->p_vout, pi_duration );
++        {
++            step_vout = vlc_object_hold( p_owner->p_vout );
++            vout_QueueNextPicture( step_vout, pi_duration );
++        }
++        vlc_mutex_unlock( &p_owner->lock );
++        if( step_vout )
++        {
++            /* The request was queued on this output before it could be
++             * detached. Its control queue lives until the final release. */
++            vout_WaitNextPicture( step_vout );
++            vlc_object_release( step_vout );
++        }
+     }
+ 
+     /* Publish the output request before allowing the decoder to produce
+@@ -2383,8 +2395,6 @@ void input_DecoderFrameNext( decoder_t *p_dec, vlc_tick_t *pi_duration )
+         p_owner->frames_countdown++;
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_fifo_Unlock( p_owner->p_fifo );
+-    if( video )
+-        vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+ bool input_DecoderHasFormatChanged( decoder_t *p_dec, es_format_t *p_fmt, vlc_meta_t **pp_meta )
+diff --git a/src/input/input.c b/src/input/input.c
+index abec76f..3f0f769 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -1345,14 +1345,14 @@ static void InitPrograms( input_thread_t * p_input )
+ 
+ static vlc_tick_t InputDisplayTimeOrigin( const demux_t *demux )
+ {
+-    const module_t *module = demux->p_module;
++    const module_t *module = demux ? demux->p_module : NULL;
+     if( module == NULL || !module_provides( module, "demux" ) )
+         return VLC_TICK_INVALID;
+ 
+     /* Inspect the actual demuxer. Its byte stream is a different object,
+      * and a demux filter can change the upstream timeline. */
+     const char *name = module_get_object( module );
+-    return !strcmp( name, "mkv" ) || !strcmp( name, "mp4" )
++    return name && ( !strcmp( name, "mkv" ) || !strcmp( name, "mp4" ) )
+         ? VLC_TICK_0 : VLC_TICK_INVALID;
+ }
+ 
+diff --git a/src/input/resource.c b/src/input/resource.c
+index caafe1e..dfbe0c4 100644
+--- a/src/input/resource.c
++++ b/src/input/resource.c
+@@ -478,6 +478,8 @@ vlc_tick_t input_resource_DisplayedSourceTime( input_resource_t *p_resource,
+                                              input_thread_t *p_input )
+ {
+     vlc_tick_t time = VLC_TICK_INVALID;
++    if( !p_resource || !p_input )
++        return time;
+     /* Active vouts leave this list before rebinding or destruction.
+      * The timestamp read cannot run graphics callbacks or wait on vout. */
+     vlc_mutex_lock( &p_resource->lock_hold );
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index e882ce1..201e34a 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -392,13 +392,17 @@ bool vout_IsEmpty(vout_thread_t *vout)
+     return !picture;
+ }
+ 
+-void vout_NextPicture(vout_thread_t *vout, vlc_tick_t *duration)
++void vout_QueueNextPicture(vout_thread_t *vout, vlc_tick_t *duration)
+ {
+     vout_control_cmd_t cmd;
+     vout_control_cmd_Init(&cmd, VOUT_CONTROL_STEP);
+     cmd.u.time_ptr = duration;
+ 
+     vout_control_Push(&vout->p->control, &cmd);
++}
++
++void vout_WaitNextPicture(vout_thread_t *vout)
++{
+     vout_control_WaitEmpty(&vout->p->control);
+ }
+ 
+diff --git a/src/video_output/vout_control.h b/src/video_output/vout_control.h
+index b72797e..987682a 100644
+--- a/src/video_output/vout_control.h
++++ b/src/video_output/vout_control.h
+@@ -68,7 +68,8 @@ void vout_Cancel( vout_thread_t *p_vout, bool b_canceled );
+ /**
+  * This function will force to display the next picture while paused
+  */
+-void vout_NextPicture( vout_thread_t *p_vout, vlc_tick_t *pi_duration );
++void vout_QueueNextPicture( vout_thread_t *, vlc_tick_t *duration );
++void vout_WaitNextPicture( vout_thread_t * );
+ 
+ /**
+  * This function will ask the display of the input title

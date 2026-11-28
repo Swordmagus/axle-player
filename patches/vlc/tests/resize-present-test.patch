@@ -1,0 +1,64 @@
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -162,7 +162,8 @@
+     bool                     check_first_fit;
+     bool                     accepted_host;
+     bool                     verify_host_fit;
+     bool                     size_pending;
++    struct resize_present_probe *resize_probe;
+     HANDLE                   composition_surface;
+     HANDLE                   composition_ready;
+     HWND                     composition_host;
+@@ -196,6 +197,7 @@
+     struct d3d11_tonemapper  *tonemapProc;
+ };
+ 
++#include "resize_present_hooks.h"
+ #define RECTWidth(r)   (int)((r).right - (r).left)
+ #define RECTHeight(r)  (int)((r).bottom - (r).top)
+ 
+@@ -414,6 +416,7 @@
+     vout_display_sys_t *sys = vd->sys = calloc(1, sizeof(vout_display_sys_t));
+     if (unlikely(sys == NULL))
+         return VLC_ENOMEM;
++    sys->resize_probe = OpenResizePresentProbe();
+     int ret = D3D11_Create(vd, &sys->hd3d, true);
+     if (unlikely(ret != VLC_SUCCESS))
+         goto error;
+@@ -494,6 +497,7 @@
+     Direct3D11Close(vd);
+     CommonClean(vd);
+     Direct3D11Destroy(vd);
++    CloseResizePresentProbe(vd->sys->resize_probe);
+     if (vd->sys->composition_extent)
+         UnmapViewOfFile((const void *)vd->sys->composition_extent);
+     free(vd->sys);
+@@ -995,7 +999,8 @@
+ 
+     UpdatePicQuadPosition(vd);
+ 
+-    sys->size_pending = !D3D11_UpdateQuadPosition(vd, &sys->d3d_dev, &sys->picQuad,
++    sys->size_pending = FailResizePresentQuad(sys->resize_probe) ||
++                        !D3D11_UpdateQuadPosition(vd, &sys->d3d_dev, &sys->picQuad,
+                                                  &sys->sys.rect_src_clipped, vd->fmt.orientation);
+ 
+     d3d11_device_unlock( &sys->d3d_dev );
+@@ -1428,6 +1433,7 @@
+ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
++    WaitForResizePresentProbe(sys->resize_probe);
+ 
+ #if !VLC_WINSTORE_APP
+     if (sys->frame_ready && sys->accepted_host) {
+@@ -1452,7 +1458,10 @@
+     DXGI_PRESENT_PARAMETERS presentParams;
+     memset(&presentParams, 0, sizeof(presentParams));
+     d3d11_device_lock( &sys->d3d_dev );
++    LONGLONG begin = ResizePresentTick();
+     HRESULT hr = IDXGISwapChain1_Present1(sys->dxgiswapChain, 0, 0, &presentParams);
++    RecordResizePresent(sys->resize_probe, begin, (LONG)sys->picQuad.cropViewport.Width,
++                        (LONG)sys->picQuad.cropViewport.Height, hr, is_d3d11_opaque(picture->format.i_chroma));
+     if (hr == S_OK) PublishComposition(sys);
+     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+     {
