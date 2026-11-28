@@ -4823,6 +4823,11 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 self->postPlaybackPoll();
                 return 0;
             }
+            // After a presenter switch the native owner can hold focus
+            // before either XAML tree receives keyboard input again.
+            if (msg == WM_KEYDOWN && w == VK_F11 && target == self->hwnd && GetFocus() == target &&
+                self->key(VK_F11, nullptr, (static_cast<ULONG_PTR>(l) & (ULONG_PTR{1} << 30)) != 0))
+                return 0;
             if (msg == WM_ERASEBKGND && target == self->hwnd && self->eraseRootBackground(reinterpret_cast<HDC>(w)))
                 return 1;
             if (msg == WM_COPYDATA && l) {
