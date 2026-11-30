@@ -372,6 +372,101 @@
                std::abs(bounds.Y - (host.ActualHeight() - h) / 2) <= 1. &&
                std::abs(bounds.Width - w) <= 1. && std::abs(bounds.Height - h) <= 1.;
     }
+    winrt::Windows::Foundation::IAsyncOperation<bool> sweepPlaybackView(bool library) {
+        using winrt::Windows::Foundation::Rect;
+        using winrt::Windows::Graphics::RectInt32;
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        auto app = window.AppWindow();
+        RECT original{};
+        if (full || compact || !GetWindowRect(hwnd, &original) ||
+            !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) co_return false;
+        const auto& work = monitor.rcWork;
+        const LONG maxWidth = work.right-work.left-96, maxHeight = work.bottom-work.top-96;
+        if (maxWidth < 780 || maxHeight < 510) co_return false;
+        int sample = 0;
+        bool fits = true;
+        winrt::apartment_context ui;
+        beginWindowGeometry(true);
+        const RECT sizes[]{
+            {0,0,2080,1320}, {0,0,2330,1470}, {0,0,1660,910}, {0,0,2910,930},
+            {0,0,475,930}, {0,0,2140,1420}, {0,0,1960,820}, {0,0,2600,1420},
+        };
+        struct DrawnFrame {
+            LONGLONG qpc{};
+            double width{}, height{};
+            LONG dx{}, dy{};
+        };
+        std::vector<DrawnFrame> drawn;
+        drawn.reserve(16);
+        // Time the framework's rendered client separately from the captured output.
+        // Retain only a bounded sample and write to disk after the resize settles.
+        auto observeDraw = mediaui::CompositionTarget::Rendered(winrt::auto_revoke, [&](auto const&, auto const&) {
+            if (closing || closePending || drawn.size() == drawn.capacity()) return;
+            const auto xamlRoot = root.XamlRoot();
+            const auto island = xamlRoot ? xamlRoot.ContentIsland() : nullptr;
+            POINT origin{};
+            if (!island || !ClientToScreen(hwnd, &origin)) return;
+            const auto position = island.CoordinateConverter().ConvertLocalToScreen(
+                winrt::Windows::Foundation::Point{0,0});
+            LARGE_INTEGER stamp{};
+            QueryPerformanceCounter(&stamp);
+            drawn.push_back({stamp.QuadPart, root.ActualWidth(), root.ActualHeight(),
+                             position.X-origin.x, position.Y-origin.y});
+        });
+        for (const auto size : sizes) {
+            const auto width=std::min(size.right,maxWidth), height=std::min(size.bottom,maxHeight);
+            const bool leadingEdge=sample>=4;
+            const auto x=leadingEdge ? work.right-width-40 : work.left+40;
+            const auto y=leadingEdge ? work.bottom-height-40 : work.top+40;
+            drawn.clear();
+            app.MoveAndResize(RectInt32{x,y,width,height});
+            RECT sensed{};
+            GetClientRect(hwnd, &sensed);
+            LARGE_INTEGER stamp{};
+            QueryPerformanceCounter(&stamp);
+            startupLog(L"view-sweep " + std::wstring(library ? L"home" : L"playback") + L" " +
+                std::to_wstring(sample++) + L" qpc=" + std::to_wstring(stamp.QuadPart) +
+                L" client=" + std::to_wstring(sensed.right) + L"x" + std::to_wstring(sensed.bottom));
+            co_await winrt::resume_after(std::chrono::milliseconds(110));
+            co_await ui;
+            if (closing || closePending) co_return false;
+            const auto viewport=nativePlaybackViewport();
+            if (!viewport) { fits=false; break; }
+            const auto client=viewport->dips();
+            const auto rendered = std::find_if(drawn.begin(), drawn.end(), [&](const DrawnFrame& frame) {
+                return frame.qpc >= stamp.QuadPart && std::abs(frame.width-client.Width) <= 2. &&
+                       std::abs(frame.height-client.Height) <= 2. && std::abs(frame.dx) <= 1 && std::abs(frame.dy) <= 1;
+            });
+            startupLog(L"view-draw " + std::wstring(library ? L"home" : L"playback") + L" " +
+                std::to_wstring(sample-1) + L" qpc=" + std::to_wstring(rendered == drawn.end() ? 0 : rendered->qpc) +
+                L" callbacks=" + std::to_wstring(drawn.size()));
+            const auto bounds=[&](xaml::FrameworkElement const& item) {
+                return item.TransformToVisual(root).TransformBounds(
+                    Rect{0,0,float(item.ActualWidth()),float(item.ActualHeight())});
+            };
+            const auto title=bounds(titlebarSurface), transport=bounds(footer), rail=bounds(seekBar);
+            const auto play=bounds(playButton);
+            const bool frameFits=std::abs(root.ActualWidth()-client.Width)<=2. &&
+                std::abs(root.ActualHeight()-client.Height)<=2. && std::abs(title.X)<=1. && std::abs(title.Y)<=1. &&
+                std::abs(title.Width-client.Width)<=2. && std::abs(transport.X)<=1. &&
+                std::abs(transport.Width-client.Width)<=2. && std::abs(transport.Y+transport.Height-client.Height)<=2.;
+            const bool controlsFit=play.Width>0 && rail.Width>0 && rail.X>=-1. &&
+                rail.X+rail.Width <= client.Width+1. && play.Y>=transport.Y-1. &&
+                play.Y+play.Height<=client.Height+1. && footer.IsHitTestVisible();
+            bool pageFits = library ? page==L"home" && libraryCommands : composedPictureFits(nowHost);
+            if (pageFits && library) {
+                const auto command=bounds(libraryCommands);
+                pageFits=command.Width>0 && command.X>=-1. && command.X+command.Width<=client.Width+1.;
+            }
+            fits=frameFits && controlsFit && pageFits && fits;
+        }
+        finishWindowGeometry();
+        app.MoveAndResize({original.left,original.top,original.right-original.left,original.bottom-original.top});
+        co_await winrt::resume_after(std::chrono::milliseconds(180));
+        co_await ui;
+        co_return fits;
+    }
     winrt::fire_and_forget chromeSmoke() {
         auto lifetime = shared_from_this();
         winrt::apartment_context thread;
@@ -425,6 +520,11 @@
                 observe("caption-button-states", followsTheme,
                     "WinUI has matching dark playback caption states or the system contrast palette");
             }
+            const bool sweep=GetEnvironmentVariableW(L"MEDIA_PLAYER_VIEWPORT_SWEEP",nullptr,0)!=0;
+            if (sweep) {
+                const bool fitted=co_await sweepPlaybackView(false); co_await thread;
+                observe("playing-view-resize-viewport", fitted, "Playback title, fitted picture and full transport share the resized client from both corners");
+            }
             togglePlay();
             const auto paused = co_await awaitClock(-1,false); co_await thread;
             beginWindowGeometry(true);
@@ -468,6 +568,10 @@
             co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
             observe("library-preview", !videoPage && composedPictureFits(artworkHost) && attached() && window.SystemBackdrop(),
                 "same output fits inside the clickable library artwork and the library backdrop returns");
+            if (sweep) {
+                const bool fitted=co_await sweepPlaybackView(true); co_await thread;
+                observe("home-resize-viewport", fitted, "Home title, open command and transport fit during move and resize from both corners");
+            }
             invoke(nowButton);
             co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
             observe("return-from-preview", videoPage && composedPictureFits(nowHost) &&
