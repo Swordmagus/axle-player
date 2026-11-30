@@ -188,26 +188,43 @@
                 const double identityLeftGap = identityOrigin.X * identityScale;
                 const double identityRightGap = identityClientWidth -
                     (identityOrigin.X + titlebarSurface.ActualWidth()) * identityScale;
+                const auto padding = titlebarSurface.Padding();
+                const auto withinCaptionInsets = [&](xaml::FrameworkElement const& item) {
+                    const auto left = positionOf(item).X * identityScale;
+                    const auto width = item.ActualWidth() * identityScale;
+                    return width > 0. && left >= identityLeftInset - 2. &&
+                           left + width <= identityClientWidth - identityRightInset + 2.;
+                };
+                bool menuFits = true;
+                if (titleMenuStrip.Visibility() == xaml::Visibility::Visible)
+                    for (auto const& item : titleHeads)
+                        if (item.Visibility() == xaml::Visibility::Visible) menuFits &= withinCaptionInsets(item);
+                RECT identityScreen = identityClient, identityNativeRect{};
+                MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&identityScreen), 2);
+                const auto identityNativeCaption = FindWindowExW(hwnd, nullptr, L"ReunionWindowingCaptionControls", nullptr);
+                const bool nativeCaptionFits = identityNativeCaption && GetWindowRect(identityNativeCaption, &identityNativeRect) &&
+                    media::presentation::captionAtReservedEdge(identityNativeRect, identityScreen,
+                        identityLeftInset, identityRightInset, GetDpiForWindow(hwnd));
                 const bool identityFits = identityHasClient && identityScale > 0 && identityBar &&
                     std::abs(root.ActualWidth() * identityScale - identityClientWidth) <= 2. &&
                     titlebarSurface.Visibility() == xaml::Visibility::Visible &&
                     titlebarSurface.ActualWidth() > 0 && std::abs(identityOrigin.Y * identityScale) <= 2. &&
                     std::abs(titlebarSurface.ActualHeight() - expectedIdentityHeight) <= .5 &&
-                    std::abs(identityLeftGap - identityLeftInset) <= 2. &&
-                    std::abs(identityRightGap - identityRightInset) <= 2.;
-                RECT identityNativeRect{};
-                const auto identityNativeCaption = FindWindowExW(hwnd, nullptr, L"ReunionWindowingCaptionControls", nullptr);
-                const bool identityHasNativeRect = identityNativeCaption && GetWindowRect(identityNativeCaption, &identityNativeRect) &&
-                    !IsRectEmpty(&identityNativeRect);
+                    std::abs(identityLeftGap) <= 2. && std::abs(identityRightGap) <= 2. &&
+                    std::abs(padding.Left * identityScale - identityLeftInset) <= 2. &&
+                    std::abs(padding.Right * identityScale - identityRightInset) <= 2. &&
+                    withinCaptionInsets(backButton) && withinCaptionInsets(titleIdentity) && menuFits && nativeCaptionFits;
                 observeLayout(identityName, identityFits,
                     L"clientWidthPx=" + std::to_wstring(identityClientWidth) +
                     L" rootWidthDip=" + std::to_wstring(root.ActualWidth()) + L" scale=" + std::to_wstring(identityScale) +
                     L" titleY/width/heightDip=" + std::to_wstring(identityOrigin.Y) + L"/" +
                     std::to_wstring(titlebarSurface.ActualWidth()) + L"/" + std::to_wstring(titlebarSurface.ActualHeight()) +
                     L" expectedHeightDip=" + std::to_wstring(expectedIdentityHeight) +
-                    L" titleGapsPx=" + std::to_wstring(identityLeftGap) + L"/" + std::to_wstring(identityRightGap) +
+                    L" backgroundGapsPx=" + std::to_wstring(identityLeftGap) + L"/" + std::to_wstring(identityRightGap) +
+                    L" titlePaddingPx=" + std::to_wstring(padding.Left * identityScale) + L"/" +
+                    std::to_wstring(padding.Right * identityScale) +
                     L" AppWindowInsetsPx=" + std::to_wstring(identityLeftInset) + L"/" + std::to_wstring(identityRightInset) +
-                    L" nativeCaptionWidthPx=" + std::to_wstring(identityHasNativeRect ? identityNativeRect.right - identityNativeRect.left : -1));
+                    L" captionInReservedEdge=" + std::to_wstring(nativeCaptionFits) + L" menusWithinInsets=" + std::to_wstring(menuFits));
                 return identityHasClient ? identityClientWidth : 0;
             };
             const HWND retainedVideo = video;

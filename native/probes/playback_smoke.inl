@@ -361,8 +361,6 @@
     }
     bool composedPictureFits(controls::Grid const& host) {
         if (!composed || !pictureInXaml || IsWindowVisible(video) || !host || !host.XamlRoot()) return false;
-        if (host==nowHost && desktopPlayback.handle())
-            return desktopPlayback.handle()==composed->surfaceHandle() && host.ActualWidth()>0 && host.ActualHeight()>0;
         auto panel = composed->panel();
         if (!panel.XamlRoot() || panel.XamlRoot() != host.XamlRoot() || panel.ActualWidth() <= 0 ||
             panel.ActualHeight() <= 0 || host.ActualWidth() <= 0 || host.ActualHeight() <= 0) return false;
@@ -408,8 +406,8 @@
             for (const auto limit = GetTickCount64()+5000; GetTickCount64()<limit && !composedPictureFits(nowHost);) {
                 co_await winrt::resume_after(std::chrono::milliseconds(50)); co_await thread;
             }
-            observe("single-tree-picture", composedPictureFits(nowHost), "fitted XAML panel or native composition target holds the offered source");
-            observe("root-chrome", attached() && (!window.SystemBackdrop() || desktopPlayback.handle()),
+            observe("single-tree-picture", composedPictureFits(nowHost), "fitted XAML panel holds the offered source in the playback root");
+            observe("root-chrome", attached() && !window.SystemBackdrop() && nowHost.Background()==playbackMatte && root.Background()==playbackMatte,
                     "title and transport are attached to owned playback surfaces");
             if (winrt::Microsoft::UI::Windowing::AppWindowTitleBar::IsCustomizationSupported()) {
                 const auto bar = window.AppWindow().TitleBar();
@@ -473,7 +471,7 @@
             invoke(nowButton);
             co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
             observe("return-from-preview", videoPage && composedPictureFits(nowHost) &&
-                    (!window.SystemBackdrop() || desktopPlayback.handle()), "Now playing restores the fitted video");
+                    !window.SystemBackdrop(), "Now playing restores the fitted video");
             const auto buttonSize = fullscreenButton.ActualSize();
             const auto chromeRoot = fullscreenButton.XamlRoot().Content();
             const auto buttonTransform = fullscreenButton.TransformToVisual(chromeRoot);

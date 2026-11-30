@@ -81,7 +81,7 @@
 #include "video_surface_window.h"
 #include "fullscreen_overlay.h"
 #include "composed_video.h"
-#include "desktop_playback_surface.h"
+#include "playback_backing.h"
 #include "utility_command_slot.h"
 #include "library_preview_input.h"
 #include "playback_window_input.h"
@@ -374,8 +374,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
     controls::Image nowArtwork{nullptr};
     controls::Grid artworkHost{nullptr};
     std::unique_ptr<media::presentation::ComposedVideo> composed;
-    media::presentation::DesktopPlaybackSurface desktopPlayback;
-    std::optional<std::uint64_t> desktopPlaybackAttempt;
+    media::presentation::PlaybackBacking playbackBacking;
     bool pictureInXaml{};
     bool solidPlaybackBackdrop{};
     controls::TextBlock heading{nullptr}, notice{nullptr}, nowTitle{nullptr}, elapsed{nullptr},
@@ -449,8 +448,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
     RECT restoredBounds{};
     bool compact{}, restoreMaximized{};
     bool switchingPresenter{};
-    SIZE floatingPlaybackClient{};
-    std::optional<SIZE> presenterPlaybackClient;
     struct FloatingFrame {
         winrt::Microsoft::UI::Windowing::OverlappedPresenter presenter{nullptr};
         bool maximized{};
@@ -621,7 +618,13 @@ class Ui : public std::enable_shared_from_this<Ui> {
                     startupLog(L"diag root-SizeChanged closing=" + std::to_wstring(self->closing) + L" w=" +
                                std::to_wstring(self->root.ActualWidth()) + L" h=" +
                                std::to_wstring(self->root.ActualHeight()));
-                self->refreshPresentationGeometry();
+                if (!self->videoPage || !self->pictureInXaml) self->refreshPresentationGeometry();
+            }
+        });
+        window.SizeChanged([weak](auto const &, auto const &) {
+            if (auto self = weak.lock(); self && self->videoPage && self->pictureInXaml) {
+                if (const auto viewport = self->nativePlaybackViewport())
+                    self->arrangePlaybackViewport(viewport->dips());
             }
         });
         root.Loaded([weak](auto const &, auto const &) {
@@ -2973,19 +2976,11 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (!dpi || !GetClientRect(hwnd,&client) || IsRectEmpty(&client)) return {};
         return PlaybackViewport{client, dpi / 96.};
     }
-    bool defersPlaybackPlacement(PlaybackViewport const& viewport) const noexcept {
-        return presenterPlaybackClient &&
-               (presenterPlaybackClient->cx != viewport.client.right ||
-                presenterPlaybackClient->cy != viewport.client.bottom);
-    }
     bool idleHome() const noexcept {
         return page == L"home" && !full && !compact && current.empty() && !player.backend();
     }
     bool eraseRootBackground(HDC dc) const noexcept {
         if (!dc || closing || closePending) return false;
-        // The normal composed scene owns its paint. Fullscreen switches
-        // temporarily change the native window frame and expose its backing.
-        if (solidPlaybackBackdrop && pictureInXaml && !switchingPresenter && !full) return true;
         const bool library = page != L"now" && !full && !compact && libraryEraseColor.has_value();
         if (!solidPlaybackBackdrop && !library) return false;
         RECT clip{};
@@ -3046,16 +3041,12 @@ class Ui : public std::enable_shared_from_this<Ui> {
         transportLeft.Width({rules.sideColumnWidth, xaml::GridUnitType::Pixel});
         transportRight.Width({rules.sideColumnWidth, xaml::GridUnitType::Pixel});
     }
-    void applyPresentation(bool sizeChange = false) {
+    void applyPresentation(bool sizeChange = false,
+                           std::optional<winrt::Windows::Foundation::Size> acceptedClient = {}) {
         if (applyingPresentation || closing || closePending)
             return;
-        std::optional<winrt::Windows::Foundation::Size> acceptedClient;
-        if (videoPage && pictureInXaml) {
-            if (auto viewport=nativePlaybackViewport()) {
-                if (defersPlaybackPlacement(*viewport)) return;
-                acceptedClient=viewport->dips();
-            }
-        }
+        if (!acceptedClient && videoPage && pictureInXaml)
+            if (const auto viewport = nativePlaybackViewport()) acceptedClient = viewport->dips();
         // Window remains a valid projected object after Close, but AppWindow
         // can already be null while queued SizeChanged callbacks are draining.
         auto appWindow = window ? window.AppWindow() : nullptr;
@@ -3096,31 +3087,18 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 window.SystemBackdrop(nullptr);
                 const auto type=DWMSBT_NONE;
                 DwmSetWindowAttribute(hwnd,DWMWA_SYSTEMBACKDROP_TYPE,&type,sizeof(type));
+                try { playbackBacking.mount(hwnd); }
+                catch (winrt::hresult_error const& error) {
+                    startupLog(L"playback backing unavailable " + std::to_wstring(unsigned(error.code())));
+                }
             } else {
+                playbackBacking.close();
                 const auto type=DWMSBT_AUTO;
                 DwmSetWindowAttribute(hwnd,DWMWA_SYSTEMBACKDROP_TYPE,&type,sizeof(type));
                 window.SystemBackdrop(mediaui::MicaBackdrop());
             }
             solidPlaybackBackdrop = wantSolid;
         }
-        const auto wantedTarget = wantSolid && pictureInXaml && composed ? composed->surfaceHandle() : nullptr;
-        if (desktopPlayback.handle() && desktopPlayback.handle()!=wantedTarget) {
-            desktopPlayback.close();
-            if (wantSolid) window.SystemBackdrop(nullptr);
-        }
-        if (!wantedTarget) desktopPlaybackAttempt.reset();
-        if (wantedTarget && !desktopPlayback.handle() && desktopPlaybackAttempt!=player.generation()) {
-            desktopPlaybackAttempt=player.generation();
-            try {
-                desktopPlayback.mount(hwnd, wantedTarget);
-                window.SystemBackdrop(media::presentation::makeExperimentalTransparentBackdrop());
-            } catch (winrt::hresult_error const& error) {
-                desktopPlayback.close();
-                window.SystemBackdrop(nullptr);
-                startupLog(L"desktop presentation unavailable " + std::to_wstring(unsigned(error.code())));
-            }
-        }
-        const bool bottomTarget = desktopPlayback.handle()!=nullptr;
         const auto visible = [](bool value) {
             return value ? xaml::Visibility::Visible : xaml::Visibility::Collapsed;
         };
@@ -3128,7 +3106,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
         nowHost.Visibility(visible(page == L"now"));
         updateTitleInsets();
         fitTitleMenus(acceptedClient ? width : titlebarSurface.ActualWidth(), bool(acceptedClient));
-        if (!keepChrome) titlebarSurface.Visibility(visible(rules.titlebarVisible));
+        const auto titleVisibility = visible(rules.titlebarVisible);
+        if (titlebarSurface.Visibility() != titleVisibility) titlebarSurface.Visibility(titleVisibility);
         // Recorded library identity is centred in48DIP; playback identity uses32.
         // The title overlays the upper navigation area; the search/heading rows
         // keep their existing origins instead of being shifted down16DIP.
@@ -3168,10 +3147,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
                                                       : xaml::ElementTheme::Default);
         applyTransportGeometry(rules);
         const bool inlineVideo = !videoPage && rules.artworkVisible && presentation.videoSelected;
-        if (composed) composed->place(fullPicture && !bottomTarget ? nowHost :
+        if (composed) composed->place(fullPicture ? nowHost :
                                       pictureInXaml && inlineVideo ? artworkHost : nullptr);
-        const auto matte = bottomTarget ? nullptr : playbackMatte;
-        if (nowHost.Background()!=matte) nowHost.Background(matte);
         nowArtwork.Opacity(pictureInXaml ? 0. : 1.);
         const auto slot = videoPage ? nowHost.as<xaml::FrameworkElement>()
                         : inlineVideo ? nowArtwork.as<xaml::FrameworkElement>() : nullptr;
@@ -3196,7 +3173,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
             transportMiniIcon=compact;
         }
         if (!resizeOnly) {
-            root.Background(rules.blackPresentation && !bottomTarget ? brush(20, 20, 20) : nullptr);
+            root.Background(wantSolid ? playbackMatte : rules.blackPresentation ? brush(20, 20, 20) : nullptr);
             surfaceColours();
         }
         if (!sizeChange) positionedVideo = false;
@@ -3208,21 +3185,21 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if(!keepChrome && page==L"now" && footer.XamlRoot()) attachTransportAnimation();
         if (home || composedPlayback) appliedResizeLayout = rules;
     }
-    void refreshPresentationGeometry(bool nativeResize = false) {
+    void refreshPresentationGeometry() {
         if (applyingPresentation || closing || closePending) return;
         applyPresentation(true);
-        if (nativeResize && videoPage && pictureInXaml && !fullscreenOverlay.active() && root.XamlRoot()) {
-            if (const auto viewport=nativePlaybackViewport(); viewport && !defersPlaybackPlacement(*viewport)) {
-                const auto size=viewport->dips();
-                if (std::abs(root.ActualWidth()-size.Width)>.5 || std::abs(root.ActualHeight()-size.Height)>.5) {
-                    // WM_SIZE already accepted the client. Give its integrated
-                    // controls the same extent in this layout turn.
-                    applyingPresentation=true;
-                    struct Reset {bool& flag; ~Reset(){flag=false;}} reset{applyingPresentation};
-                    root.Measure(size);
-                    root.Arrange({0,0,size.Width,size.Height});
-                }
-            }
+        positionVideo(true);
+    }
+    void arrangePlaybackViewport(winrt::Windows::Foundation::Size size) {
+        if (applyingPresentation || closing || closePending || !root.XamlRoot()) return;
+        applyPresentation(true, size);
+        if (!fullscreenOverlay.active() &&
+            (std::abs(root.ActualWidth()-size.Width) > .5 || std::abs(root.ActualHeight()-size.Height) > .5)) {
+            applyingPresentation = true;
+            struct Reset { bool& flag; ~Reset() { flag=false; } } reset{applyingPresentation};
+            root.Measure(size);
+            root.Arrange({0,0,size.Width,size.Height});
+            root.UpdateLayout();
         }
         positionVideo(true);
     }
@@ -3463,7 +3440,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
                     }
                 }
                 try {
-                    if (!full) restoreFloatingFrame(app);
+                    if (!full) restoreFloatingFrame();
                 } catch (winrt::hresult_error const &error) {
                     startupLog(L"floating caption restoration failed " + std::to_wstring(unsigned(error.code())));
                 }
@@ -3473,28 +3450,9 @@ class Ui : public std::enable_shared_from_this<Ui> {
         notify(L"The window mode could not be changed.");
         return false;
     }
-    void setFullscreenCaption(winrt::Microsoft::UI::Windowing::AppWindow const& app, bool hide) {
-        namespace windowing = winrt::Microsoft::UI::Windowing;
-        try {
-            if (!windowing::AppWindowTitleBar::IsCustomizationSupported()) return;
-            const auto caption = app.TitleBar();
-            if (!caption || !caption.ExtendsContentIntoTitleBar()) return;
-            const auto height = hide ? windowing::TitleBarHeightOption::Collapsed
-                                     : windowing::TitleBarHeightOption::Standard;
-            if (caption.PreferredHeightOption()!=height) caption.PreferredHeightOption(height);
-            if (options.chromeSmoke)
-                startupLog(L"fullscreen native caption hide=" + std::to_wstring(hide) +
-                           L" option=" + std::to_wstring(int(caption.PreferredHeightOption())) +
-                           L" heightPx=" + std::to_wstring(caption.Height()));
-        } catch (winrt::hresult_error const& error) {
-            if (options.chromeSmoke)
-                startupLog(L"fullscreen native caption request failed " + std::to_wstring(unsigned(error.code())));
-        }
-    }
-    void restoreFloatingFrame(winrt::Microsoft::UI::Windowing::AppWindow const& app) {
+    void restoreFloatingFrame() {
         fullscreenReturnFrame.reset();
         if (!window.ExtendsContentIntoTitleBar()) window.ExtendsContentIntoTitleBar(true);
-        setFullscreenCaption(app, false);
     }
     void updateFullscreenButton(bool entering) {
         if (transportFullIcon==entering || !fullscreenButton) return;
@@ -3511,12 +3469,11 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 fullscreenReturnFrame = FloatingFrame{floating,
                     floating.State()==windowing::OverlappedPresenterState::Maximized};
             app.SetPresenter(windowing::AppWindowPresenterKind::FullScreen);
-            setFullscreenCaption(app, true);
         } else {
             const auto floating = fullscreenReturnFrame ? fullscreenReturnFrame->presenter : nullptr;
             if (floating) app.SetPresenter(floating);
             else app.SetPresenter(windowing::AppWindowPresenterKind::Default);
-            restoreFloatingFrame(app);
+            restoreFloatingFrame();
         }
     }
     void setCompact(bool value) {
@@ -3549,37 +3506,15 @@ class Ui : public std::enable_shared_from_this<Ui> {
         namespace windowing=winrt::Microsoft::UI::Windowing;
         if (compact) setCompact(false);
         if (compact || !changePresenter([&](windowing::AppWindow const& app) {
-            std::optional<SIZE> nextClient;
-            if (auto viewport=nativePlaybackViewport(); viewport && pictureInXaml && videoPage) {
-                const auto client=viewport->client;
-                MONITORINFO monitor{};
-                monitor.cbSize=sizeof(monitor);
-                if (!full) {
-                    floatingPlaybackClient={client.right,client.bottom};
-                    if (GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor)) {
-                        nextClient=SIZE{monitor.rcMonitor.right-monitor.rcMonitor.left,
-                                        monitor.rcMonitor.bottom-monitor.rcMonitor.top};
-                    }
-                } else if (floatingPlaybackClient.cx>0 && floatingPlaybackClient.cy>0) {
-                    nextClient=floatingPlaybackClient;
-                }
-            }
-            // Caption and frame changes can synchronously resize the owner
-            // before the presenter reaches its destination. Keep the last
-            // valid footer through these intermediate sizes.
-            presenterPlaybackClient=nextClient;
-            struct ClearPresenterClient {
-                std::optional<SIZE>& client;
-                ~ClearPresenterClient() {client.reset();}
-            } clearPresenterClient{presenterPlaybackClient};
             full = !full;
             if (transportAnimation.attached())
                 applyTransportTransition(transportVisibility.reset(GetTickCount64()), false);
-            if (full) titlebarSurface.Visibility(xaml::Visibility::Collapsed);
+            // Apply the mode's chrome before the presenter begins delivering
+            // new native sizes. Its layout still uses the current client here.
+            applyPresentation(true);
             changeFullscreenWindow(app, full);
             if (!full) restoreWindowPin();
-            presenterPlaybackClient.reset();
-            applyPresentation();
+            applyPresentation(true);
         })) return;
         positionVideo();
         if (auto backend=player.backend(); backend && !pictureInXaml && positionedVideo)
@@ -4268,7 +4203,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (pictureInXaml) {
             const auto viewport=nativePlaybackViewport();
             if (viewport) {
-                if (defersPlaybackPlacement(*viewport)) return;
                 if (fullscreenOverlay.active()) positionFullscreenOverlay(viewport->scale,viewport->client);
             }
             return;
@@ -4549,10 +4483,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
             if (composed) composed->publish();
         } else {
             const bool detached=std::exchange(pictureInXaml,false);
-            if (desktopPlayback.handle()) {
-                window.SystemBackdrop(nullptr);
-                desktopPlayback.close();
-            }
             composed = std::move(next);
             if (detached) {
                 applyPresentation();
@@ -4610,7 +4540,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
             return;
         }
         closing = true;
-        desktopPlayback.close();
+        playbackBacking.close();
         composed.reset();
         dismissTitleMenus();
         if (auto d=activePlaybackDialog.get()) d.Hide();
@@ -4644,27 +4574,41 @@ class Ui : public std::enable_shared_from_this<Ui> {
         }
         if (!self) return DefSubclassProc(target,msg,w,l);
         try {
-            // The presenter can change frame styles while the proposed outer
-            // rectangle still spans the monitor, on entry and on return. Keep
-            // the whole monitor as client until Windows proposes floating bounds.
-            if (msg == WM_NCCALCSIZE && l && target == self->hwnd &&
-                (self->full || (self->switchingPresenter && self->fullscreenReturnFrame))) {
-                auto& proposed = w ? reinterpret_cast<NCCALCSIZE_PARAMS*>(l)->rgrc[0]
-                                   : *reinterpret_cast<RECT*>(l);
-                const RECT outer = proposed;
-                MONITORINFO monitor{};
-                monitor.cbSize=sizeof(monitor);
-                if (GetMonitorInfoW(MonitorFromRect(&outer, MONITOR_DEFAULTTONULL), &monitor) &&
-                    EqualRect(&outer, &monitor.rcMonitor)) {
-                    const RECT previous=w ? reinterpret_cast<NCCALCSIZE_PARAMS*>(l)->rgrc[2] : outer;
-                    DefSubclassProc(target, msg, w, l);
-                    proposed = outer;
-                    const bool extentChanged=previous.right-previous.left!=outer.right-outer.left ||
-                                             previous.bottom-previous.top!=outer.bottom-outer.top;
-                    // A new monitor-sized client cannot reuse the former
-                    // floating crop as its valid Win32 client pixels.
-                    return w && self->pictureInXaml && self->switchingPresenter && extentChanged ? WVR_REDRAW : 0;
+            if (msg == WM_WINDOWPOSCHANGING && l && self->solidPlaybackBackdrop) {
+                auto& position = *reinterpret_cast<WINDOWPOS*>(l);
+                if (!(position.flags & SWP_NOSIZE) || (position.flags & SWP_FRAMECHANGED))
+                    position.flags |= SWP_NOCOPYBITS;
+            }
+            if (msg == WM_NCCALCSIZE && l && (self->solidPlaybackBackdrop || self->full ||
+                (self->switchingPresenter && self->fullscreenReturnFrame))) {
+                auto* sizing = w ? reinterpret_cast<NCCALCSIZE_PARAMS*>(l) : nullptr;
+                auto& next = sizing ? sizing->rgrc[0] : *reinterpret_cast<RECT*>(l);
+                const RECT outer = next;
+                const RECT previous = sizing ? sizing->rgrc[2] : outer;
+                defaultResult = DefSubclassProc(target, msg, w, l);
+                if (self->full || (self->switchingPresenter && self->fullscreenReturnFrame)) {
+                    // The presenter can restore floating frame metrics before
+                    // restoring floating bounds. A monitor-sized window still
+                    // needs its full monitor-sized client during that change.
+                    MONITORINFO monitor{};
+                    monitor.cbSize = sizeof monitor;
+                    if (GetMonitorInfoW(MonitorFromRect(&outer, MONITOR_DEFAULTTONULL), &monitor) &&
+                        EqualRect(&outer, &monitor.rcMonitor)) {
+                        next = outer;
+                        defaultResult = 0;
+                    }
                 }
+                const auto width = next.right - next.left, height = next.bottom - next.top;
+                if (sizing && self->solidPlaybackBackdrop && width > 0 && height > 0 &&
+                    (width != previous.right-previous.left || height != previous.bottom-previous.top)) {
+                    // Old client pixels are invalid at a different extent. The
+                    // native paint fills the redraw until XAML submits the scene.
+                    defaultResult = WVR_REDRAW;
+                    const auto dpi = GetDpiForWindow(target);
+                    if (dpi && self->pictureInXaml && self->videoPage)
+                        self->arrangePlaybackViewport({width*96.f/dpi, height*96.f/dpi});
+                }
+                return *defaultResult;
             }
             if (compositionChanged && msg == compositionChanged) {
                 self->postPlaybackPoll();
@@ -4724,12 +4668,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
             if (msg==WM_SIZE && w==SIZE_MINIMIZED) {
                 self->videoBounds={};
                 if (auto b=self->player.backend(); !self->pictureInXaml && b && std::wstring_view(b->id())==L"vlc") b->resize(0,0);
-            } else if (msg==WM_SIZE || msg==WM_DPICHANGED) {
-                if (self->videoPage && self->pictureInXaml)
-                    self->refreshPresentationGeometry(true);
-                else
-                    self->positionVideo(true);
-            }
+            } else if ((msg==WM_SIZE || msg==WM_DPICHANGED) && !self->pictureInXaml)
+                self->positionVideo(true);
             if (msg == WM_COMMAND && l && HIWORD(w) == BN_CLICKED &&
                 reinterpret_cast<HWND>(l) == self->previewInput.window()) {
                 if (!self->videoPage && !self->modalDepth && IsWindowVisible(self->previewInput.window()))

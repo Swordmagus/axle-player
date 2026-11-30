@@ -204,7 +204,7 @@ winrt::fire_and_forget resizeStripSmoke(bool stress=false) {
             if (volume.IsOpen()) volume.Hide();
         }
         const auto background=root.Background();
-        const auto videoSurface=desktopPlayback.handle();
+        const auto videoSurface=composed ? composed->surfaceHandle() : nullptr;
         const auto noticeInk=notice.Foreground();
         bool retainedColours=(background || videoSurface) && noticeInk;
         std::vector<SIZE> sizes{{1384,892},{804,443},{1384,892}};
@@ -227,7 +227,7 @@ winrt::fire_and_forget resizeStripSmoke(bool stress=false) {
                 matched=sizingWindowGeometry && fits(size.cx,size.cy);
             }
             arranged &= matched;
-            retainedColours &= root.Background()==background && desktopPlayback.handle()==videoSurface &&
+            retainedColours &= root.Background()==background && composed && composed->surfaceHandle()==videoSurface &&
                 notice.Foreground()==noticeInk;
             smokeChecks.push_back({"playback-resize-"+std::to_string(size.cx)+"x"+std::to_string(size.cy),
                 "The picture, title insets, measured footer and visible seek fit the accepted client while sizing.",matched});
@@ -716,9 +716,7 @@ winrt::fire_and_forget titleMenuSmoke() {
             co_await winrt::resume_after(std::chrono::milliseconds(850)); co_await dispatcher;
             const auto after=state.position;
             const bool fullSurface=fullPicture();
-            const auto nativeSurface=desktopPlayback.handle();
-            const bool pictureVisible=pictureInXaml && composed &&
-                ((nativeSurface && nativeSurface==composed->surfaceHandle()) || composed->panel().IsLoaded()) &&
+            const bool pictureVisible=pictureInXaml && composed && composed->panel().IsLoaded() &&
                 nowHost.Visibility()==xaml::Visibility::Visible;
             const bool playing=state.status==media::Status::playing;
             auto dialogRoot=dialog && dialog.IsLoaded()?dialog.XamlRoot():nullptr;
