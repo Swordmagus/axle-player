@@ -64,6 +64,7 @@ private:
     std::wstring path_, choice_ = L"vlc";
     std::uint64_t generation_ = 0;
     bool changing_ = false, cleanupPending_ = false, lastPausedIntent_ = false, retiring_ = false;
+    bool deferredClose_ = false;
     bool begin(const std::wstring& path, HWND video, HWND controller,
                const std::wstring& choice, const Snapshot& desired,
                bool restorePosition, bool restorePaused, std::wstring& error);

@@ -89,6 +89,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     bool restorePaused, std::wstring& error) {
     error.clear();
     if (changing_) { error = L"The playback engine is changing. Try again after it finishes."; return false; }
+    if (deferredClose_) { error = L"Playback is closing."; return false; }
     const auto selected = normalizedChoice(choice);
     if (!validChoice(selected)) { error = L"Choose VLC, MPC-HC or the experimental DirectShow engine."; return false; }
     if (path.empty() || path.find(L'\0') != std::wstring::npos || !IsWindow(video) || !IsWindow(controller)) {
@@ -102,6 +103,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
         error = state_.error;
         return false;
     }
+    if (deferredClose_) { error = L"Playback is closing."; return false; }
     ++generation_;
     restore_.reset();
     pendingSeek_.reset();
@@ -186,11 +188,16 @@ Snapshot PlaybackController::poll(SeekAcknowledgementObservation* seekObservatio
     return observed;
 }
 Snapshot PlaybackController::pollBackend() {
-    if (changing_ || !active_) return state_;
+    if (changing_) return state_;
+    if (deferredClose_) {
+        close(true);
+        return state_;
+    }
+    if (!active_) return state_;
     if (retiring_) {
         ChangingGuard guard(changing_);
         if (!retireForTransition()) restore_.reset();
-        else if (!retiring_ && restore_) {
+        else if (!retiring_ && restore_ && !deferredClose_) {
             std::wstring error;
             openSelected(error);
         }
@@ -406,6 +413,13 @@ timing::Outcome PlaybackController::setTimingDelay(timing::Request const& reques
     }
 }
 void PlaybackController::close(bool cooperative) noexcept {
+    // A synchronous backend shutdown may service sent window messages.
+    // Let its caller unwind before a nested close can release the backend.
+    if (changing_) {
+        deferredClose_ = true;
+        return;
+    }
+    deferredClose_ = false;
     ChangingGuard guard(changing_);
     ++generation_;
     restore_.reset();
@@ -416,6 +430,7 @@ void PlaybackController::close(bool cooperative) noexcept {
         retiring_ = false;
         if (!releaseActive()) return;
     }
+    deferredClose_ = false;
     path_.clear(); video_ = controller_ = nullptr; lastPausedIntent_ = false;
     state_ = {};
 }

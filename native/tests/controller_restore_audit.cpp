@@ -1,4 +1,5 @@
 #include "../src/playback_controller.h"
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 
@@ -9,6 +10,7 @@ struct Engine final : media::Backend {
     bool refuseCleanup{}, delayedPause{}, delayedSeek{};
     double requestedPosition{};
     int plays{}, pauses{}, seeks{};
+    std::function<void()> duringShutdown;
     const wchar_t* id() const override { return L"fixture"; }
     const wchar_t* name() const override { return id(); }
     bool open(const std::wstring& path, HWND, HWND, std::wstring&) override {
@@ -34,7 +36,10 @@ struct Engine final : media::Backend {
     void resize(int,int) override {}
     void settings(HWND) override {}
     media::BackendRetirement requestCooperativeRetirement() noexcept override { return retirement; }
-    void shutdown() override { if (!refuseCleanup) stop(); }
+    void shutdown() override {
+        if (!refuseCleanup) stop();
+        if (auto callback=std::exchange(duringShutdown,{})) callback();
+    }
 };
 Engine* latest{};
 int enginesCreated{};
@@ -146,8 +151,24 @@ int main() {
         player.poll();
         require(!player.retiring() && !player.backend() && enginesCreated==beforeSwitch+1,
             "cooperative close releases the backend after retirement without a replacement");
+        require(player.open(L"reentrant-close.wav",owner,owner,L"mpc",error),"open media for reentrant close");
+        player.poll();
+        const auto beforeClose=enginesCreated;
+        auto* closingEngine=latest;
+        bool retainedDuringClose=false;
+        closingEngine->duringShutdown=[&] {
+            player.requestShutdown();
+            player.shutdown();
+            retainedDuringClose=player.backend()==closingEngine;
+        };
+        const bool switched=player.switchBackend(L"vlc",error);
+        require(retainedDuringClose,"reentrant close leaves the executing backend alive");
+        require(!switched && !player.backend() && enginesCreated==beforeClose,
+            "deferred close cancels the replacement");
+        require(player.poll().status==media::Status::stopped && !player.backend(),
+            "next poll finishes the deferred close");
     } catch (const std::exception& failure) { std::cerr<<failure.what()<<'\n'; result=1; }
     DestroyWindow(owner);
-    if (!result) std::cout<<"PASS title retention, pause supersession, decoder tolerance, asynchronous playing handoff, failed cleanup generation, early EOF replay and cooperative retirement\n";
+    if (!result) std::cout<<"PASS title retention, pause supersession, decoder tolerance, asynchronous playing handoff, failed cleanup generation, early EOF replay, cooperative retirement and reentrant close\n";
     return result;
 }

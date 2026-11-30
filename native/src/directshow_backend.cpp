@@ -754,6 +754,7 @@ public:
     if (thread_) {
       // Final destruction also owns the host lifetime. A timed-out graph
       // cannot safely be detached from its in-process COM apartment.
+      shuttingDown_ = true;
       waitForWorker(INFINITE);
       CloseHandle(thread_);
     }
@@ -870,6 +871,8 @@ public:
   }
 #endif
   BackendRetirement requestCooperativeRetirement() noexcept override {
+    if (shuttingDown_)
+      return BackendRetirement::pending;
     if (!thread_ || WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0)
       return BackendRetirement::useShutdown;
     requestStop();
