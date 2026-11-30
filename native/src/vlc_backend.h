@@ -2,9 +2,24 @@
 #include "backend.h"
 #include <cmath>
 #include <limits>
+#include <thread>
 
 namespace media {
 namespace vlc_detail {
+inline void joinOpeningWorker(std::jthread& worker) {
+    if (!worker.joinable()) return;
+    worker.request_stop();
+    const HANDLE thread = worker.native_handle();
+    // VLC may send to the host HWND while starting or releasing a video output.
+    // Service synchronous messages without dispatching queued UI actions.
+    while (MsgWaitForMultipleObjectsEx(1, &thread, INFINITE, QS_SENDMESSAGE,
+                                       MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+        MSG message{};
+        PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    worker.join();
+}
+
 inline std::int64_t seekMilliseconds(double seconds, std::int64_t duration) noexcept {
     if (!std::isfinite(seconds) || seconds <= 0) return 0;
     const auto maximum = duration > 0 ? duration : (std::numeric_limits<std::int64_t>::max)();

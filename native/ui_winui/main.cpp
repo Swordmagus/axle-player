@@ -311,13 +311,14 @@ class Ui : public std::enable_shared_from_this<Ui> {
             themeChoice = 2;
     }
     ~Ui() {
+        // Final release cannot service backend retirement or reentrant window
+        // messages. Ordinary close keeps its callbacks until retirement ends.
+        detachWindowCallbacks();
         try {
             shutdown();
         } catch (...) {
             OutputDebugStringW(L"Media Player window cleanup did not complete.\n");
         }
-        // A backend may still be retiring when the owning Window closes.
-        detachWindowCallbacks();
     }
     fs::path rootPath;
     media::Store store;
@@ -329,6 +330,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
     bool timelinePressed{}, timelineDirty{};
     std::optional<double> timelineTarget;
     std::uint64_t timelineGeneration{}, lastPreviewAt{};
+    std::weak_ptr<Ui> windowCallbackOwner;
     xaml::Window window{nullptr};
     xaml::UIElement dragRegion{nullptr};
     controls::Grid root{nullptr}, body{nullptr}, nowHost{nullptr};
@@ -554,11 +556,10 @@ class Ui : public std::enable_shared_from_this<Ui> {
             notice.Text(value);
     }
     static LRESULT CALLBACK videoSurfaceEvents(HWND site,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) {
-        auto self=reinterpret_cast<Ui*>(data);
-        if (msg==WM_NCDESTROY) {
-            RemoveWindowSubclass(site,videoSurfaceEvents,id);
-            if (self->video==site) self->video=nullptr;
-        }
+        if (msg!=WM_NCDESTROY) return DefSubclassProc(site,msg,w,l);
+        auto self=reinterpret_cast<const std::weak_ptr<Ui>*>(data)->lock();
+        RemoveWindowSubclass(site,videoSurfaceEvents,id);
+        if (self && self->video==site) self->video=nullptr;
         return DefSubclassProc(site,msg,w,l);
     }
     void initialize() {
@@ -569,7 +570,9 @@ class Ui : public std::enable_shared_from_this<Ui> {
         winrt::com_ptr<WindowNative> native;
         winrt::check_hresult(unknown->QueryInterface(iidWindowNative, native.put_void()));
         winrt::check_hresult(native->get_WindowHandle(&hwnd));
-        winrt::check_bool(SetWindowSubclass(hwnd, subclass, 1, reinterpret_cast<DWORD_PTR>(this)));
+        windowCallbackOwner=weak_from_this();
+        const auto callbackData=reinterpret_cast<DWORD_PTR>(&windowCallbackOwner);
+        winrt::check_bool(SetWindowSubclass(hwnd, subclass, 1, callbackData));
         WNDCLASSW cls{};
         cls.lpfnWndProc = media::presentation::videoSurfaceWindowProc;
         cls.hInstance = GetModuleHandleW(nullptr);
@@ -580,7 +583,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
                                 1, 1, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!video)
             winrt::throw_last_error();
-        winrt::check_bool(SetWindowSubclass(video,videoSurfaceEvents,1,reinterpret_cast<DWORD_PTR>(this)));
+        winrt::check_bool(SetWindowSubclass(video,videoSurfaceEvents,1,callbackData));
         winrt::check_bool(previewInput.create(hwnd));
         build();
         stage(L"attach-window-content");
@@ -1976,7 +1979,12 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 };
                 validate(field);
                 field.TextChanged([validate](auto const& sender,auto const&){validate(sender.template as<controls::TextBox>());});
-                dialog.Opened([field](auto const&,auto const&){field.Focus(xaml::FocusState::Programmatic);field.SelectAll();});
+                auto focusField=dialog.Opened(winrt::auto_revoke,[weak=winrt::make_weak(field)](auto const&,auto const&) {
+                    if (auto box=weak.get()) {
+                        box.Focus(xaml::FocusState::Programmatic);
+                        box.SelectAll();
+                    }
+                });
                 if (co_await presentPlaybackDialog(owner,generation,dialog,426,290)==controls::ContentDialogResult::Primary) {
                     const auto value=media::parsePlaybackTime(field.Text());
                     auto ui=owner.lock();
@@ -3317,7 +3325,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
             state.status==media::Status::playing&&!closing&&!closePending;
         inputs.paused=state.status==media::Status::paused;
         inputs.pointerOverTransport=transportPointer;
-        inputs.pointerCaptured=transportCaptured || editingWindowGeometry || switchingPresenter;
+        // The Slider handles pointer events itself and can be dragged outside the footer.
+        inputs.pointerCaptured=transportCaptured || timelinePressed || editingWindowGeometry || switchingPresenter;
         inputs.modalOpen=modalDepth>0; inputs.overlayOpen=!transportOverlays.empty();
         if(footer.XamlRoot()) {
             auto focused=xaml::Input::FocusManager::GetFocusedElement(footer.XamlRoot()).try_as<xaml::DependencyObject>();
@@ -3908,6 +3917,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
         lastPreviewAt=0;
         frameClockGeneration.reset();
         cancelAbRestart();
+        updateTransportAnimation();
     }
     bool sendTimelineTarget(bool final=false) {
         KillTimer(hwnd,scrubTimer);
@@ -3952,6 +3962,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
         }
         timelineTarget.reset();
         timelineDirty=false;
+        updateTransportAnimation();
     }
     void seek(double seconds,bool abInternal=false) {
         frameClockGeneration.reset();
@@ -4502,7 +4513,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
     void postPlaybackPoll() {
         // IPC replies and commands can arrive in batches. They update the backend
         // immediately; one posted UI refresh can consume the whole batch.
-        if (!playbackPollPosted && !closing)
+        if (hwnd && !playbackPollPosted && !closing)
             playbackPollPosted = PostMessageW(hwnd, requestPoll, 0, 0) != FALSE;
     }
     void tick() {
@@ -4737,12 +4748,15 @@ class Ui : public std::enable_shared_from_this<Ui> {
 #include "../probes/resource_replay_ui.inl"
 #include "../probes/playback_smoke.inl"
     void detachWindowCallbacks() noexcept {
-        if (hwnd) {
+        const auto callbackData=reinterpret_cast<DWORD_PTR>(&windowCallbackOwner);
+        DWORD_PTR registered{};
+        if (hwnd && GetWindowSubclass(hwnd,subclass,1,&registered) && registered==callbackData) {
             KillTimer(hwnd, scrubTimer);
             KillTimer(hwnd, playbackTimer);
             RemoveWindowSubclass(hwnd, subclass, 1);
         }
-        if (video) RemoveWindowSubclass(video, videoSurfaceEvents, 1);
+        if (video && GetWindowSubclass(video,videoSurfaceEvents,1,&registered) && registered==callbackData)
+            RemoveWindowSubclass(video, videoSurfaceEvents, 1);
     }
     void shutdown() {
         cancelFolderOpen();
@@ -4789,13 +4803,16 @@ class Ui : public std::enable_shared_from_this<Ui> {
             startupLog(L"diag shutdown-complete");
     }
     static LRESULT CALLBACK subclass(HWND target, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
-        auto self = reinterpret_cast<Ui *>(data);
+        auto self = reinterpret_cast<const std::weak_ptr<Ui> *>(data)->lock();
         std::optional<LRESULT> defaultResult;
         if (msg==WM_NCDESTROY) {
+            KillTimer(target, scrubTimer);
+            KillTimer(target, playbackTimer);
             RemoveWindowSubclass(target,subclass,id);
-            if (self->hwnd==target) self->hwnd=nullptr;
+            if (self && self->hwnd==target) self->hwnd=nullptr;
             return DefSubclassProc(target,msg,w,l);
         }
+        if (!self) return DefSubclassProc(target,msg,w,l);
         try {
             // The presenter can change frame styles while the proposed outer
             // rectangle still spans the monitor, on entry and on return. Keep
@@ -4825,8 +4842,9 @@ class Ui : public std::enable_shared_from_this<Ui> {
             }
             // After a presenter switch the native owner can hold focus
             // before either XAML tree receives keyboard input again.
-            if (msg == WM_KEYDOWN && w == VK_F11 && target == self->hwnd && GetFocus() == target &&
-                self->key(VK_F11, nullptr, (static_cast<ULONG_PTR>(l) & (ULONG_PTR{1} << 30)) != 0))
+            if (msg == WM_KEYDOWN && (w == VK_F11 || w == VK_ESCAPE) && target == self->hwnd &&
+                GetFocus() == target &&
+                self->key(static_cast<unsigned>(w), nullptr, (static_cast<ULONG_PTR>(l) & (ULONG_PTR{1} << 30)) != 0))
                 return 0;
             if (msg == WM_ERASEBKGND && target == self->hwnd && self->eraseRootBackground(reinterpret_cast<HDC>(w)))
                 return 1;

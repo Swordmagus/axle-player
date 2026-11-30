@@ -39,16 +39,25 @@ int main() {
     while (!media::directShowTestIsHolding(*backend) && GetTickCount64()<deadline) Sleep(1);
     check(media::directShowTestIsHolding(*backend),"worker entered test hold");
     const auto start=GetTickCount64();
-    backend->shutdown();
+    check(backend->requestCooperativeRetirement()==media::BackendRetirement::pending,
+          "cooperative retirement retains the live worker");
     const auto first=GetTickCount64();
-    check(first-start>=7800 && first-start<9950 && backend->poll().status==media::Status::error,
-          "bounded initial shutdown and quarantine");
+    check(first-start<300,"cooperative retirement does not wait for the worker");
+    auto retirement=media::BackendRetirement::pending;
+    while (retirement==media::BackendRetirement::pending && GetTickCount64()<start+9500) {
+        Sleep(10);
+        retirement=backend->requestCooperativeRetirement();
+    }
+    check(retirement==media::BackendRetirement::overdue,"shutdown budget expires without releasing the live worker");
+    const auto overdue=GetTickCount64();
     backend->shutdown();
-    check(GetTickCount64()-first<300,"shutdown polls retained worker without another eight-second wait");
+    check(GetTickCount64()-overdue<300 && backend->poll().status==media::Status::error,
+          "shutdown reports quarantine without starting another wait");
     backend.reset();
     const auto elapsed=GetTickCount64()-start;
     check(elapsed>=9900 && elapsed<12000,"destruction joined the quarantined native thread");
-    std::printf("PASS DirectShow quarantine %llu ms, final join at %llu ms\n",
-        static_cast<unsigned long long>(first-start),static_cast<unsigned long long>(elapsed));
+    std::printf("PASS DirectShow retirement request %llu ms, overdue at %llu ms, final join at %llu ms\n",
+        static_cast<unsigned long long>(first-start),static_cast<unsigned long long>(overdue-start),
+        static_cast<unsigned long long>(elapsed));
     return 0;
 }

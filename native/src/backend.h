@@ -19,6 +19,7 @@
 
 namespace media {
 enum class Status { stopped, opening, playing, paused, ended, error };
+enum class BackendRetirement { useShutdown, pending, overdue };
 struct Track { int id; std::wstring name; bool selected = false; };
 enum class NavigationKind { videoTrack, title, chapter, discMenu };
 enum class DiscAction { activate, up, down, left, right, open };
@@ -87,6 +88,8 @@ public:
     virtual void beginPresentationResize() {}
     virtual void presentationGeometryChanged(bool = false) {}
     virtual void settings(HWND owner) = 0;
+    // An asynchronous backend keeps ownership until it can shut down safely.
+    virtual BackendRetirement requestCooperativeRetirement() noexcept { return BackendRetirement::useShutdown; }
     virtual void shutdown() = 0;
     virtual bool copyData(HWND, const COPYDATASTRUCT&) { return false; }
     virtual bool addSubtitle(const std::wstring&) { return false; }

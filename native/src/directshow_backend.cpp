@@ -164,12 +164,12 @@ struct NativeGraph {
       control->Stop();
   }
   Com<IBaseFilter> load(const std::filesystem::path &file, REFCLSID clsid) {
-    HMODULE module = loadFilterModule(file);
-    if (!module)
+    Module module(loadFilterModule(file));
+    if (!module.value)
       throw std::runtime_error("An app-local filter or its dependency could not be loaded.");
-    modules.emplace_back(module);
+    modules.push_back(std::move(module));
     using Getter = HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **);
-    auto get = reinterpret_cast<Getter>(GetProcAddress(module, "DllGetClassObject"));
+    auto get = reinterpret_cast<Getter>(GetProcAddress(modules.back().value, "DllGetClassObject"));
     if (!get)
       throw std::runtime_error("Filter class-factory export is missing.");
     IClassFactory *raw = nullptr;
@@ -672,23 +672,37 @@ DWORD WINAPI worker(void *argument) noexcept {
 }
 
 class DirectShowBackend final : public Backend {
+  static constexpr DWORD shutdownBudgetMs = 8000;
   std::shared_ptr<Shared> state_;
   HANDLE thread_ = nullptr;
-  bool shuttingDown_ = false, cleanupTimedOut_ = false;
+  bool shuttingDown_ = false;
+  std::optional<ULONGLONG> retirementStarted_;
   bool waitForWorker(DWORD waitMs) const {
     // The graph's apartment may send synchronous window messages to this thread
     // during Stop or detach. Service those without dispatching queued UI work.
     const auto started = GetTickCount64();
     for (;;) {
       const auto elapsed = GetTickCount64() - started;
-      const DWORD remaining = waitMs == INFINITE ? INFINITE :
-          elapsed < waitMs ? waitMs - static_cast<DWORD>(elapsed) : 0;
+      if (waitMs != INFINITE && elapsed >= waitMs)
+        return WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0;
+      const DWORD remaining = waitMs == INFINITE ? INFINITE : waitMs - static_cast<DWORD>(elapsed);
       const auto result = MsgWaitForMultipleObjects(1, &thread_, FALSE, remaining, QS_SENDMESSAGE);
       if (result == WAIT_OBJECT_0) return true;
       if (result != WAIT_OBJECT_0 + 1) return false;
       MSG message{};
       PeekMessageW(&message, nullptr, WM_NULL, WM_NULL, PM_NOREMOVE);
     }
+  }
+  void requestStop() noexcept {
+    if (retirementStarted_)
+      return;
+    retirementStarted_ = GetTickCount64();
+    state_->stopping = true;
+    ++state_->generation;
+    SetEvent(state_->wake);
+    CancelSynchronousIo(thread_);
+    if (const DWORD id = state_->workerId.load())
+      CoCancelCall(id, 0);
   }
   bool ensureThread() {
     if (thread_) {
@@ -749,10 +763,12 @@ public:
   Capabilities capabilities() const override { return {false, true, false, false, false, false}; }
   bool open(const std::wstring &path, HWND video, HWND, std::wstring &error) override {
     error.clear();
-    if (cleanupTimedOut_) shutdown();
-    if (cleanupTimedOut_) {
-      error = L"The previous graph has not finished cleanup; this backend cannot be reused.";
-      return false;
+    if (retirementStarted_) {
+      if (requestCooperativeRetirement() != BackendRetirement::useShutdown) {
+        error = L"The previous graph has not finished cleanup; this backend cannot be reused.";
+        return false;
+      }
+      shutdown();
     }
     if (shuttingDown_ || !IsWindow(video)) {
       error = L"A valid video host is required.";
@@ -853,38 +869,33 @@ public:
     return ensureThread() && waitForWorker(2500) && poll().status==Status::error;
   }
 #endif
+  BackendRetirement requestCooperativeRetirement() noexcept override {
+    if (!thread_ || WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0)
+      return BackendRetirement::useShutdown;
+    requestStop();
+    return GetTickCount64() - *retirementStarted_ >= shutdownBudgetMs
+        ? BackendRetirement::overdue : BackendRetirement::pending;
+  }
   void shutdown() override {
     if (!thread_)
       return;
     if (shuttingDown_) return;
     shuttingDown_ = true;
     struct Reset { bool& value; ~Reset() { value=false; } } reset{shuttingDown_};
-    if (!cleanupTimedOut_) {
-      state_->stopping = true;
-      ++state_->generation;
-      SetEvent(state_->wake);
-      CancelSynchronousIo(thread_);
-      DWORD id = state_->workerId.load();
-      if (id)
-        CoCancelCall(id, 0);
+    requestStop();
+    const auto elapsed = GetTickCount64() - *retirementStarted_;
+    const DWORD remaining = elapsed < shutdownBudgetMs ? shutdownBudgetMs - static_cast<DWORD>(elapsed) : 0;
+    if (!waitForWorker(remaining)) {
+      state_->workerFailure(L"Waiting for the previous native graph to finish cleanup.");
+      return;
     }
-    const bool exited = waitForWorker(cleanupTimedOut_ ? 0 : 8000);
     {
       std::lock_guard lock(state_->mutex);
-      if (!exited) {
-        cleanupTimedOut_ = true;
-        state_->snapshot.status = Status::error;
-        state_->snapshot.error = L"Waiting for the previous native graph to finish cleanup.";
-      } else {
-        state_->snapshot.status = Status::stopped;
-        state_->snapshot.position = 0;
-      }
+      state_->snapshot.status = Status::stopped;
+      state_->snapshot.position = 0;
     }
-    if (exited) {
-      CloseHandle(thread_);
-      thread_ = nullptr;
-      cleanupTimedOut_ = false;
-    }
+    CloseHandle(std::exchange(thread_, nullptr));
+    retirementStarted_.reset();
   }
 };
 } // namespace

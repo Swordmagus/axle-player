@@ -569,7 +569,7 @@ void VlcBackend::settings(HWND owner) {
 }
 void VlcBackend::shutdown() {
     impl_->stopRequested.store(true);
-    if (impl_->worker.joinable()) { impl_->worker.request_stop(); impl_->worker.join(); }
+    vlc_detail::joinOpeningWorker(impl_->worker);
     std::lock_guard lock(impl_->nativeMutex);
     impl_->releaseAll();
     auto state = impl_->cachedSnapshot(); state.status = Status::stopped;

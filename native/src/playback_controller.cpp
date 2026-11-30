@@ -42,6 +42,16 @@ bool PlaybackController::retireForTransition() noexcept {
         if (retiring_) return true;
     }
 #endif
+    if (active_) {
+        const auto status = active_->requestCooperativeRetirement();
+        if (status != BackendRetirement::useShutdown) {
+            retiring_ = true;
+            if (status == BackendRetirement::pending) return true;
+            state_.status = Status::error;
+            try { state_.error = L"The previous playback engine is still closing."; } catch (...) {}
+            return false;
+        }
+    }
     retiring_ = false;
     return releaseActive();
 }
@@ -201,6 +211,12 @@ Snapshot PlaybackController::pollBackend() {
         if (restore_ && restore_->generation == generation_) {
             if (restore_->positionIssuedAt) {
                 observeRestorePosition();
+                return state_;
+            }
+            // Short media can end before the first playing observation. Leave
+            // the backend available for replay and stop waiting for startup.
+            if (state_.status == Status::ended) {
+                restore_.reset();
                 return state_;
             }
             if (state_.status == Status::playing || state_.status == Status::paused) {

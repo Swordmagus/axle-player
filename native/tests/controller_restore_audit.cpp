@@ -5,6 +5,7 @@
 namespace {
 struct Engine final : media::Backend {
     media::Snapshot state;
+    media::BackendRetirement retirement{media::BackendRetirement::useShutdown};
     bool refuseCleanup{}, delayedPause{}, delayedSeek{};
     double requestedPosition{};
     int plays{}, pauses{}, seeks{};
@@ -32,10 +33,13 @@ struct Engine final : media::Backend {
     void subtitleTrack(int) override {}
     void resize(int,int) override {}
     void settings(HWND) override {}
+    media::BackendRetirement requestCooperativeRetirement() noexcept override { return retirement; }
     void shutdown() override { if (!refuseCleanup) stop(); }
 };
 Engine* latest{};
+int enginesCreated{};
 auto nextEngine() {
+    ++enginesCreated;
     auto engine=std::make_unique<Engine>(); latest=engine.get(); return engine;
 }
 void require(bool ok,const char* label) { if (!ok) throw std::runtime_error(label); }
@@ -115,8 +119,35 @@ int main() {
         latest->refuseCleanup=true;
         require(!player.switchBackend(L"mpc",error) && player.generation()==generation,"failed retirement preserves generation");
         latest->refuseCleanup=false;
+        require(player.open(L"very-short.wav",owner,owner,L"vlc",error),"open short media");
+        latest->state.status=media::Status::ended;
+        latest->state.position=latest->state.duration=.04;
+        const auto ended=player.poll();
+        require(ended.status==media::Status::ended && ended.position==.04 && !player.restoring(),
+            "EOF before the first playing observation clears startup restoration");
+        player.play();
+        require(latest->plays==1 && player.poll().status==media::Status::playing,
+            "explicit play restarts media after early EOF");
+        const int beforeSwitch=enginesCreated;
+        latest->retirement=media::BackendRetirement::pending;
+        require(player.switchBackend(L"mpc",error) && player.retiring(),"deferred switch is accepted");
+        player.poll();
+        require(player.backend()==latest && enginesCreated==beforeSwitch,"old backend retains ownership while closing");
+        latest->retirement=media::BackendRetirement::useShutdown;
+        player.poll();
+        require(!player.retiring() && enginesCreated==beforeSwitch+1,"replacement opens after retirement settles");
+        latest->retirement=media::BackendRetirement::pending;
+        player.requestShutdown();
+        require(player.retiring() && player.backend()==latest,"cooperative close retains the backend");
+        latest->retirement=media::BackendRetirement::overdue;
+        require(player.poll().status==media::Status::error && player.backend()==latest,
+            "late cleanup reports an error while retaining backend ownership");
+        latest->retirement=media::BackendRetirement::useShutdown;
+        player.poll();
+        require(!player.retiring() && !player.backend() && enginesCreated==beforeSwitch+1,
+            "cooperative close releases the backend after retirement without a replacement");
     } catch (const std::exception& failure) { std::cerr<<failure.what()<<'\n'; result=1; }
     DestroyWindow(owner);
-    if (!result) std::cout<<"PASS title retention, pause supersession, decoder tolerance, asynchronous playing handoff and failed cleanup generation\n";
+    if (!result) std::cout<<"PASS title retention, pause supersession, decoder tolerance, asynchronous playing handoff, failed cleanup generation, early EOF replay and cooperative retirement\n";
     return result;
 }
