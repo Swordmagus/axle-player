@@ -41,7 +41,6 @@ class TransportVisibilityAnimator {
         Shift shift{nullptr};
         double originalOpacity{1}, hiddenY{};
         bool originalHitTest{true};
-        winrt::Microsoft::UI::Xaml::Visibility originalVisibility{};
         winrt::event_token unloaded{};
     };
     struct State {
@@ -79,7 +78,6 @@ class TransportVisibilityAnimator {
             try {
                 v.shift.Y(0);
                 v.element.Opacity(v.originalOpacity);
-                v.element.Visibility(v.originalVisibility);
                 v.element.IsHitTestVisible(v.originalHitTest);
                 if (transforms && v.element.RenderTransform() == v.group)
                     v.element.RenderTransform(v.originalTransform);
@@ -87,15 +85,14 @@ class TransportVisibilityAnimator {
         }
     }
     static void settle(State &s, bool hidden) {
-        using Visibility = winrt::Microsoft::UI::Xaml::Visibility;
         // Set base values before stopping the HoldEnd clocks, avoiding a flash
-        // back to the old base values on completion.
+        // back to the old base values on completion. Keep layout and mode
+        // visibility owned by the view while opacity hides the controls.
         for (unsigned i = 0; i < s.count; ++i) {
             auto &v = s.visuals[i];
             v.element.Opacity(hidden ? 0. : v.originalOpacity);
             v.shift.Y(hidden ? v.hiddenY : 0.);
             v.element.IsHitTestVisible(!hidden && v.originalHitTest);
-            v.element.Visibility(hidden ? Visibility::Collapsed : v.originalVisibility);
         }
     }
     static void finish(std::shared_ptr<State> const &s, std::uint64_t serial,
@@ -169,7 +166,6 @@ class TransportVisibilityAnimator {
                 v.element = element;
                 v.originalTransform = element.RenderTransform();
                 v.originalOpacity = element.Opacity();
-                v.originalVisibility = element.Visibility();
                 v.originalHitTest = element.IsHitTestVisible();
                 v.hiddenY = hiddenY;
                 v.group = Group();
@@ -271,7 +267,6 @@ class TransportVisibilityAnimator {
                 s->diagnostic.stage = L"prepare-visual";
                 // Sample before stopping the previous clock so reversing a
                 // partially completed fade starts from its effective values.
-                v.element.Visibility(v.originalVisibility);
                 v.element.IsHitTestVisible(!hidden && v.originalHitTest);
                 v.element.Opacity(opacity[i]);
                 v.shift.Y(position[i]);

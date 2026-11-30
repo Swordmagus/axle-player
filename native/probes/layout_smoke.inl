@@ -280,8 +280,9 @@
             const bool timedAnimation=window.AppWindow().IsVisible();
             applyTransportTransition(transportVisibility.tick(animationStart+3000),timedAnimation);
             co_await winrt::resume_after(std::chrono::milliseconds(550));co_await uiThread;
-            const bool hidden=footer.Visibility()==xaml::Visibility::Collapsed &&
-                titlebarSurface.Visibility()==xaml::Visibility::Collapsed &&
+            const bool hidden=footer.Visibility()==xaml::Visibility::Visible && footer.Opacity()==0 &&
+                titlebarSurface.Visibility()==xaml::Visibility::Visible && titlebarSurface.Opacity()==0 &&
+                !footer.IsHitTestVisible() && !titlebarSurface.IsHitTestVisible() &&
                 video==retainedVideo && player.generation()==retainedGeneration &&
                 root.RowDefinitions().GetAt(2).Height().Value==retainedFooterHeight &&
                 std::abs(videoAnchor.ActualWidth()-retainedVideoWidth)<1 &&

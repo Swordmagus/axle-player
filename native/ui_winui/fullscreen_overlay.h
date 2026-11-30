@@ -1,5 +1,5 @@
-// Opt-in prototype: the existing transport is hosted by a separate XAML
-// island child HWND above the native video HWND. No renderer/capture copy.
+// Owns the live WinUI transport above the native picture. The slider, clocks
+// and command row stay together when the child site follows the native client.
 #pragma once
 #include "experimental_overlay_backdrop.h"
 #include "video_geometry.h"
@@ -129,9 +129,8 @@ class FullscreenOverlay {
         }
     }
 
-    template <class ApplyLayout>
     bool place(int clientWidth, int clientHeight, double scale, double footerDip, bool visible,
-               bool videoMoved, ApplyLayout&& applyLayout) {
+               bool videoMoved) {
         if (!active())
             return false;
         // The complete frame is rendered behind this transport. The optional
@@ -150,31 +149,26 @@ class FullscreenOverlay {
             const bool scaleChanged = scale_ != scale;
             const bool resized = !bounds_ || scaleChanged || bounds_->width() != rect.width() ||
                                  bounds_->height() != rect.height();
-            bounds_ = rect;
-            scale_ = scale;
             const float width = static_cast<float>(rect.width() / scale);
             const float height = static_cast<float>(rect.height() / scale);
-            // The bridge moves its HWND synchronously. Give hit testing and UI
-            // Automation the new layout when the available footer size changes.
-            if (resized) {
-                applyLayout();
-                transport_.Width(width);
-                transport_.Height(height);
-            }
             if (scaleChanged)
                 bridge.OverrideScale(static_cast<float>(scale));
-            bridge.MoveAndResize({rect.left, rect.top, rect.width(), rect.height()});
+            // Arrange the real controls at the accepted size before moving
+            // their site. The bridge can expose its new clip synchronously.
             if (resized) {
+                transport_.Width(width);
+                transport_.Height(height);
                 transport_.Measure({width, height});
                 transport_.Arrange({0, 0, width, height});
-                transport_.UpdateLayout();
-                auto visual = winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(transport_);
-                (void)visual.Compositor().RequestCommitAsync();
             }
+            bridge.MoveAndResize({rect.left, rect.top, rect.width(), rect.height()});
+            if (resized) transport_.UpdateLayout();
+            bounds_ = rect;
+            scale_ = scale;
             if (!placementTraced_)
                 traceOverlayStage(trace_, L"overlay.first-place.bounds-applied");
         }
-        if (moved || videoMoved || visible != visible_)
+        if (videoMoved || (visible && !visible_))
             bridge.MoveInZOrderAtTop();
         if (visible != visible_) {
             if (visible) bridge.Show();
@@ -194,15 +188,13 @@ class FullscreenOverlay {
     // The caller must invoke this after its own surface/theme recolouring and
     // on effective-theme/high-contrast changes. No LayoutUpdated subscription
     // or per-frame brush/resource recreation is introduced by this prototype.
-    void refreshExperimentalAlphaBrush(bool backgroundInVideoTree = false) {
+    void refreshExperimentalAlphaBrush() {
         if (experimentalAlpha_ && transport_) {
             // Only open-time refresh is traced; ordinary theme refresh calls
             // do not produce repeated layout/per-frame diagnostic writes.
             if (!ready_)
                 traceOverlayStage(trace_, L"overlay.tint-refresh.before");
-            transport_.Background(backgroundInVideoTree
-                ? winrt::Microsoft::UI::Xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{0,0,0,0})
-                : experimentalOverlayTransportBrush(transport_));
+            transport_.Background(experimentalOverlayTransportBrush(transport_));
             if (!ready_)
                 traceOverlayStage(trace_, L"overlay.tint-refresh.after");
         }

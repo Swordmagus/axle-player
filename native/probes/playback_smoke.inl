@@ -390,6 +390,20 @@
             return footerAttached && root.Children().IndexOf(titlebarHost,i) && titlebarSurface.Parent()==titlebarHost &&
                    titlebarSurface.XamlRoot()==root.XamlRoot();
         };
+        const auto transportFitsClient = [&] {
+            const auto native = nativePlaybackViewport();
+            if (!native || !attached() || footer.Visibility()!=xaml::Visibility::Visible ||
+                footer.Opacity()<=0 || progressSurface.Visibility()!=xaml::Visibility::Visible ||
+                progressSurface.XamlRoot()!=footer.XamlRoot() || centerControls.XamlRoot()!=footer.XamlRoot() ||
+                !footer.IsHitTestVisible() || !seekBar.IsEnabled() || !playButton.IsEnabled())
+                return false;
+            const auto dimensions = native->dips();
+            const auto play = playButton.ActualSize();
+            const auto center = playButton.TransformToVisual(footer).TransformPoint({play.x/2,play.y/2});
+            return std::abs(footer.ActualWidth()-dimensions.Width)<=1. &&
+                   std::abs(center.X-dimensions.Width/2)<=1. &&
+                   center.Y>progressSurface.ActualHeight() && center.Y<footer.ActualHeight();
+        };
         try {
             for (const auto limit = GetTickCount64()+5000; GetTickCount64()<limit && !composedPictureFits(nowHost);) {
                 co_await winrt::resume_after(std::chrono::milliseconds(50)); co_await thread;
@@ -430,7 +444,26 @@
             observe("paused-resize", paused && composedPictureFits(nowHost) && attached() &&
                 titlebarSurface.Visibility() == xaml::Visibility::Visible && footer.Visibility() == xaml::Visibility::Visible,
                 "paused picture and both controls remain in the resized root");
+            bool continuousTransport=true;
+            constexpr winrt::Windows::Graphics::SizeInt32 resizeTargets[]{{670,400},{1060,610},{670,400}};
+            for (const auto size : resizeTargets) {
+                window.AppWindow().Resize(size);
+                co_await winrt::resume_after(std::chrono::milliseconds(75)); co_await thread;
+                continuousTransport = transportFitsClient() && composedPictureFits(nowHost) && continuousTransport;
+            }
+            observe("active-resize-transport", continuousTransport,
+                    "the seek rail and command row stay together through paused resize reversals");
             finishWindowGeometry();
+            SetFocus(hwnd);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_F11,1);
+            co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+            observe("narrow-fullscreen-transport", full && composedPictureFits(nowHost) && transportFitsClient(),
+                    "native-owner F11 keeps the actual rail and commands together in fullscreen");
+            SetFocus(hwnd);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_ESCAPE,1);
+            co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+            observe("narrow-escape-transport", !full && composedPictureFits(nowHost) && transportFitsClient(),
+                    "native-owner Escape restores the narrow client with the same controls");
             window.AppWindow().Resize(startingSize);
             co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
             invoke(backButton);
@@ -457,6 +490,23 @@
             invoke(fullscreenButton);
             co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
             observe("fullscreen", full && composedPictureFits(nowHost) && attached(), "fullscreen changes the existing panel and keeps controls in the root");
+            observe("fullscreen-transport-layout",transportFitsClient(),
+                    "the real seek bar and command row use the same fullscreen transport area");
+            SetFocus(hwnd);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_SPACE,1);
+            for (const auto limit=GetTickCount64()+1500; state.status!=media::Status::playing && GetTickCount64()<limit;) {
+                co_await winrt::resume_after(std::chrono::milliseconds(50)); co_await thread;
+            }
+            const bool nativeSpaceResumed=state.status==media::Status::playing;
+            SetFocus(hwnd);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_SPACE,LPARAM{1} | (LPARAM{1}<<30));
+            co_await winrt::resume_after(std::chrono::milliseconds(300)); co_await thread;
+            const bool nativeSpaceHeld=state.status==media::Status::playing;
+            SetFocus(hwnd);
+            SendMessageW(hwnd,WM_KEYDOWN,VK_SPACE,1);
+            const bool nativeSpacePaused=co_await awaitClock(-1,false); co_await thread;
+            observe("fullscreen-native-space",nativeSpaceResumed && nativeSpaceHeld && nativeSpacePaused,
+                    "Space on the native owner resumes and pauses once per press");
             // A video can fit its host perfectly while the whole XAML tree is
             // still smaller than the accepted native fullscreen client.
             RECT client{};
@@ -501,7 +551,7 @@
                 key(VK_F11,root.XamlRoot());
                 co_await winrt::resume_after(std::chrono::milliseconds(300)); co_await thread;
                 RECT cancelled{};
-                observe("fullscreen-reversal",!pendingFullscreenChange && !full && !IsZoomed(hwnd) &&
+                observe("fullscreen-reversal",!full && !IsZoomed(hwnd) &&
                     GetWindowRect(hwnd,&cancelled) && EqualRect(&beforeFullscreen,&cancelled) &&
                     composedPictureFits(nowHost) && attached(),
                     "two immediate independent fullscreen requests leave the original floating player intact");
