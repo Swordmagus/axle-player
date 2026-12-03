@@ -448,6 +448,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
     RECT restoredBounds{};
     bool compact{}, restoreMaximized{};
     bool switchingPresenter{};
+    winrt::Microsoft::UI::Windowing::AppWindow presenterSource{nullptr};
+    winrt::event_token presenterChanged{};
     struct FloatingFrame {
         winrt::Microsoft::UI::Windowing::OverlappedPresenter presenter{nullptr};
         bool maximized{};
@@ -591,6 +593,17 @@ class Ui : public std::enable_shared_from_this<Ui> {
         window.Closed([weak](auto const &, auto const &) {
             if (auto self = weak.lock())
                 self->shutdown();
+        });
+        // AppWindow owns the subscription until close. Its WinRT interface may lack a weak reference.
+        presenterSource = window.AppWindow();
+        presenterChanged = presenterSource.Changed([weak](auto const&, auto const& args) {
+            if (!args.DidPresenterChange()) return;
+            if (auto ui = weak.lock(); ui && !ui->switchingPresenter && !ui->closing && !ui->closePending) {
+                // Apply the actual window mode after the native presenter has finished changing styles.
+                ui->root.DispatcherQueue().TryEnqueue([weak] {
+                    if (auto owner = weak.lock()) owner->syncExternalPresenter();
+                });
+            }
         });
         window.AppWindow().Closing([weak](auto const &, auto const &args) {
             if (auto self = weak.lock()) {
@@ -2976,9 +2989,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (!dpi || !GetClientRect(hwnd,&client) || IsRectEmpty(&client)) return {};
         return PlaybackViewport{client, dpi / 96.};
     }
-    bool idleHome() const noexcept {
-        return page == L"home" && !full && !compact && current.empty() && !player.backend();
-    }
     bool eraseRootBackground(HDC dc) const noexcept {
         if (!dc || closing || closePending) return false;
         const bool library = page != L"now" && !full && !compact && libraryEraseColor.has_value();
@@ -3056,10 +3066,10 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (acceptedClient) presentation.clientHeight = acceptedClient->Height;
         const auto width = acceptedClient ? acceptedClient->Width : transportLayoutWidth();
         const auto rules = media::presentation::layout(presentation,width);
-        const bool home = idleHome();
+        const bool library = !videoPage && !full && !compact;
         const bool composedPlayback = videoPage && pictureInXaml;
         const bool keepChrome = sizeChange && pictureInXaml && transportAnimation.attached();
-        const bool resizeOnly = sizeChange && (home || (composedPlayback && keepChrome)) &&
+        const bool resizeOnly = sizeChange && (library || (composedPlayback && keepChrome)) &&
             appliedResizeLayout && appliedResizeLayout->blackPresentation == rules.blackPresentation;
         const bool sameLayout = resizeOnly && *appliedResizeLayout == rules;
         applyingPresentation = true;
@@ -3183,7 +3193,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
         // buttons belong to AppWindow and deliberately remain outside this
         // animation; hiding these visuals never reallocates the video rows.
         if(!keepChrome && page==L"now" && footer.XamlRoot()) attachTransportAnimation();
-        if (home || composedPlayback) appliedResizeLayout = rules;
+        if (library || composedPlayback) appliedResizeLayout = rules;
     }
     void refreshPresentationGeometry() {
         if (applyingPresentation || closing || closePending) return;
@@ -3406,16 +3416,45 @@ class Ui : public std::enable_shared_from_this<Ui> {
             });
         }
     }
+    bool acceptPresenter(winrt::Microsoft::UI::Windowing::AppWindow const& app) {
+        using winrt::Microsoft::UI::Windowing::AppWindowPresenterKind;
+        auto presenter = app ? app.Presenter() : nullptr;
+        if (!presenter) return false;
+        const auto kind = presenter.Kind();
+        const bool acceptedFull = kind == AppWindowPresenterKind::FullScreen;
+        const bool acceptedCompact = kind == AppWindowPresenterKind::CompactOverlay;
+        const bool changed = full != acceptedFull || compact != acceptedCompact;
+        full = acceptedFull;
+        compact = acceptedCompact;
+        return changed;
+    }
+    void refreshPresenterView() {
+        if (compact && !videoPage) showPage(L"now");
+        else {
+            backButton.IsEnabled(compact || page != L"home");
+            applyPresentation();
+        }
+        positionVideo();
+    }
+    void syncExternalPresenter() {
+        if (switchingPresenter || closing || closePending || !window) return;
+        if (!acceptPresenter(window.AppWindow())) return;
+        if (!full && !compact) {
+            restoreFloatingFrame();
+            restoreWindowPin();
+        }
+        refreshPresenterView();
+    }
     template<typename Change>
     bool changePresenter(Change change) {
-        namespace windowing=winrt::Microsoft::UI::Windowing;
         if (switchingPresenter || closing || closePending || !window) return false;
         const auto app=window.AppWindow();
         if (!app) return false;
         const auto previous=app.Presenter();
         if (!previous) return false;
-        const bool hidden=!app.IsVisible(), oldFull=full, oldCompact=compact, oldMaximized=restoreMaximized;
+        const bool hidden=!app.IsVisible(), oldMaximized=restoreMaximized;
         const RECT oldBounds=restoredBounds;
+        const auto oldFullscreenReturnFrame=fullscreenReturnFrame;
         {
             switchingPresenter=true;
             struct Reset {bool& flag; ~Reset(){flag=false;}} reset{switchingPresenter};
@@ -3424,29 +3463,28 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 try { dismissPlaybackTooltips(); } catch (winrt::hresult_error const&) {}
                 change(app);
                 if (hidden) app.Hide();
+                acceptPresenter(app);
                 return true;
             } catch (winrt::hresult_error const&) {
-                full=oldFull; compact=oldCompact; restoreMaximized=oldMaximized; restoredBounds=oldBounds;
+                restoreMaximized=oldMaximized;
+                restoredBounds=oldBounds;
                 if (closing || closePending || !IsWindow(hwnd)) return false;
                 try {
                     if (app.Presenter()!=previous) app.SetPresenter(previous);
                     if (hidden) app.Hide();
                 } catch (winrt::hresult_error const&) {
                     if (closing || closePending || !IsWindow(hwnd)) return false;
-                    const auto current=window.AppWindow();
-                    if (auto accepted=current ? current.Presenter() : nullptr) {
-                        full=accepted.Kind()==windowing::AppWindowPresenterKind::FullScreen;
-                        compact=accepted.Kind()==windowing::AppWindowPresenterKind::CompactOverlay;
-                    }
                 }
+                acceptPresenter(window.AppWindow());
+                if (full && oldFullscreenReturnFrame) fullscreenReturnFrame=oldFullscreenReturnFrame;
                 try {
-                    if (!full) restoreFloatingFrame();
+                    if (!full && !compact) restoreFloatingFrame();
                 } catch (winrt::hresult_error const &error) {
                     startupLog(L"floating caption restoration failed " + std::to_wstring(unsigned(error.code())));
                 }
             }
         }
-        if (root && root.XamlRoot()) {applyPresentation(); positionVideo();}
+        if (root && root.XamlRoot()) refreshPresenterView();
         notify(L"The window mode could not be changed.");
         return false;
     }
@@ -3463,7 +3501,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
     }
     void changeFullscreenWindow(winrt::Microsoft::UI::Windowing::AppWindow const& app, bool enter) {
         namespace windowing = winrt::Microsoft::UI::Windowing;
-        updateFullscreenButton(enter);
         if (enter) {
             if (auto floating = app.Presenter().try_as<windowing::OverlappedPresenter>())
                 fullscreenReturnFrame = FloatingFrame{floating,
@@ -3483,7 +3520,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
             if (value) {
                 if (full) {
                     changeFullscreenWindow(app, false);
-                    full=false;
                 }
                 winrt::check_bool(GetWindowRect(hwnd,&restoredBounds));
                 auto presenter=app.Presenter().try_as<windowing::OverlappedPresenter>();
@@ -3497,26 +3533,20 @@ class Ui : public std::enable_shared_from_this<Ui> {
                 if (restoreMaximized)
                     if (auto presenter=app.Presenter().try_as<windowing::OverlappedPresenter>()) presenter.Maximize();
             }
-            compact=value;
         })) return;
-        showPage(L"now");
-        positionVideo();
+        refreshPresenterView();
     }
     void toggleFull() {
         namespace windowing=winrt::Microsoft::UI::Windowing;
         if (compact) setCompact(false);
+        const bool entering = !full;
         if (compact || !changePresenter([&](windowing::AppWindow const& app) {
-            full = !full;
             if (transportAnimation.attached())
                 applyTransportTransition(transportVisibility.reset(GetTickCount64()), false);
-            // Apply the mode's chrome before the presenter begins delivering
-            // new native sizes. Its layout still uses the current client here.
-            applyPresentation(true);
-            changeFullscreenWindow(app, full);
-            if (!full) restoreWindowPin();
-            applyPresentation(true);
+            changeFullscreenWindow(app, entering);
+            if (!entering) restoreWindowPin();
         })) return;
-        positionVideo();
+        refreshPresenterView();
         if (auto backend=player.backend(); backend && !pictureInXaml && positionedVideo)
             backend->presentationGeometryChanged(true);
     }
@@ -4540,6 +4570,10 @@ class Ui : public std::enable_shared_from_this<Ui> {
             return;
         }
         closing = true;
+        if (presenterSource) {
+            presenterSource.Changed(presenterChanged);
+            presenterSource = nullptr;
+        }
         playbackBacking.close();
         composed.reset();
         dismissTitleMenus();

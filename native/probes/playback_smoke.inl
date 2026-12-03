@@ -678,6 +678,37 @@
                     (GetWindowLongPtrW(hwnd,GWL_STYLE)&sizingStyle)==beforeStyle,
                     "restoring from maximized still returns to the original floating placement");
             }
+            if (GetEnvironmentVariableW(L"MEDIA_PLAYER_PRESENTER_SYNC_CHECK", nullptr, 0)) {
+                using winrt::Microsoft::UI::Windowing::AppWindowPresenterKind;
+                const auto app = window.AppWindow();
+                const auto floating = app.Presenter();
+                app.SetPresenter(AppWindowPresenterKind::FullScreen);
+                co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+                observe("external-fullscreen-enter", full && !compact && transportFullIcon &&
+                    titlebarSurface.Visibility() == xaml::Visibility::Collapsed && transportFitsClient() &&
+                    composedPictureFits(nowHost), "a fullscreen mode accepted outside the command updates the existing chrome");
+                app.SetPresenter(floating);
+                co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+
+                const bool enteredByKey = key(VK_F11) && full;
+                app.SetPresenter(floating);
+                co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+                observe("external-fullscreen-return", enteredByKey && !full && !compact && !transportFullIcon &&
+                    window.ExtendsContentIntoTitleBar() && titlebarSurface.Visibility() == xaml::Visibility::Visible &&
+                    transportFitsClient() && composedPictureFits(nowHost),
+                    "native exit restores title, fitted video, transport and fullscreen command state");
+                if (full) toggleFull(); // Restore the baseline for the remaining checks.
+
+                setCompact(true);
+                co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+                const bool enteredMini = compact && app.Presenter().Kind() == AppWindowPresenterKind::CompactOverlay;
+                app.SetPresenter(floating);
+                co_await winrt::resume_after(std::chrono::milliseconds(350)); co_await thread;
+                observe("external-mini-return", enteredMini && !compact && !transportMiniIcon &&
+                    titlebarSurface.Visibility() == xaml::Visibility::Visible && transportFitsClient() &&
+                    composedPictureFits(nowHost), "native exit from compact restores the same playback view and control row");
+                if (compact) setCompact(false);
+            }
             togglePlay();
             co_await winrt::resume_after(std::chrono::milliseconds(850)); co_await thread;
             observe("renderer-lifetime", player.generation()==generation && player.backend() && worker &&
