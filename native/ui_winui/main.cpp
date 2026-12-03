@@ -631,16 +631,13 @@ class Ui : public std::enable_shared_from_this<Ui> {
                     startupLog(L"diag root-SizeChanged closing=" + std::to_wstring(self->closing) + L" w=" +
                                std::to_wstring(self->root.ActualWidth()) + L" h=" +
                                std::to_wstring(self->root.ActualHeight()));
+                if (!self->videoPage || !self->pictureInXaml) self->refreshPresentationGeometry();
             }
         });
         window.SizeChanged([weak](auto const &, auto const &) {
-            if (auto self = weak.lock(); self && !self->switchingPresenter) {
-                if (self->videoPage && self->pictureInXaml) {
-                    if (const auto viewport = self->nativePlaybackViewport())
-                        self->arrangePlaybackViewport(viewport->dips());
-                } else {
-                    self->refreshPresentationGeometry();
-                }
+            if (auto self = weak.lock(); self && self->videoPage && self->pictureInXaml) {
+                if (const auto viewport = self->nativePlaybackViewport())
+                    self->arrangePlaybackViewport(viewport->dips());
             }
         });
         root.Loaded([weak](auto const &, auto const &) {
@@ -3058,9 +3055,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
                            std::optional<winrt::Windows::Foundation::Size> acceptedClient = {}) {
         if (applyingPresentation || closing || closePending)
             return;
-        // The transport's responsive state follows the same accepted client on Home
-        // and in Playback. A child SizeChanged can still describe the previous layout.
-        if (!acceptedClient && root.XamlRoot())
+        if (!acceptedClient && videoPage && pictureInXaml)
             if (const auto viewport = nativePlaybackViewport()) acceptedClient = viewport->dips();
         // Window remains a valid projected object after Close, but AppWindow
         // can already be null while queued SizeChanged callbacks are draining.
@@ -3201,14 +3196,12 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (library || composedPlayback) appliedResizeLayout = rules;
     }
     void refreshPresentationGeometry() {
-        if (applyingPresentation || switchingPresenter || closing || closePending) return;
+        if (applyingPresentation || closing || closePending) return;
         applyPresentation(true);
         positionVideo(true);
     }
     void arrangePlaybackViewport(winrt::Windows::Foundation::Size size) {
-        // Presenter commands can emit several intermediate sizes and caption
-        // metrics. Refresh the scene once from the accepted viewport on return.
-        if (applyingPresentation || switchingPresenter || closing || closePending || !root.XamlRoot()) return;
+        if (applyingPresentation || closing || closePending || !root.XamlRoot()) return;
         applyPresentation(true, size);
         if (!fullscreenOverlay.active() &&
             (std::abs(root.ActualWidth()-size.Width) > .5 || std::abs(root.ActualHeight()-size.Height) > .5)) {
@@ -3234,8 +3227,8 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (titlebarSurface.Padding()!=insets) titlebarSurface.Padding(insets);
     }
     void dismissGeometryPopups() {
-        // WinUI flyouts can own a separate input site. Finish their lifetime
-        // before the system changes the coordinates of their anchors.
+        // Flyouts can own a separate site. Release it before the system moves
+        // the control that anchors the popup.
         dismissTitleMenus();
         dismissPlaybackTooltips();
         for (const auto& button : {moreButton, muteButton, languageButton}) {
@@ -3443,12 +3436,6 @@ class Ui : public std::enable_shared_from_this<Ui> {
         else {
             backButton.IsEnabled(compact || page != L"home");
             applyPresentation();
-        }
-        if (videoPage && pictureInXaml) {
-            if (const auto viewport = nativePlaybackViewport()) {
-                arrangePlaybackViewport(viewport->dips());
-                return;
-            }
         }
         positionVideo();
     }
@@ -4055,7 +4042,7 @@ class Ui : public std::enable_shared_from_this<Ui> {
         if (value == VK_F11) {
             if (!wasKeyDown) {
                 if (titleMenuOpen() || !transportOverlays.empty()) {
-                    // Let the menu's routed input finish before closing its site.
+                    // Finish the menu's routed input before closing its site.
                     root.DispatcherQueue().TryEnqueue([weak = weak_from_this()] {
                         if (auto ui = weak.lock(); ui && !ui->modalDepth) ui->toggleFull();
                     });
