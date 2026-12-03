@@ -24,9 +24,23 @@ winrt::Microsoft::UI::Windowing::OverlappedPresenter overlappedPresenter() const
     return app ? app.Presenter().try_as<winrt::Microsoft::UI::Windowing::OverlappedPresenter>() : nullptr;
 }
 
+bool windowIsTopmost() const noexcept {
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+void setWindowPin(bool pinned) {
+    const auto presenter = overlappedPresenter();
+    if (!presenter) return;
+    if (presenter.IsAlwaysOnTop() != pinned) presenter.IsAlwaysOnTop(pinned);
+    // A restored presenter can update its property without updating the HWND.
+    if (windowIsTopmost() != pinned)
+        winrt::check_bool(SetWindowPos(hwnd, pinned ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER));
+    windowPinned = windowIsTopmost();
+}
+
 void restoreWindowPin() {
-    if (auto p=overlappedPresenter())
-        p.IsAlwaysOnTop(windowPinned);
+    setWindowPin(windowPinned);
 }
 
 bool keyboardOnTitleMenu(winrt::Windows::Foundation::IInspectable const& focus) const {
@@ -110,7 +124,13 @@ void watchTitlePresenters(size_t i,TitleItems const& rows) {
             if (e.Pointer().PointerDeviceType()==winrt::Microsoft::UI::Input::PointerDeviceType::Mouse &&
                 !e.Pointer().IsInContact()) if (auto ui=weak.lock()) ui->trackTitleHover();
         });
-        row.PreviewKeyDown([weak](auto const&,auto const&){ if (auto ui=weak.lock()) ui->stopTitleHover(); });
+        row.PreviewKeyDown([weak](auto const&,xaml::Input::KeyRoutedEventArgs const& args) {
+            if (auto ui = weak.lock()) {
+                ui->stopTitleHover();
+                if (unsigned(args.Key()) == VK_F11 && ui->key(VK_F11, nullptr, args.KeyStatus().WasKeyDown))
+                    args.Handled(true);
+            }
+        });
         if (auto sub=row.try_as<controls::MenuFlyoutSubItem>();sub && sub!=videoTrackGroups[0].menu && sub!=videoTrackGroups[1].menu) watchTitlePresenters(i,sub.Items());
     }
 }
@@ -438,13 +458,8 @@ void populateTitleCommands(TitleGroup group,TitleItems const& rows,size_t headin
         add(compact?L"Exit mini player":L"Mini player",[](Ui& ui){ui.setCompact(!ui.compact);},!current.empty());
         auto presenter=overlappedPresenter();
         controls::ToggleMenuFlyoutItem pinned; pinned.Text(L"Always on top");pinned.IsEnabled(bool(presenter));
-        pinned.IsChecked(presenter && presenter.IsAlwaysOnTop());
-        pinned.Click(action([](Ui& ui){
-            if (auto p=ui.overlappedPresenter()) {
-                p.IsAlwaysOnTop(!p.IsAlwaysOnTop());
-                ui.windowPinned=p.IsAlwaysOnTop();
-            }
-        }));
+        pinned.IsChecked(presenter && windowIsTopmost());
+        pinned.Click(action([](Ui& ui){ui.setWindowPin(!ui.windowIsTopmost());}));
         rows.Append(pinned);separator();
         controls::MenuFlyoutSubItem engines; engines.Text(L"Playback engine");
         for (auto id:{L"vlc",L"mpc"}) {

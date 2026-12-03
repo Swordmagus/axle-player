@@ -372,6 +372,21 @@ winrt::fire_and_forget titleMenuSmoke() {
         }
         auto show = [&](TitleGroup group) { openTitleMenu(static_cast<size_t>(group)); };
         auto popupFor = [&](TitleGroup group) { return titlePopups[static_cast<size_t>(group)].get(); };
+        show(TitleGroup::video);
+        co_await winrt::resume_after(std::chrono::milliseconds(160)); co_await dispatcher;
+        const auto openedVideoMenu = popupFor(TitleGroup::video);
+        const bool startedWithMenu = openedVideoMenu && openedVideoMenu.IsOpen() && !transportOverlays.empty();
+        const bool fullscreenKey = key(VK_F11);
+        for (auto until = GetTickCount64() + 2000; !full && GetTickCount64() < until;) {
+            co_await winrt::resume_after(std::chrono::milliseconds(35)); co_await dispatcher;
+        }
+        const bool enteredFullscreen = full && !titleMenuOpen() && transportOverlays.empty();
+        const bool escapeKey = full && key(VK_ESCAPE);
+        for (auto until = GetTickCount64() + 2000; !fullClient() && GetTickCount64() < until;) {
+            co_await winrt::resume_after(std::chrono::milliseconds(35)); co_await dispatcher;
+        }
+        observe("f11-from-open-video-menu", startedWithMenu && fullscreenKey && enteredFullscreen &&
+                escapeKey && !full && fullClient(), "F11 closes the active title menu before entering fullscreen. Escape restores the same playback session.");
         show(TitleGroup::playback);
         co_await winrt::resume_after(std::chrono::milliseconds(160)); co_await dispatcher;
         auto popup=popupFor(TitleGroup::playback);
@@ -430,9 +445,19 @@ winrt::fire_and_forget titleMenuSmoke() {
             co_await winrt::resume_after(std::chrono::milliseconds(150)); co_await dispatcher;
             const bool topmost=(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0;
             observe(step==0?"pin-actual-window":"unpin-actual-window",activated && topmost==(step==0),
-                "The actual HWND topmost style was "+std::to_string(topmost));
+                "Invoked="+std::to_string(activated)+", topmost HWND="+std::to_string(topmost)+
+                ", saved pin="+std::to_string(windowPinned));
             dismissTitleMenus();
             co_await winrt::resume_after(std::chrono::milliseconds(130)); co_await dispatcher;
+            if (step == 0) {
+                const bool entered = key(VK_F11) && full;
+                const bool exited = entered && key(VK_ESCAPE) && !full;
+                for (auto until = GetTickCount64() + 2000; !fullClient() && GetTickCount64() < until;) {
+                    co_await winrt::resume_after(std::chrono::milliseconds(35)); co_await dispatcher;
+                }
+                observe("pin-survives-fullscreen", topmost && entered && exited && windowIsTopmost() &&
+                        fullClient(), "The floating HWND is topmost after returning from fullscreen.");
+            }
         }
         auto originalSize=window.AppWindow().Size();
         window.AppWindow().Resize({int(std::lround(515*scale)),originalSize.Height});
