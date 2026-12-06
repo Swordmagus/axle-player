@@ -1,0 +1,181 @@
+use std::{fs, io, path::Path};
+
+use gpui::WindowAppearance;
+use windows::UI::ViewManagement::{UIColorType, UISettings};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    Dark,
+    Light,
+    #[default]
+    System,
+}
+
+impl Theme {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "Use system setting",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Appearance {
+    pub theme: Theme,
+    pub system_accent: bool,
+    system_light: bool,
+    accents: Option<(u32, u32)>,
+}
+
+impl Appearance {
+    pub fn reduce_motion() -> bool {
+        UISettings::new()
+            .and_then(|settings| settings.AnimationsEnabled())
+            .is_ok_and(|enabled| !enabled)
+    }
+
+    pub fn read(profile: Option<&Path>, window: WindowAppearance) -> Self {
+        let mut value = Self::default();
+        if let Some(profile) = profile {
+            let userdata = profile.join("userdata");
+            value.theme = match fs::read_to_string(userdata.join("theme.txt"))
+                .ok()
+                .as_deref()
+                .map(str::trim)
+            {
+                Some("0") => Theme::Dark,
+                Some("1") => Theme::Light,
+                _ => Theme::System,
+            };
+            value.system_accent = fs::read_to_string(userdata.join("accent.txt"))
+                .is_ok_and(|text| text.trim() == "1");
+        }
+        value.update_system(window);
+        value
+    }
+
+    pub fn update_system(&mut self, window: WindowAppearance) {
+        self.system_light = matches!(
+            window,
+            WindowAppearance::Light | WindowAppearance::VibrantLight
+        );
+        self.accents = UISettings::new().ok().and_then(|settings| {
+            let read = |shade| {
+                settings.GetColorValue(shade).ok().map(|color| {
+                    u32::from(color.R) << 16 | u32::from(color.G) << 8 | u32::from(color.B)
+                })
+            };
+            Some((
+                read(UIColorType::AccentDark1)?,
+                read(UIColorType::AccentLight2)?,
+            ))
+        });
+    }
+
+    pub fn set_theme(&mut self, root: Option<&Path>, theme: Theme) -> io::Result<()> {
+        self.theme = theme;
+        write(
+            root,
+            "theme.txt",
+            match theme {
+                Theme::Dark => "0",
+                Theme::Light => "1",
+                Theme::System => "2",
+            },
+        )
+    }
+
+    pub fn set_accent(&mut self, root: Option<&Path>, system: bool) -> io::Result<()> {
+        self.system_accent = system;
+        write(root, "accent.txt", if system { "1" } else { "0" })
+    }
+
+    pub fn palette(self, playing: bool) -> Palette {
+        let light = !playing
+            && match self.theme {
+                Theme::Dark => false,
+                Theme::Light => true,
+                Theme::System => self.system_light,
+            };
+        let system = self
+            .system_accent
+            .then_some(self.accents)
+            .flatten()
+            .map(|(a, b)| if light { a } else { b });
+        let accent = system.unwrap_or(if light { 0xd0_3f0a } else { 0xff_8232 });
+        let accent_ink = if light { 0xff_ffff } else { 0x18_1411 };
+        if light {
+            Palette {
+                light,
+                accent,
+                accent_ink,
+                system,
+                text: 0x19_1b20,
+                muted: 0x58_5c65,
+                content_start: 0xec_f1fa,
+                content_end: 0xf6_f6f7,
+                pane_start: 0xeb_eef5,
+                pane_end: 0xe3_e7f4,
+                chrome: 0xf1_f1f5,
+                popup: 0xfa_fafb,
+                surface: 0x00_000009,
+                hover: 0x00_000012,
+                border: 0x00_000025,
+            }
+        } else {
+            Palette {
+                light,
+                accent,
+                accent_ink,
+                system,
+                text: 0xff_ffff,
+                muted: 0xc6_c6c6,
+                content_start: 0x21_2632,
+                content_end: 0x24_2528,
+                pane_start: 0x1c_2128,
+                pane_end: 0x18_1d32,
+                chrome: if playing { 0x15_1515 } else { 0x24_262d },
+                popup: 0x28_2828,
+                surface: 0xff_ffff0e,
+                hover: 0xff_ffff19,
+                border: 0xff_ffff22,
+            }
+        }
+    }
+}
+
+fn write(root: Option<&Path>, name: &str, value: &str) -> io::Result<()> {
+    if let Some(root) = root {
+        let userdata = root.join("userdata");
+        fs::create_dir_all(&userdata)?;
+        let temporary = userdata.join(format!("{name}.{}.tmp", std::process::id()));
+        fs::write(&temporary, value)?;
+        if let Err(error) = fs::rename(&temporary, userdata.join(name)) {
+            let _ = fs::remove_file(temporary);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub light: bool,
+    pub accent: u32,
+    pub accent_ink: u32,
+    pub system: Option<u32>,
+    pub text: u32,
+    pub muted: u32,
+    pub content_start: u32,
+    pub content_end: u32,
+    pub pane_start: u32,
+    pub pane_end: u32,
+    pub chrome: u32,
+    pub popup: u32,
+    pub surface: u32,
+    pub hover: u32,
+    pub border: u32,
+}

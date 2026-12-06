@@ -1,7 +1,11 @@
 // clang-format off
 #include "directshow_backend.h"
 #include "backend_debug.h"
+#include "disc_folder.h"
+#include "directshow_text_subtitles.h"
 #include "media_address.h"
+#include "mpc_backend_composition.h"
+#include "mpc_picture_clock.h"
 #include "utf_conversion.h"
 #include <dshow.h>
 #include <dvdmedia.h>
@@ -140,11 +144,42 @@ void connect(IGraphBuilder *graph, IBaseFilter *source, IBaseFilter *target, con
   require(graph->ConnectDirect(from.get(), to.get(), nullptr), L"Connect media pins");
 }
 
+Com<IPin> namedPin(IBaseFilter* filter, LPCWSTR name) {
+  IPin* pin = nullptr;
+  require(filter->FindPin(name, &pin), L"Find the DVD output");
+  return Com<IPin>(pin);
+}
+
+void connectDvdPin(IGraphBuilder* graph, IBaseFilter* source, LPCWSTR name, IBaseFilter* target) {
+  auto from = namedPin(source, name);
+  auto to = findPin(target, PINDIR_INPUT);
+  if (!to) throw std::runtime_error("A required DVD input is unavailable.");
+  require(graph->ConnectDirect(from.get(), to.get(), nullptr), L"Connect a DVD output");
+}
+
+double dvdSeconds(const DVD_HMSF_TIMECODE& time, ULONG flags) {
+  const double fps = flags & DVD_TC_FLAG_25fps ? 25.0 : flags & DVD_TC_FLAG_DropFrame ? 30000.0 / 1001.0 : 30.0;
+  return time.bHours * 3600.0 + time.bMinutes * 60.0 + time.bSeconds + time.bFrames / fps;
+}
+
+std::wstring dvdTrackLabel(const wchar_t* category, ULONG index, LCID language) {
+  wchar_t label[128]{};
+  if (language && GetLocaleInfoW(language, LOCALE_SENGLANGUAGE, label, std::size(label)) > 1)
+    return std::wstring(label) + L" (" + std::to_wstring(index + 1) + L")";
+  return std::wstring(category) + L" " + std::to_wstring(index + 1);
+}
+
 struct NativeGraph {
+  struct DestroyWindow {
+    void operator()(HWND window) const noexcept { ::DestroyWindow(window); }
+  };
+  // The worker owns this message site for as long as the graph can render.
+  std::unique_ptr<HWND__, DestroyWindow> compositionHost;
+  mpc_picture::Mapping pictureClock;
   // Declaration order keeps every loaded module alive until all COM references are released.
   std::vector<Module> modules;
   Com<IGraphBuilder> graph;
-  Com<IBaseFilter> source, video, audio, renderer, output;
+  Com<IBaseFilter> source, video, audio, renderer, output, textSink;
   Com<IMediaControl> control;
   Com<IMediaSeeking> seeking;
   Com<IMediaEvent> events;
@@ -153,6 +188,12 @@ struct NativeGraph {
   Com<IBasicVideo> basicVideo;
   Com<IBasicVideo2> aspectVideo;
   Com<IAMStreamSelect> streams;
+  Com<IDvdControl2> dvdControl;
+  Com<IDvdInfo2> dvdInfo;
+  NavigationChoices discChoices;
+  std::shared_ptr<text_subtitles::Timeline> textTimeline;
+  std::vector<Track> textTracks;
+  SIZE compositionSize{};
   bool ended = false;
 
   ~NativeGraph() {
@@ -162,6 +203,19 @@ struct NativeGraph {
     }
     if (control)
       control->Stop();
+    if (textSink) {
+      IPin* raw = nullptr;
+      if (SUCCEEDED(textSink->FindPin(L"Input", &raw))) {
+        Com<IPin> input(raw);
+        IPin* peer = nullptr;
+        if (SUCCEEDED(input->ConnectedTo(&peer))) {
+          graph->Disconnect(peer);
+          peer->Release();
+          graph->Disconnect(input.get());
+        }
+      }
+      graph->RemoveFilter(textSink.get());
+    }
   }
   Com<IBaseFilter> load(const std::filesystem::path &file, REFCLSID clsid) {
     Module module(loadFilterModule(file));
@@ -180,6 +234,89 @@ struct NativeGraph {
             L"Create filter");
     return Com<IBaseFilter>(filter);
   }
+
+  HWND attachCompositionHost(HWND host) {
+    using namespace mpc_composition;
+    const wchar_t* const names[]{surfaceProperty, readyProperty, extentProperty};
+    HANDLE inputs[]{GetPropW(host, names[0]), GetPropW(host, names[1]), GetPropW(host, names[2])};
+    if (!inputs[0] && !inputs[1] && !inputs[2]) return host;
+    if (!inputs[0] || !inputs[1] || !inputs[2] || !ownedBy(host, GetCurrentProcessId()))
+      throw std::runtime_error("The video composition contract is incomplete.");
+    // MPCVR finds the three handles on its native root. The graph and host
+    // share a process, so the graph borrows them through its own hidden site.
+    compositionHost.reset(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+        WS_POPUP | WS_DISABLED, 0, 0, 16, 16, GetAncestor(host, GA_ROOT), nullptr, nullptr, nullptr));
+    if (!compositionHost)
+      throw std::runtime_error("Could not create the MPC composition site.");
+    for (std::size_t i = 0; i < std::size(names); ++i) {
+      if (!SetPropW(compositionHost.get(), names[i], inputs[i]))
+        throw std::runtime_error("Could not publish the MPC composition surface.");
+    }
+    if (!SetPropW(compositionHost.get(), noticeHostProperty, host))
+      throw std::runtime_error("Could not publish the MPC composition notice endpoint.");
+    return compositionHost.get();
+  }
+
+  Com<IBaseFilter> loadRenderer(const std::filesystem::path& path) {
+    if (!compositionHost) return load(path, rendererClass);
+
+    GUID session{};
+    require(CoCreateGuid(&session), L"Create the native MPC picture session");
+    wchar_t name[39]{};
+    if (StringFromGUID2(session, name, std::size(name)) != std::size(name))
+      throw std::runtime_error("Could not format the native MPC picture session.");
+    pictureClock.attach(GetCurrentProcessId(), true, name);
+    if (!pictureClock.get())
+      throw std::runtime_error("Could not attach the native MPC picture clock.");
+
+    // This pinned renderer reads its private session token in the class
+    // factory constructor. Expose it only for construction, as the external
+    // adapter does in the MPC child environment.
+    static std::mutex environmentMutex;
+    const std::lock_guard lock(environmentMutex);
+    struct RestoreSession {
+      std::wstring value;
+      bool hadValue{};
+      ~RestoreSession() {
+        SetEnvironmentVariableW(mpc_picture::sessionVariable, hadValue ? value.c_str() : nullptr);
+      }
+    } previous;
+    const auto size = GetEnvironmentVariableW(mpc_picture::sessionVariable, nullptr, 0);
+    if (size) {
+      previous.value.resize(size);
+      const auto copied = GetEnvironmentVariableW(mpc_picture::sessionVariable, previous.value.data(), size);
+      if (copied >= size) throw std::runtime_error("The MPC picture session changed during initialization.");
+      previous.value.resize(copied);
+      previous.hadValue = true;
+    }
+    if (!SetEnvironmentVariableW(mpc_picture::sessionVariable, name))
+      throw std::runtime_error("Could not publish the native MPC picture session.");
+    return load(path, rendererClass);
+  }
+
+  HRESULT updateCompositionSize() {
+    if (!compositionHost) return S_FALSE;
+    long width = 0, height = 0;
+    if (FAILED(basicVideo->GetVideoSize(&width, &height)) || width <= 0 || height <= 0)
+      return S_FALSE;
+    long ratioW = 0, ratioH = 0;
+    if (aspectVideo && SUCCEEDED(aspectVideo->GetPreferredAspectRatio(&ratioW, &ratioH)) &&
+        ratioW > 0 && ratioH > 0)
+      width = MulDiv(height, ratioW, ratioH);
+
+    if (width < 8 || height < 8 || width > 65535 || height > 65535)
+      return S_FALSE;
+    if (width == compositionSize.cx && height == compositionSize.cy)
+      return S_OK;
+    if (!SetWindowPos(compositionHost.get(), nullptr, 0, 0, width, height,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+      return HRESULT_FROM_WIN32(GetLastError());
+    auto result = videoWindow->SetWindowPosition(0, 0, width, height);
+    if (SUCCEEDED(result)) result = basicVideo->SetDestinationPosition(0, 0, width, height);
+    if (SUCCEEDED(result)) compositionSize = {width, height};
+    return result;
+  }
+
   void open(const std::filesystem::path &runtime, const std::wstring &path, HWND host,
             const std::function<void()> &cancelled) {
     IGraphBuilder *raw = nullptr;
@@ -187,18 +324,32 @@ struct NativeGraph {
                              reinterpret_cast<void **>(&raw)),
             L"Create DirectShow graph");
     graph.reset(raw);
-    source = load(runtime / L"LAVFilters64" / L"LAVSplitter.ax", sourceClass);
-    auto sourceSettings = query<ILAVFSettings>(source.get(), IID_ILAVFSettings);
-    require(sourceSettings->SetRuntimeConfig(TRUE), L"Set splitter runtime configuration");
-    require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
-    auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
+    const bool disc = path.starts_with(L"dvd:///");
+    if (disc) {
+      const auto directory = dvdFolderFromUrl(path);
+      if (directory.empty()) throw std::runtime_error("The authored DVD folder is unavailable.");
+      IBaseFilter* navigator = nullptr;
+      require(CoCreateInstance(CLSID_DVDNavigator, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter,
+                               reinterpret_cast<void**>(&navigator)), L"Create DVD Navigator");
+      source.reset(navigator);
+      dvdControl = query<IDvdControl2>(source.get(), IID_IDvdControl2);
+      dvdInfo = query<IDvdInfo2>(source.get(), IID_IDvdInfo2);
+      require(graph->AddFilter(source.get(), L"DVD Navigator"), L"Add DVD Navigator");
+      require(dvdControl->SetDVDDirectory(directory.c_str()), L"Open DVD folder");
+      require(dvdControl->SetOption(DVD_ResetOnStop, FALSE), L"Keep DVD position on stop");
+      require(dvdControl->SetOption(DVD_HMSF_TimeCodeEvents, TRUE), L"Select DVD time format");
+    } else {
+      source = load(runtime / L"LAVFilters64" / L"LAVSplitter.ax", sourceClass);
+      auto sourceSettings = query<ILAVFSettings>(source.get(), IID_ILAVFSettings);
+      require(sourceSettings->SetRuntimeConfig(TRUE), L"Set splitter runtime configuration");
+      require(sourceSettings->SetSubtitleMode(LAVSubtitleMode_Default), L"Enable local subtitle tracks");
+      require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
+      auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
+      cancelled();
+      require(file->Load(path.c_str(), nullptr), L"Open media source");
+    }
     cancelled();
-    require(file->Load(path.c_str(), nullptr), L"Open media source");
-    cancelled();
-    bool hasVideo = static_cast<bool>(findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Video));
-    bool hasAudio = static_cast<bool>(findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Audio));
-    if (!hasVideo && !hasAudio)
-      throw std::runtime_error("No supported audio or video stream was found.");
+    const bool hasVideo = disc || findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Video);
     if (hasVideo) {
       auto helper = runtime / L"D3DX9_43.dll";
       if (std::filesystem::exists(helper)) {
@@ -213,7 +364,8 @@ struct NativeGraph {
       require(settings->SetHWAccelResolutionFlags(LAVHWResFlag_SD | LAVHWResFlag_HD | LAVHWResFlag_UHD),
               L"Choose hardware resolution classes");
       require(graph->AddFilter(video.get(), L"App-local LAV Video"), L"Add video decoder");
-      renderer = load(runtime / L"MPCVR" / L"MpcVideoRenderer64.ax", rendererClass);
+      const HWND target = attachCompositionHost(host);
+      renderer = loadRenderer(runtime / L"MPCVR" / L"MpcVideoRenderer64.ax");
       auto rendererSettings = query<IVideoRenderer>(renderer.get(), rendererSettingsId);
       Settings_t configured;
       configured.bUseD3D11 = true;
@@ -228,14 +380,23 @@ struct NativeGraph {
       IBasicVideo2 *aspect = nullptr;
       if (SUCCEEDED(basicVideo->QueryInterface(IID_IBasicVideo2, reinterpret_cast<void **>(&aspect))))
         aspectVideo.reset(aspect);
-      require(videoWindow->put_Owner(reinterpret_cast<OAHWND>(host)), L"Attach native video host");
-      connect(graph.get(), source.get(), video.get(), &MEDIATYPE_Video);
+      require(videoWindow->put_Owner(reinterpret_cast<OAHWND>(target)), L"Attach native video host");
+      if (disc)
+        connectDvdPin(graph.get(), source.get(), L"Video", video.get());
+      else
+        connect(graph.get(), source.get(), video.get(), &MEDIATYPE_Video);
       connect(graph.get(), video.get(), renderer.get());
+      if (disc)
+        connectDvdPin(graph.get(), source.get(), L"SubPicture", video.get());
       RECT rect{};
-      GetClientRect(host, &rect);
+      GetClientRect(target, &rect);
       resize(std::max<LONG>(1, rect.right), std::max<LONG>(1, rect.bottom));
       cancelled();
     }
+    const GUID* audioMajor = disc ? nullptr : &MEDIATYPE_Audio;
+    const bool hasAudio = static_cast<bool>(findPin(source.get(), PINDIR_OUTPUT, audioMajor));
+    if (!hasVideo && !hasAudio)
+      throw std::runtime_error("No supported audio or video stream was found.");
     if (hasAudio) {
       audio = load(runtime / L"LAVFilters64" / L"LAVAudio.ax", audioClass);
       auto settings = query<ILAVAudioSettings>(audio.get(), IID_ILAVAudioSettings);
@@ -247,12 +408,13 @@ struct NativeGraph {
               L"Create Windows audio output");
       output.reset(filter);
       require(graph->AddFilter(output.get(), L"Windows DirectSound Output"), L"Add audio output");
-      connect(graph.get(), source.get(), audio.get(), &MEDIATYPE_Audio);
+      connect(graph.get(), source.get(), audio.get(), audioMajor);
       connect(graph.get(), audio.get(), output.get());
     }
     cancelled();
     control = query<IMediaControl>(graph.get(), IID_IMediaControl);
-    seeking = query<IMediaSeeking>(graph.get(), IID_IMediaSeeking);
+    if (!disc)
+      seeking = query<IMediaSeeking>(graph.get(), IID_IMediaSeeking);
     events = query<IMediaEvent>(graph.get(), IID_IMediaEvent);
     IBasicAudio *audioControl = nullptr;
     if (SUCCEEDED(graph->QueryInterface(IID_IBasicAudio, reinterpret_cast<void **>(&audioControl))))
@@ -260,10 +422,58 @@ struct NativeGraph {
     IAMStreamSelect *streamControl = nullptr;
     if (SUCCEEDED(source->QueryInterface(IID_IAMStreamSelect, reinterpret_cast<void **>(&streamControl))))
       streams.reset(streamControl);
+    if (!disc && hasVideo) attachTextSubtitles(runtime / L"LAVFilters64");
+  }
+  void attachTextSubtitles(const std::filesystem::path& lavRuntime) {
+    textTimeline = std::make_shared<text_subtitles::Timeline>();
+    if (!streams) return;
+    DWORD count = 0;
+    if (FAILED(streams->Count(&count))) return;
+    int preferred = -1;
+    for (DWORD i = 0; i < std::min<DWORD>(count, 512); ++i) {
+      AM_MEDIA_TYPE* type = nullptr;
+      WCHAR* label = nullptr;
+      DWORD flags = 0;
+      const auto status = streams->Info(i, &type, &flags, nullptr, nullptr, &label, nullptr, nullptr);
+      std::unique_ptr<AM_MEDIA_TYPE, decltype(&freeType)> mediaType(type, &freeType);
+      std::unique_ptr<WCHAR, decltype(&CoTaskMemFree)> name(label, &CoTaskMemFree);
+      if (FAILED(status) || !mediaType || !text_subtitles::accepts(*mediaType) || !label) continue;
+      const std::wstring_view nameText(label);
+      const auto labelText = nameText.starts_with(L"S: ") ? nameText.substr(3) : nameText;
+      // LAV publishes its synthetic disabled stream as a UTF-8 subtitle.
+      if (!_wcsicmp(labelText.data(), L"No subtitles")) continue;
+      textTracks.push_back({static_cast<int>(i), std::wstring(labelText)});
+      if (flags & AMSTREAMSELECTINFO_ENABLED) preferred = static_cast<int>(i);
+    }
+    if (textTracks.empty()) return;
+    const bool initiallySelected = preferred >= 0;
+    if (!initiallySelected) {
+      preferred = textTracks.front().id;
+      if (FAILED(streams->Enable(preferred, AMSTREAMSELECTENABLE_ENABLE))) {
+        textTracks.clear();
+        return;
+      }
+    }
+    auto from = findPin(source.get(), PINDIR_OUTPUT, &text_subtitles::subtitleType);
+    if (!from) from = findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Text);
+    if (from) {
+      auto* sink = new text_subtitles::Sink(textTimeline, lavRuntime);
+      Com<IBaseFilter> owned(sink);
+      if (SUCCEEDED(graph->AddFilter(owned.get(), L"Media Player subtitles"))) {
+        if (SUCCEEDED(graph->ConnectDirect(from.get(), static_cast<IPin*>(sink), nullptr))) {
+          textSink = std::move(owned);
+          if (initiallySelected) textTimeline->select(preferred);
+          return;
+        }
+        graph->RemoveFilter(owned.get());
+      }
+    }
+    textTracks.clear();
   }
   HRESULT resize(int width, int height) {
     if (!videoWindow || !basicVideo)
       return S_FALSE;
+    if (compositionHost) return updateCompositionSize();
     width = std::max(1, width);
     height = std::max(1, height);
     HRESULT hr=videoWindow->SetWindowPosition(0, 0, width, height);
@@ -284,6 +494,12 @@ struct NativeGraph {
   }
   HRESULT seek(double seconds) {
     if (!std::isfinite(seconds) || seconds >= double(INT64_MAX) / 1e7) return E_INVALIDARG;
+    if (dvdControl) {
+      const auto whole = static_cast<unsigned>(std::clamp(seconds, 0.0, 255 * 3600.0));
+      DVD_HMSF_TIMECODE time{static_cast<BYTE>(whole / 3600), static_cast<BYTE>(whole / 60 % 60),
+                            static_cast<BYTE>(whole % 60), 0};
+      return dvdControl->PlayAtTime(&time, DVD_CMD_FLAG_Flush, nullptr);
+    }
     LONGLONG position = static_cast<LONGLONG>(std::max(0.0, seconds) * 1e7);
     const HRESULT hr=seeking->SetPositions(&position, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
     if (SUCCEEDED(hr)) ended=false;
@@ -297,8 +513,23 @@ struct NativeGraph {
     }
     return S_FALSE;
   }
+  HRESULT setRate(double rate) {
+    return dvdControl ? dvdControl->PlayForwards(rate, DVD_CMD_FLAG_None, nullptr)
+                      : seeking->SetRate(rate);
+  }
   std::vector<Track> audioTracks() {
     std::vector<Track> result;
+    if (dvdInfo) {
+      ULONG count = 0, selected = 0;
+      if (SUCCEEDED(dvdInfo->GetCurrentAudio(&count, &selected))) {
+        for (ULONG i = 0; i < std::min<ULONG>(count, 8); ++i) {
+          LCID language = 0;
+          dvdInfo->GetAudioLanguage(i, &language);
+          result.push_back({static_cast<int>(i), dvdTrackLabel(L"Audio", i, language), i == selected});
+        }
+      }
+      return result;
+    }
     if (!streams)
       return result;
     DWORD count = 0;
@@ -320,10 +551,119 @@ struct NativeGraph {
     return result;
   }
   void audioTrack(int id) {
-    if (streams && id >= 0)
+    if (dvdControl && id >= 0)
+      require(dvdControl->SelectAudioStream(id, DVD_CMD_FLAG_None, nullptr), L"Select DVD audio");
+    else if (streams && id >= 0)
       require(streams->Enable(static_cast<long>(id), AMSTREAMSELECTENABLE_ENABLE), L"Select audio stream");
   }
+  std::vector<Track> subtitleTracks() const {
+    std::vector<Track> choices;
+    if (textTimeline) {
+      const auto [selected, external] = textTimeline->selection();
+      choices.push_back({-1, L"Off", selected == -1});
+      for (auto track : textTracks) {
+        track.selected = track.id == selected;
+        choices.push_back(std::move(track));
+      }
+      if (!external.empty())
+        choices.push_back({text_subtitles::Timeline::externalId, external,
+                           selected == text_subtitles::Timeline::externalId});
+      return choices;
+    }
+    if (!dvdInfo) return choices;
+    ULONG count = 0, selected = 0;
+    BOOL disabled = TRUE;
+    if (FAILED(dvdInfo->GetCurrentSubpicture(&count, &selected, &disabled))) return choices;
+    choices.push_back({-1, L"Off", disabled != FALSE});
+    for (ULONG i = 0; i < std::min<ULONG>(count, 32); ++i) {
+      LCID language = 0;
+      dvdInfo->GetSubpictureLanguage(i, &language);
+      choices.push_back({static_cast<int>(i), dvdTrackLabel(L"Subtitle", i, language),
+                         i == selected && !disabled});
+    }
+    return choices;
+  }
+  void subtitleTrack(int id) {
+    if (textTimeline) {
+      if (id == -1 || (id == text_subtitles::Timeline::externalId && !textTimeline->selection().second.empty())) {
+        textTimeline->select(id);
+      } else if (streams && std::ranges::any_of(textTracks, [id](const Track& value) { return value.id == id; })) {
+        const HRESULT result = streams->Enable(id, AMSTREAMSELECTENABLE_ENABLE);
+        require(result, L"Select subtitle stream");
+        textTimeline->select(id);
+      }
+      return;
+    }
+    if (!dvdControl) return;
+    if (id >= 0)
+      require(dvdControl->SelectSubpictureStream(id, DVD_CMD_FLAG_None, nullptr), L"Select DVD subtitles");
+    require(dvdControl->SetSubpictureState(id >= 0, DVD_CMD_FLAG_None, nullptr), L"Set DVD subtitles");
+  }
+  const NavigationChoices& navigation() {
+    if (!dvdInfo) return discChoices;
+    DVD_DOMAIN domain{};
+    DVD_PLAYBACK_LOCATION2 location{};
+    if (FAILED(dvdInfo->GetCurrentDomain(&domain))) return discChoices;
+    const bool canSeek = domain == DVD_DOMAIN_Title && SUCCEEDED(dvdInfo->GetCurrentLocation(&location));
+    const bool menu = domain == DVD_DOMAIN_VideoTitleSetMenu || domain == DVD_DOMAIN_VideoManagerMenu;
+    const int title = canSeek ? static_cast<int>(location.TitleNum) : menu ? 0 : -1;
+    const bool changed = title != discChoices.title;
+    discChoices.title = title;
+    discChoices.interactiveMenu = 0;
+    discChoices.seekable = canSeek;
+    if (discChoices.titles.empty()) {
+      ULONG volumes = 0, volume = 0, titles = 0;
+      DVD_DISC_SIDE side{};
+      if (SUCCEEDED(dvdInfo->GetDVDVolumeInfo(&volumes, &volume, &side, &titles))) {
+        for (ULONG i = 1; i <= std::min<ULONG>(titles, 99); ++i)
+          discChoices.titles.push_back({static_cast<int>(i), L"Title " + std::to_wstring(i)});
+      }
+    }
+    for (auto& entry : discChoices.titles) entry.selected = entry.id == title;
+    if (changed) discChoices.chapters.clear();
+    if (canSeek && discChoices.chapters.empty()) {
+      ULONG chapters = 0;
+      if (SUCCEEDED(dvdInfo->GetNumberOfChapters(location.TitleNum, &chapters))) {
+        for (ULONG i = 1; i <= std::min<ULONG>(chapters, 999); ++i)
+          discChoices.chapters.push_back({static_cast<int>(i), L"Chapter " + std::to_wstring(i)});
+      }
+    }
+    for (auto& entry : discChoices.chapters) entry.selected = entry.id == static_cast<int>(location.ChapterNum);
+    return discChoices;
+  }
+  HRESULT selectNavigation(NavigationKind kind, int id, int title) {
+    if (!dvdControl) return E_NOTIMPL;
+    const auto& choices = navigation();
+    if (kind == NavigationKind::title &&
+        std::ranges::any_of(choices.titles, [id](const Track& entry) { return entry.id == id; }))
+      return dvdControl->PlayTitle(id, DVD_CMD_FLAG_Flush, nullptr);
+    if (kind == NavigationKind::chapter && title == choices.title &&
+        std::ranges::any_of(choices.chapters, [id](const Track& entry) { return entry.id == id; }))
+      return dvdControl->PlayChapter(id, DVD_CMD_FLAG_Flush, nullptr);
+    if (kind != NavigationKind::discMenu) return E_INVALIDARG;
+    const auto action = static_cast<DiscAction>(id);
+    if (action == DiscAction::open) {
+      const auto rootMenu = dvdControl->ShowMenu(DVD_MENU_Root, DVD_CMD_FLAG_Flush, nullptr);
+      return FAILED(rootMenu) ? dvdControl->ShowMenu(DVD_MENU_Title, DVD_CMD_FLAG_Flush, nullptr) : rootMenu;
+    }
+    if (title != choices.interactiveMenu || choices.title != title) return E_INVALIDARG;
+    switch (action) {
+    case DiscAction::activate: return dvdControl->ActivateButton();
+    case DiscAction::up: return dvdControl->SelectRelativeButton(DVD_Relative_Upper);
+    case DiscAction::down: return dvdControl->SelectRelativeButton(DVD_Relative_Lower);
+    case DiscAction::left: return dvdControl->SelectRelativeButton(DVD_Relative_Left);
+    case DiscAction::right: return dvdControl->SelectRelativeButton(DVD_Relative_Right);
+    case DiscAction::open: break;
+    }
+    return E_INVALIDARG;
+  }
+  HRESULT chapter(int direction) {
+    if (!dvdControl) return E_NOTIMPL;
+    return direction < 0 ? dvdControl->PlayPrevChapter(DVD_CMD_FLAG_Flush, nullptr)
+                         : dvdControl->PlayNextChapter(DVD_CMD_FLAG_Flush, nullptr);
+  }
   Snapshot poll(Snapshot snapshot) {
+    if (compositionHost) require(updateCompositionSize(), L"Fit the MPC composition source");
     long event = 0;
     LONG_PTR one = 0, two = 0;
     while (events && events->GetEvent(&event, &one, &two, 0) == S_OK) {
@@ -345,7 +685,20 @@ struct NativeGraph {
         snapshot.status = Status::stopped;
     }
     LONGLONG position = 0, duration = 0;
-    if (seeking) {
+    if (dvdInfo) {
+      DVD_PLAYBACK_LOCATION2 location{};
+      DVD_HMSF_TIMECODE total{};
+      ULONG flags = 0;
+      if (navigation().seekable.value_or(false)) {
+        if (SUCCEEDED(dvdInfo->GetCurrentLocation(&location)))
+          snapshot.position = dvdSeconds(location.TimeCode, location.TimeCodeFlags);
+        if (SUCCEEDED(dvdInfo->GetTotalTitleTime(&total, &flags)))
+          snapshot.duration = dvdSeconds(total, flags);
+      } else {
+        snapshot.position = 0;
+        snapshot.duration = 0;
+      }
+    } else if (seeking) {
       if (SUCCEEDED(seeking->GetCurrentPosition(&position)))
         snapshot.position = std::max(0.0, position / 1e7);
       if (SUCCEEDED(seeking->GetDuration(&duration)))
@@ -421,6 +774,11 @@ enum class Kind {
   mute,
   rate,
   audio,
+  subtitle,
+  subtitleFile,
+  subtitleDelay,
+  navigation,
+  chapter,
   resize,
   snapshot
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
@@ -435,11 +793,15 @@ struct Command {
   int width = 0, height = 0;
   HWND video = nullptr;
   unsigned generation = 0;
+  NavigationKind navigation = NavigationKind::videoTrack;
+  int title = -1;
 };
 struct Shared {
   std::mutex mutex;
   Snapshot snapshot;
-  std::vector<Track> audio;
+  std::vector<Track> audio, subtitles;
+  NavigationChoices navigation;
+  std::shared_ptr<text_subtitles::Timeline> textTimeline;
   std::deque<Command> commands;
   std::atomic<bool> stopping{false};
   std::atomic<bool> cleanupComplete{true};
@@ -467,6 +829,14 @@ struct Shared {
     snapshot = std::move(value);
     audio = tracks;
   }
+  void publishNavigation(unsigned generationId, NavigationChoices choices, std::vector<Track> tracks,
+                         std::shared_ptr<text_subtitles::Timeline> timeline = {}) {
+    std::lock_guard lock(mutex);
+    if (generationId != generation.load()) return;
+    navigation = std::move(choices);
+    subtitles = std::move(tracks);
+    textTimeline = std::move(timeline);
+  }
   void finish() {
     std::lock_guard lock(mutex);
     if (stopping) {
@@ -474,6 +844,9 @@ struct Shared {
       snapshot.position = 0;
     }
     audio.clear();
+    subtitles.clear();
+    navigation = {};
+    textTimeline.reset();
     hasVideo = false;
     workerId = 0;
     cleanupComplete = true;
@@ -563,8 +936,10 @@ DWORD WINAPI worker(void *argument) noexcept {
             next->open(state->runtime, command.text, command.video, cancelled);
             cancelled();
             next->setVolume(volume, muted);
-            if (speed != 1)
-              require(next->seeking->SetRate(speed), L"Set initial rate");
+            if (speed != 1 && !next->dvdInfo)
+              require(next->setRate(speed), L"Set initial rate");
+            else if (next->dvdInfo)
+              snapshot.rate = 1;
             require(next->control->Run(), L"Start media");
             cancelled();
             trackCache = next->audioTracks();
@@ -576,7 +951,7 @@ DWORD WINAPI worker(void *argument) noexcept {
           } else if (graph) {
             switch (command.kind) {
             case Kind::play:
-              if (graph->ended)
+              if (graph->ended && !graph->dvdInfo)
                 graph->seek(0);
               require(graph->control->Run(), L"Play");
               break;
@@ -585,7 +960,7 @@ DWORD WINAPI worker(void *argument) noexcept {
               break;
             case Kind::stop:
               require(graph->control->Stop(), L"Stop");
-              graph->seek(0);
+              if (!graph->dvdInfo) graph->seek(0);
               snapshot.status = Status::stopped;
               break;
             case Kind::seek:
@@ -600,11 +975,29 @@ DWORD WINAPI worker(void *argument) noexcept {
               snapshot.muted = command.value != 0;
               break;
             case Kind::rate:
-              require(graph->seeking->SetRate(command.value), L"Set playback rate");
+              require(graph->setRate(command.value), L"Set playback rate");
+              snapshot.rate = command.value;
               break;
             case Kind::audio:
               graph->audioTrack(static_cast<int>(command.value));
               trackCache = graph->audioTracks();
+              break;
+            case Kind::subtitle:
+              graph->subtitleTrack(static_cast<int>(command.value));
+              break;
+            case Kind::subtitleFile:
+              if (!graph->textTimeline || !graph->textTimeline->external(command.text))
+                throw std::runtime_error("The subtitle file has no readable SRT, WebVTT or ASS text cues.");
+              break;
+            case Kind::subtitleDelay:
+              if (graph->textTimeline) graph->textTimeline->delay(command.value);
+              break;
+            case Kind::navigation:
+              require(graph->selectNavigation(command.navigation, static_cast<int>(command.value),
+                                              command.title), L"Select DVD navigation");
+              break;
+            case Kind::chapter:
+              require(graph->chapter(static_cast<int>(command.value)), L"Change DVD chapter");
               break;
             case Kind::resize:
               require(graph->resize(command.width, command.height),L"Resize video");
@@ -640,11 +1033,18 @@ DWORD WINAPI worker(void *argument) noexcept {
       if (graph && !state->stopping) {
         try {
           snapshot = graph->poll(snapshot);
+          if (graph->dvdInfo) {
+            trackCache = graph->audioTracks();
+            state->publishNavigation(activeGeneration, graph->navigation(), graph->subtitleTracks());
+          } else if (graph->textTimeline) {
+            state->publishNavigation(activeGeneration, {}, graph->subtitleTracks(), graph->textTimeline);
+          }
           state->publish(activeGeneration, snapshot, trackCache);
         } catch (const std::exception &failure) {
           graph.reset();
           snapshot.status = Status::error;
           snapshot.error = widen(failure.what());
+          state->publishNavigation(activeGeneration, {}, {});
           state->publish(activeGeneration, snapshot);
         }
       } else if (activeGeneration)
@@ -761,7 +1161,11 @@ public:
   }
   const wchar_t *id() const override { return L"directshow"; }
   const wchar_t *name() const override { return L"DirectShow (experimental)"; }
-  Capabilities capabilities() const override { return {false, true, false, false, false, false}; }
+  Capabilities capabilities() const override {
+    std::lock_guard lock(state_->mutex);
+    const bool text = static_cast<bool>(state_->textTimeline);
+    return {text, true, false, state_->navigation.interactiveMenu >= 0, text, false};
+  }
   bool open(const std::wstring &path, HWND video, HWND, std::wstring &error) override {
     error.clear();
     if (retirementStarted_) {
@@ -775,8 +1179,10 @@ public:
       error = L"A valid video host is required.";
       return false;
     }
-    if (path.empty() || path.find(L'\0')!=std::wstring::npos || path.find(L"://") != std::wstring::npos || isNetworkOrDevicePath(path)) {
-      error = L"The experimental DirectShow engine currently supports local files only.";
+    const bool authoredDisc = path.starts_with(L"dvd:///") && !dvdFolderFromUrl(path).empty();
+    if (!authoredDisc && (path.empty() || path.find(L'\0') != std::wstring::npos ||
+        path.find(L"://") != std::wstring::npos || isNetworkOrDevicePath(path))) {
+      error = L"The native MPC engine supports local files and authored DVD folders.";
       return false;
     }
     if (!ensureThread()) {
@@ -792,6 +1198,9 @@ public:
       const unsigned generation = ++state_->generation;
       state_->commands.clear();
       state_->audio.clear();
+      state_->subtitles.clear();
+      state_->navigation = {};
+      state_->textTimeline.reset();
       state_->hasVideo = false;
       state_->snapshot = {};
       state_->snapshot.path = path;
@@ -843,10 +1252,43 @@ public:
     return state_->audio;
   }
   std::vector<Track> subtitleTracks() override {
-    return {{-1, L"Off — subtitle rendering not available in this experiment", true}};
+    std::lock_guard lock(state_->mutex);
+    return state_->subtitles;
   }
   void audioTrack(int id) override { push({Kind::audio, {}, static_cast<double>(id)}); }
-  void subtitleTrack(int) override {}
+  void subtitleTrack(int id) override { push({Kind::subtitle, {}, static_cast<double>(id)}); }
+  bool addSubtitle(const std::wstring& path) override {
+    if (path.empty() || path.find(L'\0') != std::wstring::npos || isNetworkOrDevicePath(path)) return false;
+    std::lock_guard lock(state_->mutex);
+    return state_->textTimeline && pushLocked({Kind::subtitleFile, path});
+  }
+  timing::Outcome setTimingDelay(timing::Target target, std::int64_t microseconds) override {
+    if (target != timing::Target::subtitles) return timing::Outcome::unsupported;
+    if (!timing::validMicroseconds(microseconds)) return timing::Outcome::invalidArgument;
+    std::lock_guard lock(state_->mutex);
+    return state_->textTimeline && pushLocked({Kind::subtitleDelay, {}, microseconds / 1e6})
+        ? timing::Outcome::submitted : timing::Outcome::unavailable;
+  }
+  std::shared_ptr<text_subtitles::Timeline> subtitles() const {
+    std::lock_guard lock(state_->mutex);
+    return state_->textTimeline;
+  }
+  void chapter(int direction) override { push({Kind::chapter, {}, static_cast<double>(direction)}); }
+  std::shared_future<NavigationChoices> requestNavigation() override {
+    std::lock_guard lock(state_->mutex);
+    if (state_->navigation.interactiveMenu < 0) return {};
+    std::promise<NavigationChoices> result;
+    result.set_value(state_->navigation);
+    return result.get_future().share();
+  }
+  bool selectNavigation(NavigationKind kind, int id, int title) override {
+    std::lock_guard lock(state_->mutex);
+    if (kind == NavigationKind::videoTrack || state_->navigation.interactiveMenu < 0) return false;
+    Command command{Kind::navigation, {}, static_cast<double>(id)};
+    command.navigation = kind;
+    command.title = title;
+    return pushLocked(std::move(command));
+  }
   void resize(int width, int height) override { push({Kind::resize, {}, 0, width, height}); }
   void settings(HWND) override {}
   bool snapshot(const std::wstring &path) override {
@@ -904,6 +1346,16 @@ public:
 } // namespace
 std::unique_ptr<Backend> makeDirectShow(const std::filesystem::path &runtime) {
   return std::make_unique<DirectShowBackend>(runtime);
+}
+std::wstring directShowSubtitleAt(const Backend& backend, double seconds) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    if (const auto timeline = player->subtitles()) return timeline->at(seconds);
+  return {};
+}
+std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend& backend, double seconds) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    if (const auto timeline = player->subtitles()) return timeline->bitmapAt(seconds);
+  return {};
 }
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
 void directShowTestHold(Backend &backend, DWORD milliseconds) {

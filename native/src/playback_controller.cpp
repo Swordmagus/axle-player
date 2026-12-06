@@ -135,6 +135,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
 }
 bool PlaybackController::openSelected(std::wstring& error) {
     try {
+        if (prepareVideo_) prepareVideo_(video_);
         if (choice_ == L"vlc") {
 #ifdef MEDIA_ENABLE_ISOLATED_VLC
             active_ = isolatedVlcWorker_.empty() ? makeVlc(root_ / L"runtimes" / L"vlc-x64")

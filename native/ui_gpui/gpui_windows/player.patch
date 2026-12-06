@@ -1,0 +1,1043 @@
+diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
+index ad733bd..8a71d79 100644
+--- a/crates/gpui_windows/src/directx_renderer.rs
++++ b/crates/gpui_windows/src/directx_renderer.rs
+@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
+ use gpui_util::ResultExt;
+ use windows::{
+     Win32::{
+-        Foundation::HWND,
++        Foundation::{HWND, POINT, RECT},
+         Graphics::{
+             Direct3D::*,
+             Direct3D11::*,
+@@ -21,6 +21,7 @@ use windows::{
+ };
+ 
+ use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
++use crate::video_plane::{PlaybackLayer, ResizeTrace};
+ use crate::*;
+ use gpui::*;
+ 
+@@ -43,6 +44,8 @@ pub(crate) struct DirectXRenderer {
+     globals: DirectXGlobalElements,
+     pipelines: DirectXRenderPipelines,
+     direct_composition: Option<DirectComposition>,
++    resize_trace: Option<ResizeTrace>,
++    prepared_resize_trace: Option<(i64, i64, i64, u64)>,
+     font_info: &'static FontInfo,
+ 
+     width: u32,
+@@ -68,8 +71,10 @@ pub(crate) struct DirectXRendererDevices {
+ }
+ 
+ struct DirectXResources {
+-    // Direct3D rendering objects
+-    swap_chain: IDXGISwapChain1,
++    // The HWND fallback presents through DXGI. Composed windows render to a
++    // texture so their pixels and the playback transform can commit together.
++    swap_chain: Option<IDXGISwapChain1>,
++    buffer_size: (u32, u32),
+     render_target: Option<ID3D11Texture2D>,
+     render_target_view: Option<ID3D11RenderTargetView>,
+     depth_stencil_texture: ID3D11Texture2D,
+@@ -115,8 +120,79 @@ impl Drop for Annotation<'_> {
+ 
+ struct DirectComposition {
+     comp_device: IDCompositionDevice,
+-    comp_target: IDCompositionTarget,
+-    comp_visual: IDCompositionVisual,
++    _target: IDCompositionTarget,
++    chrome: IDCompositionVirtualSurface,
++    chrome_rows: PaintedRows,
++    playback: PlaybackLayer,
++    needs_commit: bool,
++}
++
++// Group nearby raster updates to keep the number of compositor copies bounded.
++// A playback frame usually paints just the title, transport and any captions.
++const ROW_BAND: u32 = 64;
++const ROW_BANDS: usize = (D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION / ROW_BAND) as usize;
++
++#[derive(Default)]
++struct PaintedRows {
++    bits: [u64; ROW_BANDS / 64],
++    width: u32,
++    height: u32,
++}
++
++impl PaintedRows {
++    fn new(scene: &Scene, width: u32, height: u32, background: WindowBackgroundAppearance) -> Self {
++        let mut rows = Self {
++            width,
++            height,
++            ..Default::default()
++        };
++        let identity = TransformationMatrix::unit();
++        if matches!(background, WindowBackgroundAppearance::Opaque)
++            || !scene.paths.is_empty()
++            || scene
++                .monochrome_sprites
++                .iter()
++                .any(|sprite| sprite.transformation != identity)
++            || scene
++                .subpixel_sprites
++                .iter()
++                .any(|sprite| sprite.transformation != identity)
++        {
++            rows.add(0.0, height as f32);
++            return rows;
++        }
++        let bounds = scene
++            .quads
++            .iter()
++            .filter(|quad| !quad.background.is_transparent() || !quad.border_color.is_transparent())
++            .map(|quad| quad.bounds)
++            .chain(scene.shadows.iter().map(|shadow| shadow.bounds))
++            .chain(scene.underlines.iter().map(|line| line.bounds))
++            .chain(scene.monochrome_sprites.iter().map(|sprite| sprite.bounds))
++            .chain(scene.subpixel_sprites.iter().map(|sprite| sprite.bounds))
++            .chain(scene.polychrome_sprites.iter().map(|sprite| sprite.bounds))
++            .chain(scene.surfaces.iter().map(|surface| surface.bounds));
++        for bounds in bounds {
++            // Include the pixels antialiasing can touch outside the primitive.
++            rows.add(bounds.top().as_f32() - 2.0, bounds.bottom().as_f32() + 2.0);
++        }
++        rows
++    }
++
++    fn add(&mut self, top: f32, bottom: f32) {
++        let top = top.floor().clamp(0.0, self.height as f32) as u32;
++        let bottom = bottom.ceil().clamp(0.0, self.height as f32) as u32;
++        if bottom <= top {
++            return;
++        }
++        for band in top / ROW_BAND..bottom.div_ceil(ROW_BAND) {
++            self.bits[band as usize / 64] |= 1 << (band % 64);
++        }
++    }
++
++    fn includes(&self, band: u32) -> bool {
++        self.bits[band as usize / 64] & (1 << (band % 64)) != 0
++    }
+ }
+ 
+ impl DirectXRendererDevices {
+@@ -174,12 +250,7 @@ impl DirectXRenderer {
+         let direct_composition = if disable_direct_composition {
+             None
+         } else {
+-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
+-                .context("Creating DirectComposition")?;
+-            composition
+-                .set_swap_chain(&resources.swap_chain)
+-                .context("Setting swap chain for DirectComposition")?;
+-            Some(composition)
++            Some(DirectComposition::new(&devices, hwnd).context("Creating DirectComposition")?)
+         };
+ 
+         Ok(DirectXRenderer {
+@@ -190,6 +261,8 @@ impl DirectXRenderer {
+             globals,
+             pipelines,
+             direct_composition,
++            resize_trace: ResizeTrace::open(),
++            prepared_resize_trace: None,
+             font_info: Self::get_font_info(),
+             width: 1,
+             height: 1,
+@@ -267,6 +340,8 @@ impl DirectXRenderer {
+                 .as_ref()
+                 .expect("resources missing")
+                 .swap_chain
++                .as_ref()
++                .expect("HWND swap chain missing")
+                 .Present(0, DXGI_PRESENT(0))
+         };
+         result.ok().context("Presenting swap chain failed")
+@@ -323,10 +398,7 @@ impl DirectXRenderer {
+         let direct_composition = if disable_direct_composition {
+             None
+         } else {
+-            let composition =
+-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+-            composition.set_swap_chain(&resources.swap_chain)?;
+-            Some(composition)
++            Some(DirectComposition::new(&devices, self.hwnd)?)
+         };
+ 
+         self.atlas
+@@ -343,6 +415,7 @@ impl DirectXRenderer {
+         self.globals = globals;
+         self.pipelines = pipelines;
+         self.direct_composition = direct_composition;
++        self.prepared_resize_trace = None;
+         self.skip_draws = true;
+         Ok(())
+     }
+@@ -351,14 +424,74 @@ impl DirectXRenderer {
+         &mut self,
+         scene: &Scene,
+         background_appearance: WindowBackgroundAppearance,
++        prepare_only: bool,
+     ) -> Result<()> {
+         if self.skip_draws {
+             // skip drawing this frame, we just recovered from a device lost event
+             // and so likely do not have the textures anymore that are required for drawing
+             return Ok(());
+         }
++        let begin = self
++            .resize_trace
++            .as_mut()
++            .and_then(|trace| trace.begin((self.width, self.height)));
+         self.render(scene, background_appearance)?;
+-        self.present()
++        let render = begin.map(|_| ResizeTrace::stamp());
++        let mut copied = 0;
++        let present = if let Some(composition) = &mut self.direct_composition {
++            let devices = self.devices.as_ref().context("devices missing")?;
++            let target = self
++                .resources
++                .as_ref()
++                .and_then(|resources| resources.render_target.as_ref())
++                .context("render target missing")?;
++            let rows = PaintedRows::new(scene, self.width, self.height, background_appearance);
++            let initial = composition.chrome_rows.width == 0;
++            copied = composition.copy_chrome(&devices.device_context, target, &rows)?;
++            let picture_changed = composition.playback.apply(
++                &composition.comp_device,
++                self.hwnd,
++                self.width,
++                self.height,
++            )?;
++            let submitted = begin.map(|_| ResizeTrace::stamp());
++            composition.needs_commit |= initial || copied != 0 || picture_changed;
++            composition.chrome_rows = rows;
++            if !prepare_only {
++                self.commit_prepared_composition()?;
++            }
++            submitted
++        } else {
++            self.present()?;
++            begin.map(|_| ResizeTrace::stamp())
++        };
++        if let (Some(begin), Some(render), Some(present)) = (begin, render, present) {
++            if prepare_only {
++                self.prepared_resize_trace = Some((begin, render, present, copied));
++            } else if let Some(trace) = &mut self.resize_trace {
++                trace.record(begin, render, present, ResizeTrace::stamp(), copied);
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) fn supports_prepared_composition(&self) -> bool {
++        self.direct_composition.is_some()
++    }
++
++    pub(crate) fn commit_prepared_composition(&mut self) -> Result<()> {
++        if let Some(composition) = &mut self.direct_composition
++            && composition.needs_commit
++        {
++            unsafe { composition.comp_device.Commit()? };
++            composition.needs_commit = false;
++        }
++        if let (Some(trace), Some((begin, render, present, copied))) =
++            (&mut self.resize_trace, self.prepared_resize_trace.take())
++        {
++            trace.record(begin, render, present, ResizeTrace::stamp(), copied);
++        }
++        Ok(())
+     }
+ 
+     /// Clear the render target for `background_appearance` and encode every
+@@ -492,9 +625,11 @@ impl DirectXRenderer {
+         // A CPU-readable copy of the render target.
+         let mut desc = D3D11_TEXTURE2D_DESC::default();
+         unsafe { render_target.GetDesc(&mut desc) };
+-        let width = desc.Width;
+-        let height = desc.Height;
++        let width = self.width;
++        let height = self.height;
+         let staging_desc = D3D11_TEXTURE2D_DESC {
++            Width: width,
++            Height: height,
+             Usage: D3D11_USAGE_STAGING,
+             BindFlags: 0,
+             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+@@ -510,7 +645,17 @@ impl DirectXRenderer {
+         let mut staging: Option<ID3D11Texture2D> = None;
+         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+         let staging = staging.context("creating staging texture")?;
+-        unsafe { context.CopyResource(&staging, render_target) };
++        let source = D3D11_BOX {
++            left: 0,
++            top: 0,
++            front: 0,
++            right: width,
++            bottom: height,
++            back: 1,
++        };
++        unsafe {
++            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, render_target, 0, Some(&source))
++        };
+ 
+         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+@@ -574,13 +719,27 @@ impl DirectXRenderer {
+         if self.width == width && self.height == height {
+             return Ok(());
+         }
++        self.prepared_resize_trace = None;
+         self.width = width;
+         self.height = height;
+ 
+-        // Clear the render target before resizing
+         let devices = self.devices.as_ref().context("devices missing")?;
+-        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+         let resources = self.resources.as_mut().context("resources missing")?;
++        let composed = resources.swap_chain.is_none();
++        let (buffer_width, buffer_height) = resources.buffer_size;
++        if composed && width <= buffer_width && height <= buffer_height {
++            resources.set_viewport_size(width, height);
++            return Ok(());
++        }
++        let (buffer_width, buffer_height) = if composed {
++            (
++                buffer_width.max(reserve_dimension(width)),
++                buffer_height.max(reserve_dimension(height)),
++            )
++        } else {
++            (width, height)
++        };
++        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+         resources.render_target.take();
+         resources.render_target_view.take();
+ 
+@@ -588,20 +747,22 @@ impl DirectXRenderer {
+         // The app might have moved to a monitor that's attached to a different graphics device.
+         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
+         // But here we just return the error, because we are handling device lost scenarios elsewhere.
+-        unsafe {
+-            resources
+-                .swap_chain
+-                .ResizeBuffers(
+-                    BUFFER_COUNT as u32,
+-                    width,
+-                    height,
+-                    RENDER_TARGET_FORMAT,
+-                    DXGI_SWAP_CHAIN_FLAG(0),
+-                )
+-                .context("Failed to resize swap chain")?;
++        if let Some(swap_chain) = &resources.swap_chain {
++            unsafe {
++                swap_chain
++                    .ResizeBuffers(
++                        BUFFER_COUNT as u32,
++                        buffer_width,
++                        buffer_height,
++                        RENDER_TARGET_FORMAT,
++                        DXGI_SWAP_CHAIN_FLAG(0),
++                    )
++                    .context("Failed to resize swap chain")?;
++            }
+         }
+ 
+-        resources.recreate_resources(devices, width, height)?;
++        resources.recreate_resources(devices, buffer_width, buffer_height)?;
++        resources.set_viewport_size(width, height);
+ 
+         unsafe {
+             devices.device_context.OMSetRenderTargets(
+@@ -911,16 +1072,14 @@ impl DirectXResources {
+         hwnd: HWND,
+         disable_direct_composition: bool,
+     ) -> Result<Self> {
+-        let swap_chain = if disable_direct_composition {
+-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
++        let (buffer_width, buffer_height) = if disable_direct_composition {
++            (width, height)
+         } else {
+-            create_swap_chain_for_composition(
+-                &devices.dxgi_factory,
+-                &devices.device,
+-                width,
+-                height,
+-            )?
++            (reserve_dimension(width), reserve_dimension(height))
+         };
++        let swap_chain = disable_direct_composition
++            .then(|| create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height))
++            .transpose()?;
+ 
+         let (
+             render_target,
+@@ -928,17 +1087,20 @@ impl DirectXResources {
+             depth_stencil_texture,
+             depth_stencil_view,
+             viewport,
+-        ) = create_resources(devices, &swap_chain, width, height)?;
++        ) = create_resources(devices, swap_chain.as_ref(), buffer_width, buffer_height)?;
+         set_rasterizer_state(&devices.device, &devices.device_context)?;
+ 
+-        Ok(Self {
++        let mut resources = Self {
+             swap_chain,
++            buffer_size: (buffer_width, buffer_height),
+             render_target: Some(render_target),
+             render_target_view,
+             depth_stencil_texture,
+             depth_stencil_view,
+             viewport,
+-        })
++        };
++        resources.set_viewport_size(width, height);
++        Ok(resources)
+     }
+ 
+     #[inline]
+@@ -954,14 +1116,29 @@ impl DirectXResources {
+             depth_stencil_texture,
+             depth_stencil_view,
+             viewport,
+-        ) = create_resources(devices, &self.swap_chain, width, height)?;
++        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
+         self.render_target = Some(render_target);
+         self.render_target_view = render_target_view;
+         self.depth_stencil_texture = depth_stencil_texture;
+         self.depth_stencil_view = depth_stencil_view;
+         self.viewport = viewport;
++        self.buffer_size = (width, height);
+         Ok(())
+     }
++
++    fn set_viewport_size(&mut self, width: u32, height: u32) {
++        self.viewport.Width = width as f32;
++        self.viewport.Height = height as f32;
++    }
++}
++
++// Round the GPU allocation so small live resizes change only the source
++// rectangle. Keep the allocation proportional to the largest drawn window.
++fn reserve_dimension(value: u32) -> u32 {
++    value
++        .next_multiple_of(256)
++        .min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++        .max(value)
+ }
+ 
+ impl DirectXRenderPipelines {
+@@ -1035,23 +1212,112 @@ impl DirectXRenderPipelines {
+ }
+ 
+ impl DirectComposition {
+-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+-        let comp_device = get_comp_device(dxgi_device)?;
++    pub fn new(devices: &DirectXRendererDevices, hwnd: HWND) -> Result<Self> {
++        let comp_device = get_comp_device(devices.dxgi_device.as_ref().unwrap())?;
+         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
++        let comp_root = unsafe { comp_device.CreateVisual() }?;
+         let comp_visual = unsafe { comp_device.CreateVisual() }?;
++        unsafe { comp_root.AddVisual(&comp_visual, true, None::<&IDCompositionVisual>)? };
++        let playback = PlaybackLayer::new(
++            &comp_device,
++            &devices.device_context,
++            &comp_root,
++            &comp_visual,
++        )?;
++        let capacity = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
++        let chrome = unsafe {
++            let surface = comp_device.CreateVirtualSurface(
++                capacity,
++                capacity,
++                RENDER_TARGET_FORMAT,
++                DXGI_ALPHA_MODE_PREMULTIPLIED,
++            )?;
++            comp_visual.SetContent(&surface)?;
++            comp_target.SetRoot(&comp_root)?;
++            surface
++        };
+ 
+         Ok(Self {
+             comp_device,
+-            comp_target,
+-            comp_visual,
++            _target: comp_target,
++            chrome,
++            chrome_rows: PaintedRows::default(),
++            playback,
++            needs_commit: false,
+         })
+     }
+ 
+-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
++    fn copy_chrome(
++        &self,
++        context: &ID3D11DeviceContext,
++        source: &ID3D11Texture2D,
++        current: &PaintedRows,
++    ) -> Result<u64> {
++        // Copy the previous rows too. A moved or hidden control leaves
++        // transparent pixels there, including after shrinking and reopening
++        // part of the retained surface.
++        let width = current.width.max(self.chrome_rows.width);
++        let height = current.height.max(self.chrome_rows.height);
++        let end = height.div_ceil(ROW_BAND);
++        let changed = |band| current.includes(band) || self.chrome_rows.includes(band);
++        let mut copied = 0;
++        let mut band = 0;
++        unsafe { context.OMSetRenderTargets(None, None) };
++        while band < end {
++            if !changed(band) {
++                band += 1;
++                continue;
++            }
++            let start = band;
++            while band < end && changed(band) {
++                band += 1;
++            }
++            let top = start * ROW_BAND;
++            let bottom = (band * ROW_BAND).min(height);
++            self.copy_chrome_rows(context, source, width, top, bottom)?;
++            copied += u64::from(width) * u64::from(bottom - top);
++        }
++        Ok(copied)
++    }
++
++    fn copy_chrome_rows(
++        &self,
++        context: &ID3D11DeviceContext,
++        source: &ID3D11Texture2D,
++        width: u32,
++        top: u32,
++        bottom: u32,
++    ) -> Result<()> {
++        let rect = RECT {
++            left: 0,
++            top: top as i32,
++            right: width as i32,
++            bottom: bottom as i32,
++        };
++        let bounds = D3D11_BOX {
++            left: 0,
++            top,
++            front: 0,
++            right: width,
++            bottom,
++            back: 1,
++        };
++        let mut offset = POINT::default();
++        // EndDraw queues the updated chrome for the same commit as the
++        // playback transform. The decoder keeps its independent picture clock.
+         unsafe {
+-            self.comp_visual.SetContent(swap_chain)?;
+-            self.comp_target.SetRoot(&self.comp_visual)?;
+-            self.comp_device.Commit()?;
++            let target: ID3D11Resource = self.chrome.BeginDraw(Some(&rect), &mut offset)?;
++            context.CopySubresourceRegion(
++                &target,
++                0,
++                offset.x as u32,
++                offset.y as u32,
++                0,
++                source,
++                0,
++                Some(&bounds),
++            );
++            self.chrome.EndDraw()?;
+         }
+         Ok(())
+     }
+@@ -1343,32 +1609,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
+ }
+ 
+-fn create_swap_chain_for_composition(
+-    dxgi_factory: &IDXGIFactory6,
+-    device: &ID3D11Device,
+-    width: u32,
+-    height: u32,
+-) -> Result<IDXGISwapChain1> {
+-    let desc = DXGI_SWAP_CHAIN_DESC1 {
+-        Width: width,
+-        Height: height,
+-        Format: RENDER_TARGET_FORMAT,
+-        Stereo: false.into(),
+-        SampleDesc: DXGI_SAMPLE_DESC {
+-            Count: 1,
+-            Quality: 0,
+-        },
+-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+-        BufferCount: BUFFER_COUNT as u32,
+-        // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
+-        Scaling: DXGI_SCALING_STRETCH,
+-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+-        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+-        Flags: 0,
+-    };
+-    Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
+-}
+-
+ fn create_swap_chain(
+     dxgi_factory: &IDXGIFactory6,
+     device: &ID3D11Device,
+@@ -1403,7 +1643,7 @@ fn create_swap_chain(
+ #[inline]
+ fn create_resources(
+     devices: &DirectXRendererDevices,
+-    swap_chain: &IDXGISwapChain1,
++    swap_chain: Option<&IDXGISwapChain1>,
+     width: u32,
+     height: u32,
+ ) -> Result<(
+@@ -1414,7 +1654,7 @@ fn create_resources(
+     D3D11_VIEWPORT,
+ )> {
+     let (render_target, render_target_view) =
+-        create_render_target_and_its_view(swap_chain, &devices.device)?;
++        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
+     let (depth_stencil_texture, depth_stencil_view) =
+         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+@@ -1429,10 +1669,32 @@ fn create_resources(
+ 
+ #[inline]
+ fn create_render_target_and_its_view(
+-    swap_chain: &IDXGISwapChain1,
++    swap_chain: Option<&IDXGISwapChain1>,
+     device: &ID3D11Device,
++    width: u32,
++    height: u32,
+ ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
+-    let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
++    let render_target = if let Some(swap_chain) = swap_chain {
++        unsafe { swap_chain.GetBuffer(0)? }
++    } else {
++        let desc = D3D11_TEXTURE2D_DESC {
++            Width: width,
++            Height: height,
++            MipLevels: 1,
++            ArraySize: 1,
++            Format: RENDER_TARGET_FORMAT,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Usage: D3D11_USAGE_DEFAULT,
++            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
++            ..Default::default()
++        };
++        let mut texture = None;
++        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
++        texture.context("creating the UI render texture")?
++    };
+     let mut render_target_view = None;
+     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
+     Ok((render_target, render_target_view))
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index d7511dc..efc52e4 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
++const WM_GPUI_SYNC_CLIENT_SIZE: u32 = WM_USER + 12;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
+@@ -97,10 +98,37 @@ impl WindowsWindowInner {
+             WM_ACTIVATE => self.handle_activate_msg(wparam),
+             WM_CREATE => self.handle_create_msg(handle),
+             WM_MOVE => self.handle_move_msg(handle, lparam),
+-            WM_SIZE => self.handle_size_msg(wparam, lparam),
++            WM_SIZE => self.handle_size_msg(handle, wparam),
++            WM_WINDOWPOSCHANGING if lparam.0 != 0 => {
++                let position = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
++                if !position.flags.contains(SWP_NOSIZE) || position.flags.contains(SWP_FRAMECHANGED)
++                {
++                    position.flags |= SWP_NOCOPYBITS;
++                }
++                None
++            }
++            WM_WINDOWPOSCHANGED if lparam.0 != 0 => {
++                let position = unsafe { &*(lparam.0 as *const WINDOWPOS) };
++                if !position.flags.contains(SWP_NOSIZE) || position.flags.contains(SWP_FRAMECHANGED)
++                {
++                    self.finish_client_resize(handle, false);
++                }
++                // DefWindowProc still sends the corresponding size and move
++                // notifications. The size notification sees the same client.
++                None
++            }
++            WM_GPUI_SYNC_CLIENT_SIZE => self.finish_client_resize(handle, false),
+             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
++            WM_ENTERSIZEMOVE => {
++                self.state.in_size_move_loop.set(true);
++                self.handle_size_move_loop(handle)
++            }
++            WM_EXITSIZEMOVE => {
++                self.state.in_size_move_loop.set(false);
++                self.handle_size_move_loop_exit(handle)
++            }
++            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
++            WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+             WM_TIMER => self.handle_timer_msg(handle, wparam),
+             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
+             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
+@@ -220,7 +248,7 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
+-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++    fn handle_size_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
+         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
+         // reads `IsIconic` at delivery, so one call covers both directions.
+         self.report_visibility();
+@@ -228,52 +256,84 @@ impl WindowsWindowInner {
+         // Don't resize the renderer when the window is minimized, but record that it was minimized so
+         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+         if wparam.0 == SIZE_MINIMIZED as usize {
+-            self.state
+-                .restore_from_minimized
+-                .set(self.state.callbacks.request_frame.take());
++            if let Some(callback) = self.state.callbacks.request_frame.take() {
++                self.state.restore_from_minimized.set(Some(callback));
++            }
++            self.state.client_geometry.set(None);
+             return Some(0);
+         }
+ 
+-        let width = lparam.loword().max(1) as i32;
+-        let height = lparam.hiword().max(1) as i32;
+-        let new_size = size(DevicePixels(width), DevicePixels(height));
+-
+-        let scale_factor = self.state.scale_factor.get();
+-        let mut should_resize_renderer = false;
+-        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+-            self.state
+-                .callbacks
+-                .request_frame
+-                .set(Some(restore_from_minimized));
+-        } else {
+-            should_resize_renderer = true;
++        let restored = self.state.restore_from_minimized.take();
++        let force = restored.is_some();
++        if let Some(callback) = restored {
++            self.state.callbacks.request_frame.set(Some(callback));
+         }
++        self.finish_client_resize(handle, force)
++    }
+ 
+-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+-        Some(0)
++    fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
++        let prepared = self.state.preparing_client_resize.replace(false);
++        let handled = self.sync_client_size(handle, force);
++        if prepared {
++            if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++                renderer.commit_prepared_composition().log_err();
++            } else {
++                self.state.preparing_client_resize.set(true);
++                unsafe {
++                    PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(0), LPARAM(0))
++                }
++                .log_err();
++            }
++        }
++        handled
+     }
+ 
+-    fn handle_size_change(
+-        &self,
+-        device_size: Size<DevicePixels>,
+-        scale_factor: f32,
+-        should_resize_renderer: bool,
+-    ) {
+-        let new_logical_size = device_size.to_pixels(scale_factor);
+-
+-        self.state.logical_size.set(new_logical_size);
+-        if should_resize_renderer
+-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
+-        {
++    fn sync_client_size(&self, handle: HWND, force: bool) -> Option<isize> {
++        if unsafe { IsIconic(handle) }.as_bool() {
++            return Some(0);
++        }
++        let mut rect = RECT::default();
++        unsafe { GetClientRect(handle, &mut rect) }.ok()?;
++        self.apply_client_size(handle, rect, force)
++    }
++
++    fn apply_client_size(&self, handle: HWND, rect: RECT, force: bool) -> Option<isize> {
++        let geometry = crate::window::ClientGeometry {
++            size: size(
++                DevicePixels((rect.right - rect.left).max(1)),
++                DevicePixels((rect.bottom - rect.top).max(1)),
++            ),
++            scale: self.state.scale_factor.get(),
++            maximized: self.state.is_maximized(),
++            fullscreen: self.state.is_fullscreen(),
++        };
++        if !force && self.state.client_geometry.get() == Some(geometry) {
++            return Some(0);
++        }
++        let Ok(mut renderer) = self.state.renderer.try_borrow_mut() else {
++            // COM can pump a sent window message while a draw is using the
++            // renderer. Retry with the latest actual rectangle once it returns.
++            unsafe { PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(0), LPARAM(0)) }
++                .log_err();
++            return Some(0);
++        };
++        let resized = renderer.resize(geometry.size);
++        drop(renderer);
++        self.state.client_geometry.set(Some(geometry));
++        let logical = geometry.size.to_pixels(geometry.scale);
++        self.state.logical_size.set(logical);
++        if let Err(e) = resized {
+             log::error!("Failed to resize renderer, invalidating devices: {}", e);
+-            self.state
+-                .invalidate_devices
+-                .store(true, std::sync::atomic::Ordering::Release);
++            self.state.invalidate_devices.store(true, Ordering::Release);
+         }
+         if let Some(mut callback) = self.state.callbacks.resize.take() {
+-            callback(new_logical_size, scale_factor);
++            callback(logical, geometry.scale);
+             self.state.callbacks.resize.set(Some(callback));
+         }
++        if !self.state.invalidate_devices.load(Ordering::Acquire) {
++            self.draw_window(handle, true);
++        }
++        Some(0)
+     }
+ 
+     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+@@ -780,21 +840,48 @@ impl WindowsWindowInner {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> Option<isize> {
+-        if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
++        if !self.hide_title_bar || wparam.0 == 0 || lparam.0 == 0 {
+             return None;
+         }
+ 
+-        unsafe {
++        let (result, client, resized) = unsafe {
+             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+             let saved_top = (*params).rgrc[0].top;
+             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
+-            (*params).rgrc[0].top = saved_top;
+-            if self.state.is_maximized() {
+-                let dpi = GetDpiForWindow(handle);
+-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
++            if !self.state.is_fullscreen() {
++                (*params).rgrc[0].top = saved_top;
++                if self.state.is_maximized() {
++                    let dpi = GetDpiForWindow(handle);
++                    (*params).rgrc[0].top += get_frame_thicknessx(dpi);
++                }
+             }
+-            Some(result.0 as isize)
++            let resized = (*params).lppos.as_ref().is_some_and(|position| {
++                !position.flags.contains(SWP_NOSIZE) || position.flags.contains(SWP_FRAMECHANGED)
++            });
++            (result, (*params).rgrc[0], resized)
++        };
++
++        // Prepare the scene while Windows calculates the client rectangle.
++        // During a system move/resize loop, the old bounds still display until
++        // Windows accepts the proposed rectangle. Outside that loop, queue
++        // the scene with the application or system's pending size change.
++        if resized
++            && client.right > client.left
++            && client.bottom > client.top
++            && self.state.client_geometry.get().is_some()
++            && !unsafe { IsIconic(handle) }.as_bool()
++            && self
++                .state
++                .renderer
++                .try_borrow()
++                .is_ok_and(|renderer| renderer.supports_prepared_composition())
++        {
++            self.state
++                .preparing_client_resize
++                .set(self.state.in_size_move_loop.get());
++            self.apply_client_size(handle, client, false);
+         }
++        Some(result.0)
+     }
+ 
+     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+@@ -914,11 +1001,6 @@ impl WindowsWindowInner {
+                     .context("unable to set maximized window position after dpi has changed")
+                     .log_err();
+                 }
+-
+-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
+-                // so we manually update the size to ensure proper rendering
+-                let device_size = size(DevicePixels(width), DevicePixels(height));
+-                self.handle_size_change(device_size, new_scale_factor, true);
+             }
+         } else {
+             // For non-maximized windows, use the suggested RECT from the system
+@@ -943,6 +1025,9 @@ impl WindowsWindowInner {
+             }
+         }
+ 
++        // An already-maximized window doesn't always send WM_SIZE. Read the
++        // resulting client rectangle, which excludes any native frame insets.
++        self.sync_client_size(handle, false);
+         Some(0)
+     }
+ 
+@@ -1008,37 +1093,37 @@ impl WindowsWindowInner {
+         let dpi = unsafe { GetDpiForWindow(handle) };
+         // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
+         // We need to calculate the frame thickness ourselves and do the hit test manually.
+-        let frame_y = get_frame_thicknessx(dpi);
+-        let frame_x = get_frame_thicknessy(dpi);
++        let frame_y = get_frame_thicknessy(dpi);
++        let frame_x = get_frame_thicknessx(dpi);
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+         };
+ 
+         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
++        let mut client = RECT::default();
+         if self.is_resizable
+             && !self.state.is_maximized()
+-            && 0 <= cursor_point.y
+-            && cursor_point.y <= frame_y
++            && unsafe { GetClientRect(handle, &mut client) }.is_ok()
+         {
+-            // x-axis actually goes from -frame_x to 0
+-            return Some(if cursor_point.x <= 0 {
+-                HTTOPLEFT
+-            } else {
+-                let mut rect = Default::default();
+-                unsafe { GetWindowRect(handle, &mut rect) }.log_err();
+-                // right and bottom bounds of RECT are exclusive, thus `-1`
+-                let right = rect.right - rect.left - 1;
+-                // the bounds include the padding frames, so accommodate for both of them
+-                if right - 2 * frame_x <= cursor_point.x {
+-                    HTTOPRIGHT
+-                } else {
+-                    HTTOP
+-                }
+-            } as _);
++            let left = cursor_point.x < frame_x;
++            let right = cursor_point.x >= client.right - frame_x;
++            let top = cursor_point.y < frame_y;
++            let bottom = cursor_point.y >= client.bottom - frame_y;
++            match (left, right, top, bottom) {
++                (true, _, true, _) => Some(HTTOPLEFT as _),
++                (_, true, true, _) => Some(HTTOPRIGHT as _),
++                (true, _, _, true) => Some(HTBOTTOMLEFT as _),
++                (_, true, _, true) => Some(HTBOTTOMRIGHT as _),
++                (_, _, true, _) => Some(HTTOP as _),
++                (_, _, _, true) => Some(HTBOTTOM as _),
++                (true, _, _, _) => Some(HTLEFT as _),
++                (_, true, _, _) => Some(HTRIGHT as _),
++                _ => drag_area,
++            }
++        } else {
++            drag_area
+         }
+-
+-        drag_area
+     }
+ 
+     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+@@ -1252,12 +1337,13 @@ impl WindowsWindowInner {
+                     .context("unable to get system appearance when handling ImmersiveColorSet")
+                     .log_err()?;
+ 
+-                if new_appearance != self.state.appearance.get() {
+-                    self.state.appearance.set(new_appearance);
+-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
+-
++                let previous = self.state.appearance.replace(new_appearance);
++                // Windows sends this for accent changes in the current theme too.
++                if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
+                     callback();
+                     self.state.callbacks.appearance_changed.set(Some(callback));
++                }
++                if new_appearance != previous {
+                     configure_dwm_dark_mode(handle, new_appearance);
+                 }
+             }
+diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
+index e7a45a0..14b7634 100644
+--- a/crates/gpui_windows/src/gpui_windows.rs
++++ b/crates/gpui_windows/src/gpui_windows.rs
+@@ -16,6 +16,7 @@ mod platform;
+ mod system_notifications;
+ mod system_settings;
+ mod util;
++mod video_plane;
+ mod vsync;
+ mod window;
+ mod wrapper;
+@@ -39,5 +40,6 @@ pub(crate) use window::*;
+ pub(crate) use wrapper::*;
+ 
+ pub use platform::WindowsPlatform;
++pub use video_plane::{LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
+ 
+ pub(crate) use windows::Win32::Foundation::HWND;
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index 3418138..0213da7 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -45,6 +45,9 @@ impl std::ops::Deref for WindowsWindow {
+ pub struct WindowsWindowState {
+     pub origin: Cell<Point<Pixels>>,
+     pub logical_size: Cell<Size<Pixels>>,
++    pub(crate) client_geometry: Cell<Option<ClientGeometry>>,
++    pub(crate) preparing_client_resize: Cell<bool>,
++    pub(crate) in_size_move_loop: Cell<bool>,
+     pub min_size: Option<Size<Pixels>>,
+     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
+     pub border_offset: WindowBorderOffset,
+@@ -93,6 +96,14 @@ pub struct WindowsWindowState {
+     pub mouse_position: Cell<Point<Pixels>>,
+ }
+ 
++#[derive(Clone, Copy, PartialEq)]
++pub(crate) struct ClientGeometry {
++    pub(crate) size: Size<DevicePixels>,
++    pub(crate) scale: f32,
++    pub(crate) maximized: bool,
++    pub(crate) fullscreen: bool,
++}
++
+ pub(crate) struct WindowsWindowInner {
+     hwnd: HWND,
+     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
+@@ -162,6 +173,9 @@ impl WindowsWindowState {
+         Ok(Self {
+             origin: Cell::new(origin),
+             logical_size: Cell::new(logical_size),
++            client_geometry: Cell::new(None),
++            preparing_client_resize: Cell::new(false),
++            in_size_move_loop: Cell::new(false),
+             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
+             border_offset,
+             appearance: Cell::new(appearance),
+@@ -1037,7 +1051,11 @@ impl PlatformWindow for WindowsWindow {
+         self.state
+             .renderer
+             .borrow_mut()
+-            .draw(scene, self.state.background_appearance.get())
++            .draw(
++                scene,
++                self.state.background_appearance.get(),
++                self.state.preparing_client_resize.get(),
++            )
+             .log_err();
+     }
+ 

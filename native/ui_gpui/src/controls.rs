@@ -1,0 +1,3051 @@
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use gpui::{
+    AccessibleAction, Animation, AnimationExt, AnyElement, Context, Div, ElementId, FontWeight,
+    MouseButton, RenderImage, Role, SharedString, Stateful, TextAlign, Window, WindowControlArea,
+    div, img, prelude::*, px, rgb, rgba,
+};
+use gpui_windows::VideoViewport;
+
+use crate::{
+    Command, Entry, EntryKind, EqualizerPanel, ICON_FAMILY, MediaApp, Menu, Page, Repeat,
+    TITLE_HEIGHT,
+    appearance::Palette,
+    library::Sort,
+    library_ui, media_extension, media_title,
+    playback::{
+        Action, DiscAction, Engine, LoopAction, Navigation, NavigationKind, RingPalette,
+        TransportLayout,
+    },
+};
+
+const PLAYBACK_CHROME: u32 = 0x151515;
+const ACCENT: u32 = 0xff8233;
+const INK: u32 = 0xffffff;
+const MUTED: u32 = 0xc6c6c6;
+const TRANSPORT_HIDE_OFFSET: f32 = 104.0;
+
+const TITLE_GROUPS: [(Menu, &str, f32); 6] = [
+    (Menu::Media, "Media", 54.0),
+    (Menu::Playback, "Playback", 64.0),
+    (Menu::Audio, "Audio", 49.0),
+    (Menu::Video, "Video", 47.0),
+    (Menu::Subtitle, "Subtitle", 57.0),
+    (Menu::View, "View", 42.0),
+];
+
+pub(crate) fn track_menu_anchor(
+    button: Stateful<Div>,
+    view: &MediaApp,
+    menu: Menu,
+) -> Stateful<Div> {
+    let anchors = view.menu_anchors.clone();
+    let active = view.menu_anchor() == Some(menu);
+    button.relative().child(
+        gpui::canvas(
+            move |bounds, window, _| {
+                let placed = (window.viewport_size(), bounds);
+                let previous = anchors.borrow_mut().insert(menu, placed);
+                if active && previous != Some(placed) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+pub(crate) fn menu_toggle(
+    button: Stateful<Div>,
+    view: &MediaApp,
+    menu: Menu,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    [true, false].into_iter().fold(
+        button.aria_expanded(view.menu_anchor() == Some(menu)),
+        |button, expand| {
+            let entity = cx.entity().downgrade();
+            let action = if expand {
+                AccessibleAction::Expand
+            } else {
+                AccessibleAction::Collapse
+            };
+            button.on_a11y_action(action, move |_, window, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if (view.menu_anchor() == Some(menu)) != expand {
+                        view.command(Command::ToggleMenu(menu), window, cx);
+                    }
+                });
+            })
+        },
+    )
+}
+
+fn submenu_toggle(
+    row: Stateful<Div>,
+    view: &MediaApp,
+    menu: Menu,
+    index: usize,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let expanded = view
+        .menu_parents
+        .iter()
+        .any(|parent| parent.menu == menu && parent.row == index);
+    [true, false]
+        .into_iter()
+        .fold(row.aria_expanded(expanded), |row, expand| {
+            let entity = cx.entity().downgrade();
+            let action = if expand {
+                AccessibleAction::Expand
+            } else {
+                AccessibleAction::Collapse
+            };
+            row.on_a11y_action(action, move |_, window, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    let parent = view
+                        .menu_parents
+                        .iter()
+                        .position(|parent| parent.menu == menu && parent.row == index);
+                    if expand && parent.is_none() {
+                        view.activate_menu_item(menu, index, window, cx);
+                    } else if let Some(parent) = parent.filter(|_| !expand) {
+                        view.menu_parents.truncate(parent + 1);
+                        view.back_menu();
+                        view.sync_menu_focus(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+        })
+}
+
+fn flyout_surface(panel: Stateful<Div>, palette: Palette) -> Stateful<Div> {
+    panel
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgba(palette.border))
+        .bg(rgb(palette.popup))
+        .shadow_lg()
+}
+
+pub(crate) fn glyph(icon: &'static str, size: f32) -> Div {
+    div()
+        .font_family(ICON_FAMILY)
+        .text_size(px(size))
+        .child(icon)
+}
+
+pub(crate) fn system_glyph(icon: &'static str, size: f32) -> Div {
+    div()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(size))
+        .child(icon)
+}
+
+pub(crate) fn ui_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    command: Command,
+    enabled: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    button(id, label, command, enabled, cx).when(enabled, |item| {
+        item.hover(|style| style.bg(rgba(0xffffff0f)))
+            .active(|style| style.bg(rgba(0xffffff0a)))
+    })
+}
+
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    command: Command,
+    enabled: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let item = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .h(px(32.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    if !enabled {
+        return item.opacity(0.38);
+    }
+    let view = cx.weak_entity();
+    item.focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .focus_visible(|style| style.border_1().border_color(rgb(INK)))
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if !view.now_playing || view.chrome.interactive() {
+                view.command(command, window, cx);
+            }
+        }))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| view.command(command, window, cx));
+        })
+        .on_key_down(
+            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") && !event.is_held {
+                    cx.stop_propagation();
+                    view.command(command, window, cx);
+                }
+            }),
+        )
+}
+
+fn icon_button(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    command: Command,
+    enabled: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(44.0))
+        .h(px(44.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            ui_button("button", label, command, enabled, cx)
+                .size(px(36.0))
+                .rounded_full()
+                .child(glyph(icon, 16.0)),
+        )
+}
+
+fn caption_button(
+    label: &'static str,
+    icon: &'static str,
+    area: WindowControlArea,
+) -> Stateful<Div> {
+    div()
+        .id(label)
+        .role(Role::Button)
+        .aria_label(label)
+        .h_full()
+        .w(px(46.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .hover(move |style| {
+            style.bg(rgba(if area == WindowControlArea::Close {
+                0xc42b1cff
+            } else {
+                0xffffff14
+            }))
+        })
+        .child(system_glyph(icon, 10.0))
+}
+
+fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let playback = view.now_playing;
+    let menu_width = if width >= 700.0 { 314.0 } else { 0.0 };
+    let back = if playback {
+        Command::TogglePlaying
+    } else {
+        Command::Page(Page::Home)
+    };
+    let caption = if window.is_maximized() {
+        "\u{e923}"
+    } else {
+        "\u{e922}"
+    };
+    div()
+        .id("titlebar")
+        .track_focus(&view.title_focus)
+        .absolute()
+        .top(px(-TITLE_HEIGHT * (1.0 - view.chrome.opacity)))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(TITLE_HEIGHT))
+        .opacity(view.chrome.opacity)
+        .flex()
+        .items_center()
+        .text_size(px(12.0))
+        .bg(rgb(view.palette().chrome))
+        .child(
+            ui_button(
+                "title-back",
+                "Back",
+                back,
+                playback || view.page != Page::Home,
+                cx,
+            )
+            .w(px(48.0))
+            .rounded_none()
+            .child(glyph("\u{e72b}", 12.0)),
+        )
+        .child(
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .pl(px(8.0))
+                .pr(px(10.0))
+                .window_control_area(WindowControlArea::Drag)
+                .child(img(view.options.assets.join("MediaPlayerAppList.png")).size(px(24.0)))
+                .child("Media Player"),
+        )
+        .when(playback && !window.is_fullscreen(), |bar| {
+            bar.child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff19)))
+                .when(menu_width > 0.0, |bar| {
+                    bar.children(TITLE_GROUPS.into_iter().map(|(group, label, width)| {
+                        track_menu_anchor(
+                            menu_toggle(
+                                ui_button(label, label, Command::ToggleMenu(group), true, cx),
+                                view,
+                                group,
+                                cx,
+                            )
+                            .when(view.menu_anchor() == Some(group), |head| {
+                                head.bg(rgba(0xffffff18))
+                            })
+                            .w(px(width))
+                            .h(px(28.0))
+                            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    view.hover_title_menu(group, cx);
+                                }
+                            }))
+                            .child(label),
+                            view,
+                            group,
+                        )
+                    }))
+                })
+                .when(menu_width == 0.0, |bar| {
+                    bar.child(track_menu_anchor(
+                        menu_toggle(
+                            ui_button(
+                                "title-overflow",
+                                "Menus",
+                                Command::ToggleMenu(Menu::TitleOverflow),
+                                true,
+                                cx,
+                            )
+                            .w(px(34.0))
+                            .child(glyph("\u{e712}", 16.0)),
+                            view,
+                            Menu::TitleOverflow,
+                            cx,
+                        ),
+                        view,
+                        Menu::TitleOverflow,
+                    ))
+                })
+        })
+        .child(
+            div()
+                .h_full()
+                .flex_1()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .when(!window.is_fullscreen(), |bar| {
+            bar.child(caption_button(
+                "Minimize",
+                "\u{e921}",
+                WindowControlArea::Min,
+            ))
+            .child(caption_button(
+                if window.is_maximized() {
+                    "Restore down"
+                } else {
+                    "Maximize"
+                },
+                caption,
+                WindowControlArea::Max,
+            ))
+            .child(caption_button(
+                "Close",
+                "\u{e8bb}",
+                WindowControlArea::Close,
+            ))
+        })
+}
+
+pub(crate) fn clock(seconds: f64) -> String {
+    let seconds = seconds.max(0.0) as u64;
+    format!(
+        "{}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn timeline(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let position = view.scrub_position.unwrap_or(view.state.position);
+    let accent = view.palette().accent;
+    let duration = view.state.duration;
+    let seekable = view.state.can_seek() && (!view.now_playing || view.chrome.interactive());
+    let inset = layout.timeline_inset as f32;
+    let clock_width = layout.clock_width as f32;
+    let left = inset + clock_width;
+    let rail = (width - 2.0 * left).max(0.0);
+    let progress = if duration > 0.0 {
+        (position / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let thumb = progress * rail;
+    let seek_at =
+        move |x| (((f32::from(x) - left) / rail.max(1.0)).clamp(0.0, 1.0) as f64) * duration;
+    let mut slider = div()
+        .id("seek-slider")
+        .role(Role::Slider)
+        .aria_label("Playback position")
+        .aria_min_numeric_value(0.0)
+        .aria_max_numeric_value(duration.max(0.0))
+        .aria_numeric_value(position)
+        .relative()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(14.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb(0x989898)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(14.0))
+                .left(px(0.0))
+                .w(px(thumb))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb(accent)),
+        )
+        .when(view.current.is_some(), |slider| {
+            slider.child(
+                div()
+                    .absolute()
+                    .top(px(6.0))
+                    .left(px((thumb - 10.0).clamp(-4.0, (rail - 16.0).max(-4.0))))
+                    .size(px(20.0))
+                    .rounded_full()
+                    .bg(rgb(0x484848))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(10.0)).rounded_full().bg(rgb(accent))),
+            )
+        });
+    if seekable {
+        slider = slider
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.dismiss_menu();
+                    view.sync_menu_focus(window, cx);
+                    view.scrub_position = Some(seek_at(event.position.x));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                    if view.scrub_position.is_some() {
+                        view.scrub_position = Some(seek_at(event.position.x));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
+                    if view.scrub_position.take().is_some() {
+                        view.native(Action::Seek, seek_at(event.position.x));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
+                    if view.scrub_position.take().is_some() {
+                        view.native(Action::Seek, seek_at(event.position.x));
+                        cx.notify();
+                    }
+                }),
+            );
+    }
+    div()
+        .id("timeline")
+        .w_full()
+        .h(px(34.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(px(inset))
+        .text_size(px(12.0))
+        .child(div().w(px(clock_width)).flex_none().child(clock(position)))
+        .child(slider)
+        .child(
+            div()
+                .w(px(clock_width))
+                .flex_none()
+                .text_right()
+                .child(clock((duration - position).max(0.0))),
+        )
+}
+
+fn reference_ring(palette: &RingPalette, compact: bool) -> Arc<RenderImage> {
+    const DIMENSION: u32 = 128;
+    let side = DIMENSION as f32;
+    let border = if compact { 2.0 / 36.0 } else { 4.0 / 50.0 };
+    let slant = palette.end_y - palette.start_y;
+    let stops = &palette.offsets[..palette.count as usize];
+    let pixels = image::RgbaImage::from_fn(DIMENSION, DIMENSION, |x, y| {
+        let u = (x as f32 + 0.5) / side;
+        let v = (y as f32 + 0.5) / side;
+        let radius = (u - 0.5).hypot(v - 0.5);
+        let alpha = ((0.5 - radius).min(radius - (0.5 - border)) * side + 0.5).clamp(0.0, 1.0);
+        let along = ((u + (v - palette.start_y) * slant) / (1.0 + slant * slant))
+            .clamp(stops[0], stops[stops.len() - 1]);
+        let right = stops
+            .partition_point(|stop| *stop < along)
+            .clamp(1, stops.len() - 1);
+        let left = right - 1;
+        let fraction = (along - stops[left]) / (stops[right] - stops[left]);
+        let channel = |shift: u32| {
+            let start = ((palette.colors[left] >> shift) & 255) as f32;
+            let end = ((palette.colors[right] >> shift) & 255) as f32;
+            (start + (end - start) * fraction).round() as u8
+        };
+        // GPUI's Windows atlas uses BGRA bytes for color sprites.
+        image::Rgba([
+            channel(0),
+            channel(8),
+            channel(16),
+            (alpha * 255.0).round() as u8,
+        ])
+    });
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+
+fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
+    static RINGS: OnceLock<[(RingPalette, Arc<RenderImage>, Arc<RenderImage>); 3]> =
+        OnceLock::new();
+    let rings = RINGS.get_or_init(|| {
+        std::array::from_fn(|state| {
+            let palette = RingPalette::reference(state);
+            let regular = reference_ring(&palette, false);
+            let compact = reference_ring(&palette, true);
+            (palette, regular, compact)
+        })
+    });
+    let compact = size <= 36.0;
+    let has_media = view.current.is_some() || !view.queue.is_empty();
+    let state = if view.play_pressed {
+        2
+    } else {
+        usize::from(view.play_hovered)
+    };
+    let (ring, regular, small) = &rings[state];
+    let palette = view.palette();
+    let image = if compact { small } else { regular };
+    let border = if compact { 2.0 } else { 4.0 };
+    let argb = if palette.light {
+        [0xb3ffffff, 0x80f9f9f9, 0x4df9f9f9][state]
+    } else {
+        ring.background
+    };
+    let background = (argb << 8) | (argb >> 24);
+    let playing = view.state.playing();
+    let icon = if playing { "\u{e62e}" } else { "\u{f5b0}" };
+    button(
+        "play-pause",
+        if playing { "Pause" } else { "Play" },
+        Command::PlayPause,
+        has_media,
+        cx,
+    )
+    .relative()
+    .mx(px(4.0))
+    .size(px(size))
+    .flex_none()
+    .rounded_full()
+    .when(!has_media, |item| {
+        item.opacity(1.0).text_color(rgba(if palette.light {
+            0x0000005c
+        } else {
+            0xffffff65
+        }))
+    })
+    .when(palette.system.is_none(), |button| {
+        button.child(
+            img(image.clone())
+                .absolute()
+                .size_full()
+                .left(px(0.0))
+                .top(px(0.0)),
+        )
+    })
+    .when_some(palette.system, |button, color| {
+        button.border(px(border)).border_color(rgb(color))
+    })
+    .child(
+        div()
+            .size(px((size - 2.0 * border).max(0.0)))
+            .rounded_full()
+            .bg(rgba(background))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph(icon, 22.0)),
+    )
+    .when(has_media, |button| {
+        button
+            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                view.play_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.play_pressed = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.play_pressed = false;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    view.play_pressed = false;
+                    cx.notify();
+                }),
+            )
+    })
+}
+
+fn transport(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    window: &Window,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let has_media = view.current.is_some();
+    let size = layout.play_size as f32;
+    let shuffle = if view.shuffle { "\u{e8b1}" } else { "\u{e30d}" };
+    let repeat = match view.repeat {
+        Repeat::Off => "\u{f5e7}",
+        Repeat::All => "\u{e8ee}",
+        Repeat::One => "\u{e8ed}",
+    };
+    let full = window.is_fullscreen();
+    let side = px(((width - layout.center_width as f32) / 2.0).max(0.0));
+    let preview =
+        !view.now_playing && layout.shows(TransportLayout::ARTWORK) && view.state.extent != 0;
+    let preview_top = px((layout.footer_height - layout.bottom_inset - 77.0).max(0.0) as f32);
+    let preview_right = px(layout.artwork_width as f32 + 5.0);
+    let more = track_menu_anchor(
+        icon_button(
+            "overflow",
+            "More options",
+            "\u{e712}",
+            Command::ToggleMenu(Menu::Overflow),
+            true,
+            cx,
+        ),
+        view,
+        Menu::Overflow,
+    );
+    let center = div()
+        .id("transport-center")
+        .h_full()
+        .w(px(layout.center_width as f32))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(layout.shows(TransportLayout::SHUFFLE_REPEAT), |row| {
+            row.child(icon_button(
+                "shuffle",
+                "Shuffle",
+                shuffle,
+                Command::Shuffle,
+                has_media,
+                cx,
+            ))
+        })
+        .when(layout.shows(TransportLayout::ADJACENT), |row| {
+            row.child(icon_button(
+                "previous",
+                "Previous",
+                "\u{e622}",
+                Command::Previous,
+                has_media,
+                cx,
+            ))
+        })
+        .when(layout.shows(TransportLayout::SKIP), |row| {
+            row.child(icon_button(
+                "back-ten",
+                "Skip back 10 seconds",
+                "\u{ed3c}",
+                Command::Native(Action::Back10, 0.0),
+                view.state.can_seek(),
+                cx,
+            ))
+        })
+        .child(play_button(view, size, cx))
+        .when(layout.shows(TransportLayout::SKIP), |row| {
+            row.child(icon_button(
+                "skip-thirty",
+                "Skip forward 30 seconds",
+                "\u{ed3d}",
+                Command::Native(Action::Forward30, 0.0),
+                view.state.can_seek(),
+                cx,
+            ))
+        })
+        .when(layout.shows(TransportLayout::ADJACENT), |row| {
+            row.child(icon_button(
+                "next",
+                "Next",
+                "\u{e623}",
+                Command::Next,
+                has_media,
+                cx,
+            ))
+        })
+        .when(layout.shows(TransportLayout::SHUFFLE_REPEAT), |row| {
+            row.child(icon_button(
+                "repeat",
+                "Repeat",
+                repeat,
+                Command::Repeat,
+                has_media,
+                cx,
+            ))
+        });
+    let title = view.title.clone();
+    let left = div()
+        .id("transport-identity")
+        .h_full()
+        .w(side)
+        .flex_none()
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .overflow_hidden()
+        .pl(px(if view.now_playing {
+            layout.title_inset as f32
+        } else {
+            5.0
+        }))
+        .when(
+            !view.now_playing && layout.shows(TransportLayout::ARTWORK) && view.state.extent != 0,
+            |row| {
+                row.child(
+                    ui_button(
+                        "current-thumbnail",
+                        "Now playing",
+                        Command::TogglePlaying,
+                        true,
+                        cx,
+                    )
+                    .w(px(layout.artwork_width as f32))
+                    .h(px(72.0))
+                    .flex_none(),
+                )
+            },
+        )
+        .when(
+            layout.shows(TransportLayout::INFORMATION) && has_media,
+            |row| {
+                row.child(
+                    div()
+                        .max_w(px(310.0))
+                        .min_w(px(0.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(layout.title_size as f32))
+                        .truncate()
+                        .child(title),
+                )
+            },
+        );
+    let volume = match (view.state.muted(), view.state.volume) {
+        (true, _) => "\u{e74f}",
+        (_, 0) => "\u{e992}",
+        (_, 1..=33) => "\u{e993}",
+        (_, 34..=66) => "\u{e994}",
+        _ => "\u{e995}",
+    };
+    let right = div()
+        .id("transport-commands")
+        .h_full()
+        .w(side)
+        .flex_none()
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .justify_end()
+        .when(layout.shows(TransportLayout::RIGHT_COMMANDS), |row| {
+            let columns = (f32::from(side) / 44.0).floor() as usize;
+            let windows = layout.shows(TransportLayout::WINDOW_BUTTONS) && columns >= 5;
+            let volume_visible = columns >= 2 && layout.shows(TransportLayout::VOLUME);
+            let languages_visible =
+                columns >= 2 + (if windows { 2 } else { 0 }) + usize::from(volume_visible);
+            row.when(languages_visible, |row| {
+                row.child(track_menu_anchor(
+                    icon_button(
+                        "languages",
+                        "Languages and subtitles",
+                        "\u{ed1e}",
+                        Command::ToggleMenu(Menu::Languages),
+                        has_media,
+                        cx,
+                    ),
+                    view,
+                    Menu::Languages,
+                ))
+            })
+            .when(volume_visible, |row| {
+                row.child(track_menu_anchor(
+                    icon_button(
+                        "volume",
+                        "Volume",
+                        volume,
+                        Command::ToggleMenu(Menu::Volume),
+                        has_media,
+                        cx,
+                    ),
+                    view,
+                    Menu::Volume,
+                ))
+            })
+            .when(windows, |row| {
+                row.child(icon_button(
+                    "fullscreen",
+                    if full {
+                        "Exit fullscreen"
+                    } else {
+                        "Fullscreen"
+                    },
+                    if full { "\u{e73f}" } else { "\u{e740}" },
+                    Command::Fullscreen,
+                    true,
+                    cx,
+                ))
+                .child(icon_button(
+                    "mini",
+                    "Mini player",
+                    "\u{ee49}",
+                    Command::Mini,
+                    has_media && !full,
+                    cx,
+                ))
+            })
+            .child(more)
+        });
+    div()
+        .id("transport")
+        .track_focus(&view.transport_focus)
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(
+            -TRANSPORT_HIDE_OFFSET.min(layout.footer_height as f32) * (1.0 - view.chrome.opacity)
+        ))
+        .h(px(layout.footer_height as f32))
+        .opacity(view.chrome.opacity)
+        .pb(px(layout.bottom_inset as f32))
+        .flex()
+        .flex_col()
+        .when(view.now_playing, |panel| panel.bg(rgb(PLAYBACK_CHROME)))
+        .when(!view.now_playing && !preview, |panel| {
+            panel.bg(rgb(view.palette().chrome))
+        })
+        .when(preview, |panel| {
+            let fill = || div().absolute().bg(rgb(view.palette().chrome));
+            panel
+                .child(
+                    fill()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .h(preview_top),
+                )
+                .child(
+                    fill()
+                        .left(px(0.0))
+                        .w(px(5.0))
+                        .top(preview_top)
+                        .bottom(px(0.0)),
+                )
+                .child(
+                    fill()
+                        .left(preview_right)
+                        .right(px(0.0))
+                        .top(preview_top)
+                        .bottom(px(0.0)),
+                )
+                .child(
+                    fill()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .top(preview_top + px(72.0))
+                        .bottom(px(0.0)),
+                )
+        })
+        .when(layout.shows(TransportLayout::PROGRESS), |panel| {
+            panel.child(timeline(view, layout, width, cx))
+        })
+        .child(
+            div()
+                .id("transport-row")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .child(left)
+                .child(center)
+                .child(right),
+        )
+}
+
+fn open_controls(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
+    track_menu_anchor(
+        div()
+            .id("open-split")
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(rgba(0xffffff12))
+            .border_1()
+            .border_color(rgba(0xffffff14))
+            .text_size(px(14.0))
+            .child(
+                ui_button("open-files", "Open file(s)", Command::OpenFiles, true, cx)
+                    .gap(px(7.0))
+                    .px(px(10.0))
+                    .child(glyph("\u{e838}", 14.0))
+                    .child("Open file(s)"),
+            )
+            .child(menu_toggle(
+                ui_button(
+                    "open-menu",
+                    "Open options",
+                    Command::ToggleMenu(Menu::Open),
+                    true,
+                    cx,
+                )
+                .w(px(34.0))
+                .border_l_1()
+                .border_color(rgba(0xffffff12))
+                .child(glyph("\u{e70d}", 10.0)),
+                view,
+                Menu::Open,
+                cx,
+            )),
+        view,
+        Menu::Open,
+    )
+}
+
+fn home_welcome(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let artwork = if available >= 720.0 { 280.0 } else { 168.0 };
+    let stack = available < 420.0;
+    div().id("home-welcome").min_h_0().overflow_y_scroll().flex_1().child(
+        div().min_h_full().flex().items_center().justify_center().child(
+            div().w_full().max_w(px(720.0)).flex().items_center()
+                .when(stack, |panel| panel.flex_col())
+                .gap(px(if available >= 720.0 { 24.0 } else { 12.0 }))
+                .py(px(12.0))
+                .child(img(view.options.assets.join("HomeGradient.png"))
+                    .size(px(artwork)).flex_none().object_fit(gpui::ObjectFit::Contain))
+                .child(div().min_w_0().max_w(px(416.0)).flex().flex_col().items_start().gap(px(8.0))
+                    .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(FontWeight::SEMIBOLD)
+                        .child("Meet the new Media Player"))
+                    .child(div().text_color(rgb(MUTED)).line_height(px(20.0))
+                        .child("Use this app to play your audio and video files and explore your personal libraries."))
+                    .child(open_controls(view, cx))),
+        ),
+    )
+}
+
+fn library(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    let wide = width >= 1100.0;
+    let expanded = wide || view.sidebar_open;
+    let sidebar = if wide {
+        320.0
+    } else if width >= 500.0 {
+        48.0
+    } else {
+        0.0
+    };
+    let drawer = !wide && view.sidebar_open;
+    let content_width = width - sidebar;
+    let margin = if content_width >= 640.0 {
+        56.0
+    } else if content_width >= 480.0 {
+        24.0
+    } else {
+        16.0
+    };
+    let available = content_width - margin * 2.0;
+    let stack_heading = available - (if sidebar == 0.0 { 48.0 } else { 0.0 }) < 300.0;
+    let welcome =
+        view.page == Page::Home && view.recent.is_empty() && view.library_query.is_empty();
+    let pages = [
+        (Page::Home, "\u{e80f}"),
+        (Page::Music, "\u{e940}"),
+        (Page::Videos, "\u{e8b2}"),
+        (Page::Queue, "\u{e93f}"),
+        (Page::Playlists, "\u{ed3b}"),
+    ];
+    let item = |page: Page, icon| {
+        let selected = page == view.page;
+        ui_button(page.title(), page.title(), Command::Page(page), true, cx)
+            .relative()
+            .h(px(36.0))
+            .w_full()
+            .justify_start()
+            .pl(px(12.0))
+            .gap(px(16.0))
+            .bg(rgba(if selected { palette.hover } else { 0 }))
+            .when(selected, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(10.0))
+                        .w(px(3.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(palette.accent)),
+                )
+            })
+            .child(glyph(icon, 16.0))
+            .when(expanded, |button| button.child(page.title()))
+    };
+    let mut entries: Vec<_> = view.recent.iter().collect();
+    if !view.library_query.is_empty() {
+        entries.retain(|path| {
+            media_title(path)
+                .to_lowercase()
+                .contains(&view.library_query)
+        });
+    }
+    entries.truncate(30);
+    let sidebar_toggle = || {
+        ui_button(
+            "sidebar-toggle",
+            "Navigation",
+            Command::ToggleSidebar,
+            true,
+            cx,
+        )
+        .w(px(40.0))
+        .flex_none()
+        .aria_expanded(view.sidebar_open)
+        .child(system_glyph("\u{e700}", 16.0))
+    };
+    let search_button = || {
+        if expanded {
+            crate::search::field(view, cx)
+        } else {
+            ui_button("library-search", "Search", Command::Search, true, cx)
+                .child(glyph("\u{e721}", 12.0))
+        }
+    };
+    let navigation_panel = || {
+        div()
+            .id("navigation")
+            .relative()
+            .w(px(if expanded {
+                320.0_f32.min(width - 8.0)
+            } else {
+                sidebar
+            }))
+            .h_full()
+            .flex_none()
+            .px(px(4.0))
+            .pt(px(if wide { 16.0 } else { 0.0 }))
+            .pb(px(6.0))
+            .gap(px(4.0))
+            .flex()
+            .flex_col()
+            .when(!wide, |panel| panel.child(sidebar_toggle()))
+            .child(search_button().mb(px(10.0)))
+            .bg(gpui::linear_gradient(
+                150.0,
+                gpui::linear_color_stop(rgb(palette.pane_start), 0.0),
+                gpui::linear_color_stop(rgb(palette.pane_end), 1.0),
+            ))
+            .text_size(px(14.0))
+            .children(pages[..3].iter().map(|&(page, icon)| item(page, icon)))
+            .child(div().w_full().h(px(1.0)).bg(rgba(palette.border)))
+            .children(pages[3..].iter().map(|&(page, icon)| item(page, icon)))
+            .child(div().flex_1())
+            .child(item(Page::Settings, "\u{e713}"))
+    };
+    let section = div()
+        .id("library")
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .top(px(32.0))
+        .bottom(px(layout.footer_height as f32))
+        .flex()
+        .bg(rgb(palette.content_end));
+    section
+        .when(sidebar > 0.0 && !drawer, |library| {
+            library.child(navigation_panel())
+        })
+        .when(drawer && sidebar > 0.0, |library| {
+            library.child(div().w(px(sidebar)).flex_none())
+        })
+        .child(
+            div()
+                .id("library-content")
+                .relative()
+                .min_w(px(0.0))
+                .flex_1()
+                .h_full()
+                .px(px(margin))
+                .pt(px(12.0))
+                .pb(px(24.0))
+                .bg(gpui::linear_gradient(
+                    125.0,
+                    gpui::linear_color_stop(rgb(palette.content_start), 0.0),
+                    gpui::linear_color_stop(rgb(palette.content_end), 1.0),
+                ))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .when(stack_heading, |header| {
+                            header.flex_col().items_start().gap(px(4.0))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .gap(px(10.0))
+                                .when(sidebar == 0.0, |heading| heading.child(sidebar_toggle()))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(40.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(view.page.heading()),
+                                ),
+                        )
+                        .when(view.page == Page::Videos && available >= 560.0, |header| {
+                            header
+                                .child(library_ui::video_tabs(view, cx))
+                                .child(div().flex_1())
+                        })
+                        .when(
+                            view.page == Page::Home && !welcome || view.page == Page::Queue,
+                            |header| header.child(open_controls(view, cx)),
+                        )
+                        .when(
+                            matches!(view.page, Page::Music | Page::Videos)
+                                && !view.browser.items(view.page).is_empty(),
+                            |header| {
+                                header.child(library_ui::command_button(
+                                    "add-library-folder",
+                                    "Add folder",
+                                    "\u{e8f4}",
+                                    Command::LibraryFolder(view.page == Page::Music),
+                                    false,
+                                    palette,
+                                    cx,
+                                ))
+                            },
+                        ),
+                )
+                .when(view.page == Page::Videos && available < 560.0, |content| {
+                    content.child(library_ui::video_tabs(view, cx))
+                })
+                .when(view.page != Page::Home, |content| {
+                    content.child(library_ui::body(view, available, cx))
+                })
+                .when(view.page == Page::Home && !welcome, |content| {
+                    content.child(
+                        div()
+                            .mt(px(28.0))
+                            .mb(px(26.0))
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Recent media"),
+                    )
+                })
+                .when(welcome, |content| {
+                    content.child(home_welcome(view, available, cx))
+                })
+                .when(!welcome && view.page == Page::Home, |content| {
+                    content.child(
+                        div()
+                            .id("media-list")
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(16.0))
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .children(entries.iter().enumerate().map(|(index, path)| {
+                                let path = (*path).clone();
+                                let thumbnail =
+                                    view.thumbnails.get(&path).and_then(|image| image.clone());
+                                let fallback = thumbnail.is_none();
+                                div()
+                                    .id(("library-item", index))
+                                    .w(px(168.0))
+                                    .h(px(208.0))
+                                    .flex_none()
+                                    .px(px(4.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .hover(|style| style.bg(rgba(0xffffff0f)))
+                                    .cursor_pointer()
+                                    .role(Role::Button)
+                                    .aria_label(media_title(&path))
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .child(
+                                        div()
+                                            .h(px(160.0))
+                                            .w_full()
+                                            .rounded(px(4.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(0x171717))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(fallback, |tile| {
+                                                tile.child(glyph(
+                                                    if media_extension(&path) == Some(true) {
+                                                        "\u{e8b2}"
+                                                    } else {
+                                                        "\u{e940}"
+                                                    },
+                                                    28.0,
+                                                ))
+                                            })
+                                            .when_some(thumbnail, |tile, image| {
+                                                tile.child(
+                                                    img(image)
+                                                        .size_full()
+                                                        .object_fit(gpui::ObjectFit::Cover),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(5.0))
+                                            .text_size(px(14.0))
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(media_title(&path)),
+                                    )
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.open_path(path.clone(), cx)
+                                    }))
+                            })),
+                    )
+                })
+                .when(!welcome && view.page == Page::Home, |content| {
+                    content.child(
+                        div()
+                            .text_color(rgb(palette.muted))
+                            .text_size(px(12.0))
+                            .child(format!(
+                                "{} {}",
+                                entries.len(),
+                                if entries.len() == 1 { "item" } else { "items" }
+                            )),
+                    )
+                }),
+        )
+        .when(drawer, |main| {
+            main.child(
+                div()
+                    .id("navigation-dismiss")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000033))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.sidebar_open = false;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                navigation_panel()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .block_mouse_except_scroll(),
+            )
+        })
+}
+
+pub(crate) fn menu_rows(
+    view: &MediaApp,
+    menu: Menu,
+    full: bool,
+) -> Vec<(SharedString, &'static str, Command, bool)> {
+    use Command as C;
+    let has_media = view.current.is_some();
+    let ready = view.state.ready();
+    let caps = view.state.capabilities;
+    let resume_label = if view.state.playing() {
+        "Pause"
+    } else {
+        "Play"
+    };
+    let mute = C::Native(Action::Mute, f64::from(!view.state.muted()));
+    let mute_label = if view.state.muted() { "Unmute" } else { "Mute" };
+    let full_label = if full {
+        "Exit fullscreen"
+    } else {
+        "Fullscreen"
+    };
+    let row = |label: &'static str, keys, action, enabled| (label.into(), keys, action, enabled);
+    let tracks = |kind| {
+        view.navigation
+            .as_ref()
+            .map_or_else(Vec::new, |navigation| {
+                navigation
+                    .tracks(kind)
+                    .iter()
+                    .map(|track| {
+                        (
+                            track.label.clone(),
+                            if track.selected { "✓" } else { "" },
+                            C::Navigate(kind, track.id),
+                            true,
+                        )
+                    })
+                    .collect()
+            })
+    };
+    let dvd = |action: DiscAction| C::Navigate(NavigationKind::DiscMenu, action as i32);
+    let has_disc_menu = view.navigation.as_ref().is_some_and(Navigation::has_menu);
+    let interactive_disc = view
+        .navigation
+        .as_ref()
+        .is_some_and(Navigation::interactive);
+    match menu {
+        Menu::Media | Menu::Open => {
+            let split = menu == Menu::Open;
+            let mut rows = vec![
+                row(
+                    "Open file(s)…",
+                    if split { "F" } else { "Ctrl+O" },
+                    C::OpenFiles,
+                    true,
+                ),
+                row(
+                    "Open folder…",
+                    if split { "O" } else { "" },
+                    C::OpenFolder,
+                    true,
+                ),
+                row(
+                    "Open network stream…",
+                    if split { "U" } else { "Ctrl+U" },
+                    C::OpenNetwork,
+                    view.engine == Engine::Vlc,
+                ),
+                row(
+                    "Open DVD folder…",
+                    "",
+                    C::OpenDvd,
+                    view.engine != Engine::Mpc,
+                ),
+            ];
+            if menu == Menu::Media {
+                rows.extend([
+                    row(
+                        "Open recent media",
+                        "›",
+                        C::Submenu(Menu::Recent),
+                        !view.recent.is_empty(),
+                    ),
+                    row(
+                        "Save queue as playlist…",
+                        "",
+                        C::SavePlaylist,
+                        !view.queue.is_empty(),
+                    ),
+                    row("Media properties", "", C::Properties, has_media),
+                    row("Exit", "", C::Close, true),
+                ]);
+            }
+            rows
+        }
+        Menu::Recent => view
+            .recent
+            .iter()
+            .take(20)
+            .enumerate()
+            .map(|(index, path)| (media_title(path), "", C::OpenRecent(index), true))
+            .collect(),
+        Menu::Playback => vec![
+            row(resume_label, "Space", C::PlayPause, has_media),
+            row("Stop", "", C::Native(Action::Stop, 0.0), has_media),
+            row("Previous", "", C::Previous, view.queue.len() > 1),
+            row("Next", "", C::Next, view.queue.len() > 1),
+            row(
+                "Back 10 seconds",
+                "←",
+                C::Native(Action::Back10, 0.0),
+                view.state.can_seek(),
+            ),
+            row(
+                "Forward 30 seconds",
+                "→",
+                C::Native(Action::Forward30, 0.0),
+                view.state.can_seek(),
+            ),
+            row("Go to time…", "Ctrl+G", C::GoTo, view.state.can_seek()),
+            row(
+                "Next frame",
+                "E",
+                C::Native(Action::NextFrame, 0.0),
+                ready && caps & 4 != 0,
+            ),
+            row("Speed", "›", C::Submenu(Menu::Speed), has_media),
+            row(
+                "Bookmarks",
+                "›",
+                C::Submenu(Menu::Bookmarks),
+                view.state.can_seek(),
+            ),
+            row(
+                "A–B repeat",
+                "›",
+                C::Submenu(Menu::AbRepeat),
+                view.state.can_seek() || view.loop_markers.has_start(),
+            ),
+            row(
+                "Title",
+                "›",
+                C::Submenu(Menu::DiscTitles),
+                ready && view.disc,
+            ),
+            row(
+                "Chapter",
+                "›",
+                C::Submenu(Menu::Chapters),
+                ready && caps & 8 != 0,
+            ),
+            row("Disc menu", "›", C::Submenu(Menu::Disc), ready && view.disc),
+            row(
+                "Previous chapter",
+                "",
+                C::Native(Action::PreviousChapter, 0.0),
+                ready && caps & 8 != 0,
+            ),
+            row(
+                "Next chapter",
+                "",
+                C::Native(Action::NextChapter, 0.0),
+                ready && caps & 8 != 0,
+            ),
+            row(
+                if view.shuffle {
+                    "Shuffle off"
+                } else {
+                    "Shuffle on"
+                },
+                "",
+                C::Shuffle,
+                has_media,
+            ),
+            row("Cycle repeat mode", "", C::Repeat, has_media),
+            row(
+                "Advanced controls",
+                "›",
+                C::Submenu(Menu::Advanced),
+                has_media,
+            ),
+        ],
+        Menu::Bookmarks => {
+            let bookmarks = view
+                .current
+                .as_ref()
+                .and_then(|path| view.bookmarks.get(path));
+            let mut rows = vec![row(
+                "Add bookmark",
+                "",
+                C::AddBookmark,
+                view.state.can_seek(),
+            )];
+            if let Some(bookmarks) = bookmarks {
+                rows.extend(bookmarks.iter().map(|seconds| {
+                    (
+                        clock(*seconds).into(),
+                        "",
+                        C::SeekBookmark(*seconds),
+                        view.state.can_seek(),
+                    )
+                }));
+                rows.push(row(
+                    "Clear bookmarks",
+                    "",
+                    C::ClearBookmarks,
+                    !bookmarks.is_empty(),
+                ));
+            }
+            rows
+        }
+        Menu::AbRepeat => {
+            let markers = view.loop_markers;
+            vec![
+                (
+                    if markers.has_start() {
+                        format!("Set A  {}", clock(markers.start))
+                    } else {
+                        "Set A".into()
+                    }
+                    .into(),
+                    "",
+                    C::Loop(LoopAction::SetStart),
+                    view.state.can_seek(),
+                ),
+                (
+                    if markers.active() {
+                        format!("Set B  {}", clock(markers.end))
+                    } else {
+                        "Set B".into()
+                    }
+                    .into(),
+                    "",
+                    C::Loop(LoopAction::SetEnd),
+                    view.state.can_seek()
+                        && markers.has_start()
+                        && view.state.position > markers.start,
+                ),
+                row(
+                    "Clear A–B repeat",
+                    "",
+                    C::Loop(LoopAction::Clear),
+                    markers.has_start(),
+                ),
+            ]
+        }
+        Menu::Audio => vec![
+            row("Audio track", "›", C::Submenu(Menu::AudioTracks), has_media),
+            row("Equalizer", "", C::Equalizer, ready && caps & 64 != 0),
+            row(
+                "Synchronization…",
+                "›",
+                C::Submenu(Menu::AudioTiming),
+                ready && caps & 16 != 0 && view.engine == Engine::Vlc,
+            ),
+            row("Increase volume", "↑", C::VolumeDelta(10), true),
+            row("Decrease volume", "↓", C::VolumeDelta(-10), true),
+            row(mute_label, "M", mute, true),
+        ],
+        Menu::Video => vec![
+            row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
+            row(full_label, "F11", C::Fullscreen, true),
+            row(
+                "Save video snapshot…",
+                "",
+                C::SaveSnapshot,
+                ready && caps & 2 != 0,
+            ),
+            row(
+                "Renderer settings…",
+                "",
+                C::Native(Action::RendererSettings, 0.0),
+                caps & 32 != 0,
+            ),
+        ],
+        Menu::Subtitle => vec![
+            row("Add subtitle file…", "", C::SubtitleFile, caps & 1 != 0),
+            row(
+                "Subtitle track",
+                "›",
+                C::Submenu(Menu::SubtitleTracks),
+                has_media,
+            ),
+            row(
+                "Synchronization…",
+                "›",
+                C::Submenu(Menu::SubtitleTiming),
+                caps & 16 != 0,
+            ),
+        ],
+        Menu::SubtitleTiming | Menu::AudioTiming => {
+            let audio = menu == Menu::AudioTiming;
+            let action = if audio {
+                Action::AudioDelay
+            } else {
+                Action::SubtitleDelay
+            };
+            let delay = if audio {
+                view.audio_delay
+            } else {
+                view.subtitle_delay
+            };
+            let adjust = |next| C::TimingDelay(action, next);
+            vec![
+                (
+                    format!(
+                        "{} delay  {delay} ms",
+                        if audio { "Audio" } else { "Subtitle" }
+                    )
+                    .into(),
+                    "",
+                    adjust(0),
+                    false,
+                ),
+                row("50 ms earlier", "", adjust(delay.saturating_sub(50)), true),
+                row("50 ms later", "", adjust(delay.saturating_add(50)), true),
+                row("Reset timing", "", adjust(0), delay != 0),
+            ]
+        }
+        Menu::View => vec![
+            row("Play queue", "", C::Page(Page::Queue), true),
+            row("Now playing", "", C::TogglePlaying, has_media),
+            row(
+                if view.compact {
+                    "Exit mini player"
+                } else {
+                    "Mini player"
+                },
+                "",
+                C::Mini,
+                has_media && !full,
+            ),
+            row(
+                "Always on top",
+                if view.pinned { "✓" } else { "" },
+                C::Pin,
+                !full,
+            ),
+            row("Playback engine", "›", C::Submenu(Menu::Engine), true),
+            row("Settings", "", C::Page(Page::Settings), true),
+        ],
+        Menu::Volume => Vec::new(),
+        Menu::Speed => [0.25, 0.5, 1.0, 1.5, 2.0]
+            .into_iter()
+            .map(|rate| {
+                (
+                    format!("{rate}×").into(),
+                    if rate == view.state.rate { "✓" } else { "" },
+                    C::Native(Action::Rate, rate),
+                    has_media,
+                )
+            })
+            .collect(),
+        Menu::Engine => view
+            .options
+            .engines
+            .iter()
+            .copied()
+            .map(|engine| {
+                row(
+                    engine.label(),
+                    if engine == view.engine { "✓" } else { "" },
+                    C::Engine(engine),
+                    !view.disc || engine != Engine::Mpc,
+                )
+            })
+            .collect(),
+        Menu::LibrarySort => Sort::ALL
+            .into_iter()
+            .map(|sort| {
+                row(
+                    sort.label(),
+                    if sort == view.browser.sort { "✓" } else { "" },
+                    C::LibrarySort(sort),
+                    true,
+                )
+            })
+            .collect(),
+        Menu::LibraryFolders => std::iter::once(row(
+            "All folders",
+            if view.browser.folder.is_none() {
+                "✓"
+            } else {
+                ""
+            },
+            C::ShowFolder(None),
+            true,
+        ))
+        .chain(
+            view.browser.data.locations[1]
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    (
+                        path.to_string_lossy().into_owned().into(),
+                        if view.browser.folder.as_ref() == Some(path) {
+                            "✓"
+                        } else {
+                            ""
+                        },
+                        C::ShowFolder(Some(index)),
+                        true,
+                    )
+                }),
+        )
+        .collect(),
+        Menu::LibraryAddTo => [
+            row("Play queue", "", C::QueueSelection(false), true),
+            row("New playlist…", "", C::CreatePlaylist(false), true),
+        ]
+        .into_iter()
+        .chain(
+            view.browser
+                .data
+                .playlists
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    (
+                        media_title(path),
+                        "",
+                        C::AddSelectionToPlaylist(index),
+                        true,
+                    )
+                }),
+        )
+        .collect(),
+        Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks => view
+            .menu_tracks
+            .iter()
+            .map(|(audio, track)| {
+                (
+                    track.label.clone(),
+                    if track.selected { "✓" } else { "" },
+                    C::Native(
+                        if *audio {
+                            Action::AudioTrack
+                        } else {
+                            Action::SubtitleTrack
+                        },
+                        track.id.into(),
+                    ),
+                    true,
+                )
+            })
+            .collect(),
+        Menu::TitleOverflow => TITLE_GROUPS
+            .into_iter()
+            .map(|(group, label, _)| row(label, "›", C::Submenu(group), true))
+            .collect(),
+        Menu::Overflow => vec![
+            row("Properties", "", C::Properties, has_media),
+            row("Speed", "›", C::Submenu(Menu::Speed), has_media),
+            row("Equalizer", "", C::Equalizer, ready && caps & 64 != 0),
+            row(
+                "Advanced controls",
+                "›",
+                C::Submenu(Menu::Advanced),
+                has_media,
+            ),
+            row(
+                "Shuffle",
+                if view.shuffle { "✓" } else { "" },
+                C::Shuffle,
+                has_media,
+            ),
+            row(
+                "Repeat",
+                if view.repeat != Repeat::Off {
+                    "✓"
+                } else {
+                    ""
+                },
+                C::Repeat,
+                has_media,
+            ),
+            row(full_label, "F11", C::Fullscreen, true),
+            row("Playback engine", "›", C::Submenu(Menu::Engine), true),
+        ],
+        Menu::Advanced => vec![
+            row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
+            row("Title", "›", C::Submenu(Menu::DiscTitles), ready),
+            row("Chapter", "›", C::Submenu(Menu::Chapters), ready),
+            row(
+                "Disc menu",
+                "›",
+                C::Submenu(Menu::Disc),
+                has_disc_menu || view.disc,
+            ),
+            row(
+                "Open DVD folder…",
+                "",
+                C::OpenDvd,
+                view.engine != Engine::Mpc,
+            ),
+        ],
+        Menu::VideoTracks => tracks(NavigationKind::VideoTrack),
+        Menu::DiscTitles => tracks(NavigationKind::Title),
+        Menu::Chapters => tracks(NavigationKind::Chapter),
+        Menu::Disc => vec![
+            row("Open menu", "", dvd(DiscAction::Open), has_disc_menu),
+            row("Move up", "↑", dvd(DiscAction::Up), interactive_disc),
+            row("Move down", "↓", dvd(DiscAction::Down), interactive_disc),
+            row("Move left", "←", dvd(DiscAction::Left), interactive_disc),
+            row("Move right", "→", dvd(DiscAction::Right), interactive_disc),
+            row(
+                "Activate selection",
+                "Enter",
+                dvd(DiscAction::Activate),
+                interactive_disc,
+            ),
+        ],
+    }
+}
+
+const MENU_INSET: f32 = 8.0;
+const MENU_ROW: f32 = 32.0;
+const OPEN_MENU_ROW: f32 = 49.0;
+const MENU_SEPARATOR: f32 = 7.0;
+
+fn menu_anchor_bounds(
+    view: &MediaApp,
+    menu: Menu,
+    window: &Window,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    view.menu_anchors
+        .borrow()
+        .get(&menu)
+        .filter(|(viewport, _)| *viewport == window.viewport_size())
+        .map(|(_, bounds)| *bounds)
+}
+
+fn menu_separator(menu: Menu, command: Command) -> bool {
+    matches!(
+        (menu, command),
+        (Menu::Media, Command::SavePlaylist | Command::Close)
+            | (
+                Menu::Playback,
+                Command::Native(Action::Back10, _) | Command::Shuffle
+            )
+            | (Menu::Audio, Command::VolumeDelta(10))
+    )
+}
+
+fn fade_in(panel: Stateful<Div>, id: impl Into<ElementId>) -> AnyElement {
+    panel
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(140))
+                .with_easing(|time| 1.0 - (1.0 - time).powi(3)),
+            |panel, progress| panel.opacity(0.35 + progress * 0.65),
+        )
+        .into_any_element()
+}
+
+fn open_menu_help(command: Command) -> &'static str {
+    match command {
+        Command::OpenFiles => "Browse for local media",
+        Command::OpenFolder => "Play media in a folder",
+        Command::OpenNetwork => "Play a stream from an address",
+        Command::OpenDvd => "Browse for a DVD video folder",
+        _ => "",
+    }
+}
+
+fn menu_popups(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    height: f32,
+    window: &Window,
+    cx: &Context<MediaApp>,
+) -> Vec<AnyElement> {
+    let Some(menu) = view.menu else {
+        return Vec::new();
+    };
+    if menu == Menu::Volume {
+        return vec![fade_in(
+            volume_popup(view, layout, width, height, window, cx),
+            ("volume-animation", view.menu_generation),
+        )];
+    }
+    let anchor = view.menu_anchor().unwrap_or(menu);
+    let title_menu = anchor.in_titlebar() || anchor == Menu::TitleOverflow;
+    let palette = view.palette();
+    let prefers_below = title_menu
+        || matches!(
+            anchor,
+            Menu::Open
+                | Menu::Engine
+                | Menu::LibrarySort
+                | Menu::LibraryFolders
+                | Menu::LibraryAddTo
+        );
+    let menu_width = 250.0_f32.min(width - 2.0 * MENU_INSET).max(0.0);
+    let full_height = (height - 2.0 * MENU_INSET).max(0.0);
+    if menu_width == 0.0 || full_height == 0.0 {
+        return Vec::new();
+    }
+    let title_x = TITLE_GROUPS
+        .iter()
+        .take_while(|(group, _, _)| *group != anchor)
+        .fold(164.0_f32, |x, (_, _, width)| x + width);
+    let trigger = menu_anchor_bounds(view, anchor, window);
+    let below = trigger.map_or(if title_menu { TITLE_HEIGHT } else { 92.0 }, |bounds| {
+        f32::from(bounds.bottom()) + 3.0
+    });
+    let above = trigger.map_or(height - layout.footer_height as f32, |bounds| {
+        f32::from(bounds.top()) - 3.0
+    });
+    let mut stack: Vec<_> = view
+        .menu_parents
+        .iter()
+        .map(|parent| (parent.menu, Some(parent.row), parent.generation))
+        .collect();
+    stack.push((menu, view.menu_index, view.menu_generation));
+    let right_edge = width - menu_width - MENU_INSET;
+    let mut left = trigger
+        .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
+            if title_menu {
+                f32::from(bounds.left())
+            } else {
+                f32::from(bounds.right()) - menu_width
+            }
+        })
+        .max(MENU_INSET)
+        .min(right_edge);
+    let mut top = MENU_INSET;
+    let mut used_left = left;
+    let mut used_right = left + menu_width;
+    let mut previous_row_top = 0.0;
+    let mut panels = Vec::with_capacity(stack.len());
+    for (depth, (group, selected, generation)) in stack.into_iter().enumerate() {
+        let rows = menu_rows(view, group, window.is_fullscreen());
+        let row_height = if group == Menu::Open {
+            OPEN_MENU_ROW
+        } else {
+            MENU_ROW
+        };
+        let divider_count = rows
+            .iter()
+            .filter(|(_, _, action, _)| menu_separator(group, *action))
+            .count();
+        let requested =
+            rows.len().max(1) as f32 * row_height + divider_count as f32 * MENU_SEPARATOR + 10.0;
+        let panel_height;
+        let mut has_back_button = false;
+        if depth == 0 {
+            let available_above = (above - MENU_INSET).clamp(0.0, full_height);
+            let available_below = (height - MENU_INSET - below).clamp(0.0, full_height);
+            let show_below = if prefers_below {
+                requested <= available_below || available_below >= available_above
+            } else {
+                requested > available_above && available_below > available_above
+            };
+            let space = if show_below {
+                available_below
+            } else {
+                available_above
+            };
+            panel_height = requested.min(if space >= row_height + 10.0 {
+                space
+            } else {
+                full_height
+            });
+            let preferred_top = if show_below {
+                below
+            } else {
+                above - panel_height
+            };
+            top = preferred_top.clamp(
+                MENU_INSET,
+                (height - MENU_INSET - panel_height).max(MENU_INSET),
+            );
+        } else {
+            let next_left = used_left - menu_width - 4.0;
+            let next_right = used_right + 4.0;
+            if next_right <= right_edge {
+                left = next_right;
+                used_right = left + menu_width;
+            } else if next_left >= MENU_INSET {
+                left = next_left;
+                used_left = left;
+            } else {
+                // Keep the submenu inside narrow windows and give it its own
+                // explicit return action where two panels cannot sit abreast.
+                panels.clear();
+                used_left = left;
+                used_right = left + menu_width;
+            }
+            has_back_button = panels.is_empty();
+            panel_height =
+                (requested + if has_back_button { MENU_ROW } else { 0.0 }).min(full_height);
+            top = (top + previous_row_top).clamp(
+                MENU_INSET,
+                (height - MENU_INSET - panel_height).max(MENU_INSET),
+            );
+        }
+        let scroll = view.menu_scroll(group);
+        let selected_row = selected.unwrap_or(0);
+        let dividers_before = rows
+            .iter()
+            .take(selected_row + 1)
+            .filter(|(_, _, command, _)| menu_separator(group, *command))
+            .count();
+        previous_row_top = (5.0
+            + selected_row as f32 * row_height
+            + dividers_before as f32 * MENU_SEPARATOR
+            + f32::from(scroll.offset().y)
+            + if has_back_button { MENU_ROW } else { 0.0 })
+        .clamp(0.0, (panel_height - row_height).max(0.0));
+        let panel = flyout_surface(
+            div()
+                .id(("popup", depth))
+                .role(Role::Menu)
+                .when(group == menu, |panel| panel.track_focus(&view.menu_focus))
+                .block_mouse_except_scroll()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_width))
+                .h(px(panel_height))
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .text_size(px(14.0))
+                .when(has_back_button, |popup| {
+                    popup.child(
+                        ui_button("back-menu", "Back", Command::BackMenu, true, cx)
+                            .w_full()
+                            .flex_none()
+                            .px(px(10.0))
+                            .justify_start()
+                            .gap(px(8.0))
+                            .child(glyph("\u{e72b}", 12.0))
+                            .child("Back"),
+                    )
+                })
+                .when(rows.is_empty(), |popup| {
+                    popup.child(
+                        div()
+                            .p(px(8.0))
+                            .text_color(rgb(palette.muted))
+                            .child("No available tracks"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("menu-rows")
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .flex()
+                        .flex_col()
+                        .children(rows.into_iter().enumerate().map(
+                            |(index, (label, keys, command, enabled))| {
+                                let opens_submenu = matches!(command, Command::Submenu(_));
+                                let has_separator = menu_separator(group, command);
+                                let description =
+                                    (group == Menu::Open).then(|| open_menu_help(command));
+                                div()
+                                    .flex_none()
+                                    .when(has_separator, |row| {
+                                        row.child(
+                                            div()
+                                                .mx(px(6.0))
+                                                .my(px(3.0))
+                                                .h(px(1.0))
+                                                .bg(rgba(palette.border)),
+                                        )
+                                    })
+                                    .child(
+                                        ui_button(
+                                            ("menu-command", index),
+                                            label.clone(),
+                                            Command::MenuItem(group, index),
+                                            enabled,
+                                            cx,
+                                        )
+                                        .role(Role::MenuItem)
+                                        .h(px(row_height))
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .justify_between()
+                                        .when(selected == Some(index), |row| {
+                                            row.bg(rgba(palette.hover))
+                                        })
+                                        .when(opens_submenu && enabled, |row| {
+                                            submenu_toggle(row, view, group, index, cx)
+                                        })
+                                        .when_some(description, |button, text| {
+                                            button.aria_description(text)
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .child(div().truncate().child(label))
+                                                .when_some(description, |content, text| {
+                                                    content.child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(12.0))
+                                                            .text_color(rgb(palette.muted))
+                                                            .child(text),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .ml(px(8.0))
+                                                .flex_none()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(palette.muted))
+                                                .when(!opens_submenu, |mark| mark.child(keys))
+                                                .when(opens_submenu, |mark| {
+                                                    mark.child(system_glyph("\u{e76c}", 10.0))
+                                                }),
+                                        ),
+                                    )
+                            },
+                        )),
+                ),
+            palette,
+        );
+        panels.push(fade_in(panel, ("menu-animation", generation)));
+    }
+    panels
+}
+
+fn volume_popup(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    height: f32,
+    window: &Window,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    let rail = 180.0_f32.min((width - 124.0).max(40.0));
+    let panel_width = rail + 106.0;
+    let anchor_right = if layout.shows(TransportLayout::WINDOW_BUTTONS) {
+        84.0
+    } else {
+        12.0
+    };
+    let anchor = menu_anchor_bounds(view, Menu::Volume, window);
+    let right = anchor.map_or(width - anchor_right, |bounds| f32::from(bounds.right()));
+    let left = (right - panel_width).clamp(
+        MENU_INSET,
+        (width - panel_width - MENU_INSET).max(MENU_INSET),
+    );
+    let above = anchor.map_or(height - layout.footer_height as f32, |bounds| {
+        f32::from(bounds.top())
+    });
+    let top = (above - 66.0).clamp(MENU_INSET, (height - 62.0 - MENU_INSET).max(MENU_INSET));
+    let at =
+        move |x| (((f32::from(x) - left - 61.0) / rail).clamp(0.0, 1.0) * 100.0).round() as i32;
+    let volume = view.state.volume.clamp(0, 100);
+    let played = volume as f32 * rail / 100.0;
+    let muted = view.state.muted();
+    let slider = div()
+        .id("volume-slider")
+        .role(Role::Slider)
+        .aria_label("Volume")
+        .aria_min_numeric_value(0.0)
+        .aria_max_numeric_value(100.0)
+        .aria_numeric_value(f64::from(volume))
+        .relative()
+        .w(px(rail))
+        .h(px(32.0))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|style| style.border_1().border_color(rgb(INK)))
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .top(px(14.0))
+                .w_full()
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb(0x9b9b9b)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(14.0))
+                .w(px(played))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb(palette.accent)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(6.0))
+                .left(px(played - 10.0))
+                .size(px(20.0))
+                .rounded_full()
+                .bg(rgb(0x454545))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(10.0)).rounded_full().bg(rgb(palette.accent))),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                view.volume_drag = true;
+                view.set_volume(at(event.position.x), cx);
+            }),
+        )
+        .on_mouse_move(
+            cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                if view.volume_drag && event.pressed_button == Some(MouseButton::Left) {
+                    view.set_volume(at(event.position.x), cx);
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
+                if std::mem::take(&mut view.volume_drag) {
+                    view.set_volume(at(event.position.x), cx);
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
+                if std::mem::take(&mut view.volume_drag) {
+                    view.set_volume(at(event.position.x), cx);
+                }
+            }),
+        );
+    flyout_surface(
+        div()
+            .id("volume-popup")
+            .track_focus(&view.menu_focus)
+            .role(Role::Group)
+            .aria_label("Volume")
+            .block_mouse_except_scroll()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_width))
+            .h(px(62.0))
+            .flex()
+            .items_center()
+            .child(
+                ui_button(
+                    "volume-mute",
+                    if muted { "Unmute" } else { "Mute" },
+                    Command::Native(Action::Mute, f64::from(!muted)),
+                    view.current.is_some(),
+                    cx,
+                )
+                .mx(px(12.0))
+                .size(px(36.0))
+                .flex_none()
+                .child(system_glyph(
+                    if muted { "\u{e74f}" } else { "\u{e767}" },
+                    16.0,
+                )),
+            )
+            .child(slider)
+            .child(
+                div()
+                    .ml(px(12.0))
+                    .text_size(px(12.0))
+                    .child(volume.to_string()),
+            ),
+        palette,
+    )
+}
+
+fn entry_dialog(view: &MediaApp, entry: &Entry, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let palette = view.palette();
+    let (title, instruction, label, error) = match entry.kind {
+        EntryKind::Playlist => (
+            "Create a new playlist",
+            "Enter a name for your playlist.",
+            "Create",
+            "Enter a valid, unused playlist name.",
+        ),
+        EntryKind::Network => (
+            "Open network stream",
+            "Enter a stream URL.",
+            "Open",
+            "Enter a valid stream URL.",
+        ),
+        EntryKind::Time => (
+            "Go to time",
+            "Enter a time in seconds or as hours:minutes:seconds.",
+            "Go",
+            "Enter a time within the media duration.",
+        ),
+    };
+    // Keep a long URL inside the input box and the caret within view.
+    let head = &entry.text[..entry.caret];
+    let tail = &entry.text[entry.caret..];
+    let start = head
+        .char_indices()
+        .rev()
+        .nth(38)
+        .map_or(0, |(offset, _)| offset);
+    let end = tail
+        .char_indices()
+        .nth(12)
+        .map_or(tail.len(), |(offset, _)| offset);
+    div()
+        .id("entry-modal")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000066))
+        .block_mouse_except_scroll()
+        .child(
+            div()
+                .id("entry-dialog")
+                .role(Role::Dialog)
+                .aria_label(title)
+                .w(px(410.0))
+                .max_w_full()
+                .m(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(palette.border))
+                .bg(rgb(palette.popup))
+                .shadow_lg()
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(div().child(instruction))
+                .child(
+                    div()
+                        .id("entry-field")
+                        .role(Role::TextInput)
+                        .aria_label(title)
+                        .track_focus(&view.entry_focus)
+                        .tab_stop(true)
+                        .overflow_hidden()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(8.0))
+                        .rounded(px(4.0))
+                        .border_b_1()
+                        .border_color(rgb(palette.accent))
+                        .bg(rgba(palette.surface))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .when(entry.selected, |line| line.bg(rgba(0xff823355)))
+                                .child(head[start..].to_owned())
+                                .when(!entry.selected, |line| {
+                                    line.child(div().w(px(1.0)).h(px(16.0)).bg(rgb(palette.text)))
+                                })
+                                .child(tail[..end].to_owned()),
+                        ),
+                )
+                .when(entry.error, |dialog| {
+                    dialog.child(div().text_color(rgb(0xffa99b)).child(error))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .justify_end()
+                        .child(
+                            ui_button("entry-submit", label, Command::SubmitEntry, true, cx)
+                                .w(px(92.0))
+                                .bg(rgb(palette.accent))
+                                .text_color(rgb(palette.accent_ink))
+                                .child(label),
+                        )
+                        .child(
+                            ui_button("entry-cancel", "Cancel", Command::CancelEntry, true, cx)
+                                .w(px(92.0))
+                                .bg(rgba(palette.surface))
+                                .child("Cancel"),
+                        ),
+                ),
+        )
+}
+
+const EQ_PLOT_HEIGHT: f32 = 138.0;
+const EQ_THUMB_INSET: f32 = 10.0;
+const EQ_FREQUENCIES: [&str; 10] = [
+    "31.25 Hz", "62.5 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz",
+    "16 kHz",
+];
+
+fn equalizer_slider(
+    lane: usize,
+    label: &'static str,
+    value: i32,
+    limit: i32,
+    editable: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let preamp = lane == 0;
+    let fraction = (value + limit) as f32 / (limit * 2) as f32;
+    let area = Rc::new(Cell::new(None::<gpui::Bounds<gpui::Pixels>>));
+    let measure = area.clone();
+    let gain = move |point: gpui::Point<gpui::Pixels>| {
+        area.get().map(|bounds| {
+            let (offset, length) = if preamp {
+                (point.x - bounds.left(), bounds.size.width)
+            } else {
+                (bounds.bottom() - point.y, bounds.size.height)
+            };
+            let fraction = (f32::from(offset) - EQ_THUMB_INSET)
+                / (f32::from(length) - 2.0 * EQ_THUMB_INSET).max(1.0);
+            ((fraction.clamp(0.0, 1.0) * (limit * 2) as f32).round() as i32) - limit
+        })
+    };
+    let move_gain = gain.clone();
+    let finish = finish_equalizer_drag(lane, gain.clone(), cx);
+    let finish_outside = finish_equalizer_drag(lane, gain.clone(), cx);
+    let rail = || div().absolute().rounded_full().bg(rgb(0x969696));
+    let knob = || {
+        div()
+            .absolute()
+            .size(px(16.0))
+            .rounded_full()
+            .bg(rgb(0x444444))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(9.0)).rounded_full().bg(rgb(ACCENT)))
+    };
+    div()
+        .id(("eq-band", lane))
+        .role(Role::Slider)
+        .aria_label(label)
+        .aria_value(format!("{value:+} dB"))
+        .relative()
+        .rounded(px(4.0))
+        .when(preamp, |slider| slider.w_full().h(px(26.0)))
+        .when(!preamp, |slider| slider.w(px(48.0)).h(px(EQ_PLOT_HEIGHT)))
+        .child(
+            gpui::canvas(
+                move |bounds, _, _| measure.set(Some(bounds)),
+                |_, (), _, _| {},
+            )
+            .size_full(),
+        )
+        .when(preamp, |slider| {
+            slider
+                .child(
+                    rail()
+                        .top(px(11.0))
+                        .left(px(EQ_THUMB_INSET))
+                        .right(px(EQ_THUMB_INSET))
+                        .h(px(4.0)),
+                )
+                .child(
+                    knob()
+                        .top(px(5.0))
+                        .left(gpui::relative(fraction))
+                        .ml(px(2.0 - EQ_THUMB_INSET * 2.0 * fraction)),
+                )
+        })
+        .when(!preamp, |slider| {
+            slider
+                .children((0..5).map(|tick| {
+                    div()
+                        .absolute()
+                        .top(px(EQ_THUMB_INSET
+                            + ((EQ_PLOT_HEIGHT - 2.0 * EQ_THUMB_INSET) * tick as f32
+                                / 4.0)))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(rgba(0xffffff18))
+                }))
+                .child(
+                    rail()
+                        .left(px(22.0))
+                        .top(px(EQ_THUMB_INSET))
+                        .bottom(px(EQ_THUMB_INSET))
+                        .w(px(4.0)),
+                )
+                .child(knob().left(px(16.0)).top(px(EQ_THUMB_INSET
+                    + (EQ_PLOT_HEIGHT - 2.0 * EQ_THUMB_INSET) * (1.0 - fraction)
+                    - 8.0)))
+        })
+        .when(editable, |slider| {
+            slider
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .focus_visible(|style| style.bg(rgba(0xffffff18)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        if let Some(editor) = view.equalizer.as_mut() {
+                            editor.drag_lane = Some(lane);
+                        }
+                        if let Some(value) = gain(event.position) {
+                            view.command(Command::EqGain(lane, value), window, cx);
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(
+                    move |view, event: &gpui::MouseMoveEvent, window, cx| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && view
+                                .equalizer
+                                .as_ref()
+                                .is_some_and(|editor| editor.drag_lane == Some(lane))
+                            && let Some(value) = move_gain(event.position)
+                        {
+                            view.command(Command::EqGain(lane, value), window, cx);
+                        }
+                    },
+                ))
+                .on_mouse_up(MouseButton::Left, finish)
+                .on_mouse_up_out(MouseButton::Left, finish_outside)
+                .on_key_down(
+                    cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        let value = match event.keystroke.key.as_str() {
+                            "up" | "right" => value + 1,
+                            "down" | "left" => value - 1,
+                            "home" => -limit,
+                            "end" => limit,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        view.command(Command::EqGain(lane, value), window, cx);
+                    }),
+                )
+        })
+}
+
+fn finish_equalizer_drag(
+    lane: usize,
+    gain: impl Fn(gpui::Point<gpui::Pixels>) -> Option<i32> + 'static,
+    cx: &Context<MediaApp>,
+) -> impl Fn(&gpui::MouseUpEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |view, event: &gpui::MouseUpEvent, window, cx| {
+        if let Some(editor) = view
+            .equalizer
+            .as_mut()
+            .filter(|editor| editor.drag_lane == Some(lane))
+        {
+            editor.drag_lane = None;
+            if let Some(value) = gain(event.position) {
+                view.command(Command::EqGain(lane, value), window, cx);
+            }
+        }
+    })
+}
+
+fn equalizer_dialog(
+    view: &MediaApp,
+    editor: &EqualizerPanel,
+    height: f32,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let enabled = editor.settings.enabled != 0;
+    let editable = !editor.pending;
+    let flat = editor.settings.preamp == 0 && editor.settings.bands.iter().all(|gain| *gain == 0);
+    let limit = editor.band_limit();
+    let scale = div()
+        .relative()
+        .w(px(42.0))
+        .h(px(EQ_PLOT_HEIGHT))
+        .flex_none()
+        .children((0..5).map(|tick| {
+            let db = limit - tick * limit / 2;
+            div()
+                .absolute()
+                .top(px(EQ_THUMB_INSET - 7.0
+                    + (EQ_PLOT_HEIGHT - 2.0 * EQ_THUMB_INSET) * tick as f32
+                        / 4.0))
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .child(format!("{db:+} dB"))
+        }));
+    let chart = div()
+        .id("equalizer-chart")
+        .overflow_x_scroll()
+        .flex_none()
+        .child(
+            div()
+                .flex()
+                .min_w(px(522.0))
+                .items_start()
+                .child(scale)
+                .children(
+                    EQ_FREQUENCIES
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, label)| {
+                            div()
+                                .w(px(48.0))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(equalizer_slider(
+                                    index + 1,
+                                    label,
+                                    editor.settings.bands[index],
+                                    limit,
+                                    editable,
+                                    cx,
+                                ))
+                                .child(div().text_size(px(11.0)).whitespace_nowrap().child(label))
+                        }),
+                ),
+        );
+    let header = div()
+        .flex()
+        .justify_between()
+        .items_center()
+        .child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Equalizer"),
+        )
+        .child(
+            ui_button(
+                "eq-enabled",
+                "Enable equalizer",
+                Command::EqToggle,
+                editable,
+                cx,
+            )
+            .aria_value(if enabled { "On" } else { "Off" })
+            .px(px(4.0))
+            .gap(px(8.0))
+            .child(if enabled { "On" } else { "Off" })
+            .child(
+                div()
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if enabled { rgb(ACCENT) } else { rgb(0x9b9b9b) })
+                    .when(enabled, |track| track.bg(rgb(ACCENT)).justify_end())
+                    .flex()
+                    .items_center()
+                    .px(px(3.0))
+                    .child(div().size(px(12.0)).rounded_full().bg(if enabled {
+                        rgb(0x242424)
+                    } else {
+                        rgb(MUTED)
+                    })),
+            ),
+        );
+    let presets = div()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .child(div().h(px(32.0)).flex().items_center().child("Preset"))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(112.0))
+                .gap(px(2.0))
+                .child(
+                    ui_button("eq-preset", "Preset", Command::EqPreset, editable, cx)
+                        .bg(rgb(0x363636))
+                        .px(px(9.0))
+                        .justify_between()
+                        .child(if flat { "Flat" } else { "Custom" })
+                        .child("⌄"),
+                )
+                .when(editor.preset_open, |menu| {
+                    menu.bg(rgb(0x303030))
+                        .rounded(px(4.0))
+                        .child(
+                            ui_button("eq-flat", "Flat", Command::EqReset, editable, cx)
+                                .child("Flat"),
+                        )
+                        .child(
+                            ui_button("eq-custom", "Custom", Command::EqPreset, editable, cx)
+                                .child("Custom"),
+                        )
+                }),
+        );
+    let linked = ui_button(
+        "eq-link",
+        "Move nearby sliders together",
+        Command::EqLink,
+        editable,
+        cx,
+    )
+    .aria_value(if editor.linked { "On" } else { "Off" })
+    .justify_start()
+    .gap(px(8.0))
+    .child(
+        div()
+            .size(px(18.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(rgb(0x999999))
+            .when(editor.linked, |check| {
+                check.bg(rgb(ACCENT)).text_color(rgb(0x242424)).child("✓")
+            })
+            .flex()
+            .items_center()
+            .justify_center(),
+    )
+    .child("Move nearby sliders together");
+    let advanced = div()
+        .flex()
+        .flex_col()
+        .rounded(px(5.0))
+        .bg(rgb(0x343434))
+        .child(
+            ui_button("eq-advanced", "Advanced", Command::EqAdvanced, editable, cx)
+                .justify_between()
+                .px(px(10.0))
+                .child("Advanced")
+                .child(if editor.advanced { "⌃" } else { "⌄" }),
+        )
+        .when(editor.advanced, |panel| {
+            panel.child(
+                div()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child("Preamp")
+                            .child(format!("{:+} dB", editor.settings.preamp)),
+                    )
+                    .child(equalizer_slider(
+                        0,
+                        "Preamp",
+                        editor.settings.preamp,
+                        20,
+                        editable,
+                        cx,
+                    )),
+            )
+        });
+    div()
+        .id("equalizer-modal")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000066))
+        .block_mouse_except_scroll()
+        .child(
+            div()
+                .id("equalizer-dialog")
+                .role(Role::Dialog)
+                .aria_label("Equalizer")
+                .tab_group()
+                .track_focus(&view.equalizer_focus)
+                .w(px(580.0))
+                .max_w_full()
+                .max_h(px((height - 24.0).max(0.0)))
+                .m(px(12.0))
+                .flex()
+                .flex_col()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgba(0xffffff24))
+                .bg(rgb(0x282828))
+                .shadow_lg()
+                .child(
+                    div()
+                        .id("equalizer-body")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(24.0))
+                        .pt(px(18.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(header)
+                        .child(presets)
+                        .child(chart)
+                        .child(linked)
+                        .child(advanced)
+                        .when(editor.error, |body| {
+                            body.child(
+                                div()
+                                    .text_color(rgb(0xffa99b))
+                                    .child("Couldn’t apply the equalizer."),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .px(px(24.0))
+                        .py(px(12.0))
+                        .border_t_1()
+                        .border_color(rgba(0xffffff1a))
+                        .child(
+                            ui_button("eq-apply", "Apply", Command::EqApply, editable, cx)
+                                .w(px(92.0))
+                                .bg(rgb(ACCENT))
+                                .text_color(rgb(0x181411))
+                                .child(if editor.pending {
+                                    "Applying…"
+                                } else {
+                                    "Apply"
+                                }),
+                        )
+                        .child(
+                            ui_button("eq-cancel", "Cancel", Command::EqClose, editable, cx)
+                                .w(px(92.0))
+                                .bg(rgb(0x343434))
+                                .child("Cancel"),
+                        ),
+                ),
+        )
+}
+
+pub(crate) fn player(
+    view: &MediaApp,
+    layout: &TransportLayout,
+    width: f32,
+    height: f32,
+    window: &Window,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let scale = window.scale_factor();
+    let (title_height, transport_height) = view.picture_insets(window, layout);
+    let picture = (view.now_playing && view.state.extent != 0)
+        .then(|| {
+            VideoViewport::Window {
+                title_height,
+                transport_height,
+            }
+            .fit(
+                width * scale,
+                height * scale,
+                view.state.extent >> 16,
+                view.state.extent & 0xffff,
+            )
+        })
+        .flatten();
+    div()
+        .id("player")
+        .role(Role::Application)
+        .aria_label("Media Player")
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .font_family("Segoe UI Variable Text")
+        .text_color(rgb(view.palette().text))
+        .text_size(px(14.0))
+        .track_focus(&view.focus)
+        .on_mouse_move(cx.listener(|view, _, window, cx| view.pointer_activity(window, cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, _, _, _| {
+                view.chrome_keyboard = false;
+            }),
+        )
+        .on_key_down(cx.listener(|view, event, window, cx| view.key(event, window, cx)))
+        .when(view.now_playing, |root| {
+            root.child(
+                div()
+                    .id("picture")
+                    .absolute()
+                    .top(px(title_height / scale))
+                    .bottom(px(transport_height / scale))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                        if view.menu.is_some() {
+                            view.dismiss_menu();
+                            view.sync_menu_focus(window, cx);
+                            cx.notify();
+                        } else if event.click_count() == 2 {
+                            let command = if view.compact {
+                                Command::Mini
+                            } else {
+                                Command::Fullscreen
+                            };
+                            view.command(command, window, cx);
+                        }
+                    })),
+            )
+        })
+        .when(!view.now_playing, |root| {
+            root.child(library(view, layout, width, cx))
+        })
+        .when_some(
+            view.bitmap_subtitle.as_ref().zip(picture),
+            |root, (caption, rect)| {
+                let left = rect.x / scale;
+                let top = rect.y / scale;
+                let scale_x = rect.width / (caption.width as f32 * scale);
+                let scale_y = rect.height / (caption.height as f32 * scale);
+                root.children(caption.regions.iter().map(|region| {
+                    img(region.image.clone())
+                        .absolute()
+                        .left(px(left + region.x as f32 * scale_x))
+                        .top(px(top + region.y as f32 * scale_y))
+                        .w(px(region.width as f32 * scale_x))
+                        .h(px(region.height as f32 * scale_y))
+                        .object_fit(gpui::ObjectFit::Fill)
+                }))
+            },
+        )
+        .when(
+            layout.shows(TransportLayout::TITLE) && view.chrome.opacity > 0.0,
+            |root| root.child(titlebar(view, width, window, cx)),
+        )
+        .when(
+            view.now_playing && !view.rendered_subtitle.is_empty(),
+            |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(px(width * 0.1))
+                        .right(px(width * 0.1))
+                        .bottom(px(transport_height / scale + 18.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded(px(3.0))
+                                .bg(rgba(0x000000cf))
+                                .text_size(px((height * 0.034).clamp(16.0, 46.0)))
+                                .text_align(TextAlign::Center)
+                                .child(view.rendered_subtitle.clone()),
+                        ),
+                )
+            },
+        )
+        .when(
+            layout.footer_height > 0.0 && view.chrome.opacity > 0.0,
+            |root| root.child(transport(view, layout, width, window, cx)),
+        )
+        .when_some(view.error.clone(), |root, error| {
+            root.child(
+                div()
+                    .absolute()
+                    .top(px(52.0))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .p(px(12.0))
+                    .bg(rgb(0x402422))
+                    .rounded(px(5.0))
+                    .child(error),
+            )
+        })
+        .when(view.menu.is_some(), |root| {
+            root.child(
+                div()
+                    .id("dismiss-popup")
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .top(px(if view.now_playing || view.menu != Some(Menu::Open) {
+                        TITLE_HEIGHT
+                    } else {
+                        92.0
+                    }))
+                    .bottom(px(layout.footer_height as f32))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.dismiss_menu();
+                        view.sync_menu_focus(window, cx);
+                        cx.notify();
+                    })),
+            )
+        })
+        .children(menu_popups(view, layout, width, height, window, cx))
+        .when_some(view.entry.as_ref(), |root, entry| {
+            root.child(fade_in(
+                entry_dialog(view, entry, cx),
+                ("entry-animation", entry.generation),
+            ))
+        })
+        .when_some(view.equalizer.as_ref(), |root, equalizer| {
+            root.child(fade_in(
+                equalizer_dialog(view, equalizer, height, cx),
+                "equalizer-animation",
+            ))
+        })
+}

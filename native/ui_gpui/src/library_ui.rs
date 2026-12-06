@@ -1,0 +1,1311 @@
+use std::{
+    ops::Range,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use gpui::{
+    AccessibleAction, Animation, AnimationExt, Context, Div, ElementId, FontWeight, RenderImage,
+    Role, SharedString, Stateful, Toggled, div, img, prelude::*, px, rgb, rgba, uniform_list,
+};
+
+use crate::{
+    Command, MediaApp, Menu, Page,
+    appearance::{Palette, Theme},
+    browser::SettingsSection,
+    controls::{button, clock, glyph, menu_toggle, system_glyph, track_menu_anchor, ui_button},
+    media_title,
+};
+
+pub fn command_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: &'static str,
+    command: Command,
+    accent: bool,
+    palette: Palette,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let fill = if accent {
+        rgb(palette.accent)
+    } else {
+        rgba(palette.surface)
+    };
+    let hover = if accent {
+        rgb(palette.accent).opacity(0.9)
+    } else {
+        rgba(palette.hover)
+    };
+    button(id, label.clone(), command, true, cx)
+        .px(px(11.0))
+        .flex_none()
+        .gap(px(7.0))
+        .bg(fill)
+        .hover(move |style| style.bg(hover))
+        .active(move |style| {
+            style.bg(if accent {
+                rgb(palette.accent).opacity(0.8)
+            } else {
+                rgba(palette.hover)
+            })
+        })
+        .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+        .when(accent, |button| button.text_color(rgb(palette.accent_ink)))
+        .when(!icon.is_empty(), |button| button.child(glyph(icon, 14.0)))
+        .child(label)
+}
+
+fn anchored_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    menu: Menu,
+    view: &MediaApp,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let button = ui_button(id, label.clone(), Command::ToggleMenu(menu), true, cx)
+        .px(px(10.0))
+        .gap(px(8.0))
+        .child(label)
+        .child(glyph("\u{e70d}", 11.0));
+    track_menu_anchor(menu_toggle(button, view, menu, cx), view, menu)
+}
+
+pub fn video_tabs(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let palette = view.palette();
+    div()
+        .id("video-tabs")
+        .role(Role::TabList)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .children(
+            [(false, "All videos"), (true, "Video folders")]
+                .into_iter()
+                .map(|(folders, name)| {
+                    ui_button(name, name, Command::VideoFolders(folders), true, cx)
+                        .role(Role::Tab)
+                        .relative()
+                        .aria_selected(folders == view.browser.folders)
+                        .h(px(42.0))
+                        .px(px(10.0))
+                        .text_size(px(16.0))
+                        .child(name)
+                        .when(folders == view.browser.folders, |tab| {
+                            tab.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .w(px(16.0))
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(rgb(palette.accent)),
+                            )
+                        })
+                }),
+        )
+}
+
+fn gradient_art(page: Page) -> Arc<RenderImage> {
+    static IMAGES: OnceLock<[Arc<RenderImage>; 3]> = OnceLock::new();
+    let images = IMAGES.get_or_init(|| {
+        let shapes = [
+            r#"<path d="M67 116V41l55-18v75M67 63l55-18"/><ellipse cx="50" cy="118" rx="17" ry="14"/><ellipse cx="105" cy="100" rx="17" ry="14"/>"#,
+            r#"<rect x="23" y="31" width="114" height="96" rx="12"/><path d="M23 54h114m-86-23v23m30-23v23m30-23v23M71 73l25 15-25 15Z"/>"#,
+            r#"<path d="M33 45h94M41 29h78"/><rect x="25" y="62" width="110" height="69" rx="10"/><path d="M50 84h60M50 103h44"/>"#,
+        ];
+        shapes.map(|shape| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 160 160"><defs><linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ff892d"/><stop offset=".54" stop-color="#cf476f"/><stop offset="1" stop-color="#6b378c"/></linearGradient></defs><g fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">{shape}</g></svg>"##
+            );
+            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+                .expect("built-in library illustration");
+            let mut pixels = resvg::tiny_skia::Pixmap::new(320, 320).expect("library illustration");
+            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+            let mut bytes = pixels.take();
+            for pixel in bytes.chunks_exact_mut(4) {
+                let alpha = u16::from(pixel[3]);
+                if alpha > 0 {
+                    for channel in &mut pixel[..3] {
+                        *channel = (u16::from(*channel) * 255 / alpha).min(255) as u8;
+                    }
+                }
+                pixel.swap(0, 2);
+            }
+            let image = image::RgbaImage::from_raw(320, 320, bytes).expect("320 pixel illustration");
+            Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+        })
+    });
+    images[match page {
+        Page::Music => 0,
+        Page::Videos => 1,
+        _ => 2,
+    }]
+    .clone()
+}
+
+fn empty_library(view: &MediaApp, width: f32, cx: &Context<MediaApp>) -> Div {
+    let (title, detail, label, icon, command) = match view.page {
+        Page::Music => (
+            "We couldn't find any music",
+            "Your music library doesn't contain any music content.",
+            "Add folder",
+            "\u{e8f4}",
+            Command::LibraryFolder(true),
+        ),
+        Page::Videos => (
+            "We couldn't find any videos",
+            "Your video library doesn't contain any video content.",
+            "Add folder",
+            "\u{e8f4}",
+            Command::LibraryFolder(false),
+        ),
+        _ => (
+            "You don't have any playlists",
+            "",
+            "Create a new playlist",
+            "\u{e710}",
+            Command::CreatePlaylist(false),
+        ),
+    };
+    let palette = view.palette();
+    let compact = width < 640.0;
+    div()
+        .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .gap(px(if compact { 16.0 } else { 32.0 }))
+                .when(width < 370.0, |row| row.flex_col())
+                .child(
+                    img(gradient_art(view.page))
+                        .size(px(if compact { 90.0 } else { 150.0 }))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .max_w(px(416.0))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(if compact { 23.0 } else { 28.0 }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .when(!detail.is_empty(), |column| {
+                            column.child(div().text_color(rgb(palette.muted)).child(detail))
+                        })
+                        .child(command_button(
+                            "empty-action",
+                            label,
+                            icon,
+                            command,
+                            true,
+                            palette,
+                            cx,
+                        )),
+                ),
+        )
+}
+
+fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    command: Command,
+    palette: Palette,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    ui_button(id, label, command, true, cx)
+        .role(Role::CheckBox)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .size(px(26.0))
+        .flex_none()
+        .child(
+            div()
+                .size(px(19.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(0x909399))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |box_| {
+                    box_.bg(rgb(palette.accent))
+                        .border_color(rgb(palette.accent))
+                        .text_color(rgb(palette.accent_ink))
+                        .child(glyph("\u{e73e}", 11.0))
+                }),
+        )
+}
+
+fn gallery_tile(
+    view: &MediaApp,
+    index: usize,
+    width: f32,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let item = &view.browser.items(view.page)[index];
+    let title: SharedString = item.name.clone().into();
+    let selected = view.browser.selected.contains(&item.path);
+    let thumbnail = view.thumbnails.get(&item.path).and_then(Clone::clone);
+    let palette = view.palette();
+    let aspect = width * 0.5625;
+    div()
+        .id(("media-tile", index))
+        .relative()
+        .w(px(width))
+        .h(px(aspect + 54.0))
+        .flex_none()
+        .rounded(px(5.0))
+        .when(selected, |tile| tile.bg(rgba(palette.hover)))
+        .child(
+            ui_button(
+                ("play-library-item", index),
+                title.clone(),
+                Command::OpenLibraryItem(index),
+                true,
+                cx,
+            )
+            .h_full()
+            .w_full()
+            .justify_start()
+            .items_start()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(aspect))
+                    .w_full()
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgba(palette.border))
+                    .bg(rgb(palette.chrome))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(thumbnail.is_none(), |image| {
+                        image.child(glyph(
+                            if view.page == Page::Music {
+                                "\u{e940}"
+                            } else {
+                                "\u{e8b2}"
+                            },
+                            34.0,
+                        ))
+                    })
+                    .when_some(thumbnail, |image, data| {
+                        image.child(img(data).size_full().object_fit(gpui::ObjectFit::Cover))
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(5.0))
+                    .px(px(4.0))
+                    .w_full()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.clone()),
+            )
+            .when_some(
+                view.browser.durations.get(&item.path).copied().flatten(),
+                |tile, duration| {
+                    tile.child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.muted))
+                            .child(clock(duration as f64 / 1000.0)),
+                    )
+                },
+            ),
+        )
+        .child(
+            checkbox(
+                ("select-library-item", index),
+                format!("Select {title}"),
+                selected,
+                Command::ToggleSelected(index),
+                palette,
+                cx,
+            )
+            .absolute()
+            .top(px(8.0))
+            .left(px(8.0))
+            .block_mouse_except_scroll()
+            .bg(rgba(0x181818c0)),
+        )
+}
+
+#[derive(Clone, Copy)]
+enum GalleryCard {
+    Folder(usize),
+    Media(usize),
+}
+
+fn folder_tile(view: &MediaApp, index: usize, width: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let folder = &view.browser.data.video_folders[index];
+    let palette = view.palette();
+    let preview_height = width * 0.5625;
+    ui_button(
+        ("video-folder", index),
+        folder.title.clone(),
+        Command::BrowseVideoFolder(index),
+        true,
+        cx,
+    )
+    .w(px(width))
+    .h(px(preview_height + 54.0))
+    .flex_none()
+    .items_start()
+    .justify_start()
+    .flex_col()
+    .child(
+        div()
+            .w_full()
+            .h(px(preview_height))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgba(palette.border))
+            .bg(rgb(palette.chrome))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph("\u{e8b7}", 40.0)),
+    )
+    .child(
+        div()
+            .mt(px(5.0))
+            .px(px(4.0))
+            .w_full()
+            .truncate()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(folder.title.clone()),
+    )
+    .child(
+        div()
+            .px(px(4.0))
+            .text_size(px(12.0))
+            .text_color(rgb(palette.muted))
+            .child(format!(
+                "{} {}",
+                folder.count,
+                if folder.count == 1 { "video" } else { "videos" }
+            )),
+    )
+}
+
+fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
+    let folder_view = view.page == Page::Videos && view.browser.folders;
+    let folders = if folder_view {
+        view.browser.visible_folders(&view.library_query)
+    } else {
+        Vec::new()
+    };
+    if view.browser.items(view.page).is_empty() && view.browser.ready && !folder_view {
+        return empty_library(view, available, cx);
+    }
+    let visible: Vec<usize> = view
+        .browser
+        .items(view.page)
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| view.browser.visible(view.page, item, &view.library_query))
+        .map(|(index, _)| index)
+        .collect();
+    let count = visible.len();
+    let selected = visible
+        .iter()
+        .filter(|&&index| {
+            view.browser
+                .selected
+                .contains(&view.browser.items(view.page)[index].path)
+        })
+        .count();
+    let cards: Vec<_> = folders
+        .into_iter()
+        .map(GalleryCard::Folder)
+        .chain(visible.into_iter().map(GalleryCard::Media))
+        .collect();
+    let card_count = cards.len();
+    let palette = view.palette();
+    let button = |id, name, icon, command, accent| {
+        command_button(id, name, icon, command, accent, palette, cx)
+    };
+    let toolbar = if selected > 0 {
+        div()
+            .id("library-selection")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .min_h(px(48.0))
+            .px(px(12.0))
+            .rounded(px(6.0))
+            .bg(rgba(palette.surface))
+            .child(checkbox(
+                "select-all",
+                "Select all",
+                selected == count,
+                Command::SelectAllVisible,
+                palette,
+                cx,
+            ))
+            .child(if selected == 1 {
+                "1 item selected".to_owned()
+            } else {
+                format!("{selected} items selected")
+            })
+            .child(
+                ui_button(
+                    "clear-selection",
+                    "Clear selection",
+                    Command::ClearSelection,
+                    true,
+                    cx,
+                )
+                .px(px(7.0))
+                .text_color(rgb(palette.accent))
+                .child("Clear"),
+            )
+            .child(div().flex_1())
+            .child(button(
+                "play-selected",
+                "Play",
+                "\u{e768}",
+                Command::PlayLibrary(true),
+                true,
+            ))
+            .child(button(
+                "queue-next",
+                "Play next",
+                "\u{e93f}",
+                Command::QueueSelection(true),
+                false,
+            ))
+            .child(anchored_button(
+                "library-add-to",
+                "Add to",
+                Menu::LibraryAddTo,
+                view,
+                cx,
+            ))
+    } else {
+        div()
+            .id("library-actions")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .when(count > 0, |row| {
+                row.child(button(
+                    "play-all",
+                    "Play all",
+                    "\u{e768}",
+                    Command::PlayLibrary(false),
+                    true,
+                ))
+            })
+            .child(div().flex_1())
+            .when(view.page == Page::Videos && view.browser.folders, |row| {
+                let folder = if let Some(path) = &view.browser.folder {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    "All folders".to_owned()
+                };
+                row.child(anchored_button(
+                    "choose-video-folder",
+                    folder,
+                    Menu::LibraryFolders,
+                    view,
+                    cx,
+                ))
+            })
+            .child(anchored_button(
+                "library-sort",
+                format!("Sort by {}", view.browser.sort.label()),
+                Menu::LibrarySort,
+                view,
+                cx,
+            ))
+    };
+    let tile = available.clamp(
+        128.0,
+        if view.page == Page::Videos {
+            224.0
+        } else {
+            160.0
+        },
+    );
+    let gap = 10.0;
+    let columns = ((available + gap) / (tile + gap)).floor().max(1.0) as usize;
+    let folder = view.browser.folder.as_ref();
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(14.0))
+        .pt(px(16.0))
+        .child(toolbar)
+        .when(folder_view, |body| {
+            body.when_some(folder, |body, path| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w(px(0.0))
+                        .gap(px(6.0))
+                        .pb(px(8.0))
+                        .border_b_1()
+                        .border_color(rgba(palette.border))
+                        .child(
+                            ui_button(
+                                "folder-up",
+                                "Up one folder",
+                                Command::UpVideoFolder,
+                                true,
+                                cx,
+                            )
+                            .w(px(30.0))
+                            .child(system_glyph("\u{e74a}", 14.0)),
+                        )
+                        .child(glyph("\u{e8b7}", 18.0))
+                        .child(div().truncate().child(path.to_string_lossy().into_owned())),
+                )
+            })
+        })
+        .when(card_count > 0, |body| {
+            body.child(
+                uniform_list(
+                    if view.page == Page::Music {
+                        "music-gallery"
+                    } else {
+                        "video-gallery"
+                    },
+                    card_count.div_ceil(columns),
+                    cx.processor(move |view, range: Range<usize>, _, cx| {
+                        let start = (range.start * columns).min(card_count);
+                        let end = (range.end * columns).min(card_count);
+                        let request = cards[start..end]
+                            .iter()
+                            .filter_map(|card| match *card {
+                                GalleryCard::Media(index) => view
+                                    .browser
+                                    .items(view.page)
+                                    .get(index)
+                                    .map(|item| item.path.clone()),
+                                GalleryCard::Folder(_) => None,
+                            })
+                            .collect::<Vec<_>>();
+                        view.queue_durations(request, cx);
+                        range
+                            .map(|row| {
+                                let first = row * columns;
+                                div()
+                                    .flex()
+                                    .gap(px(gap))
+                                    .h(px(tile * 0.5625 + 64.0))
+                                    .children(
+                                        cards[first..(first + columns).min(card_count)].iter().map(
+                                            |card| match *card {
+                                                GalleryCard::Media(index) => {
+                                                    gallery_tile(view, index, tile, cx)
+                                                }
+                                                GalleryCard::Folder(index) => {
+                                                    folder_tile(view, index, tile, cx)
+                                                }
+                                            },
+                                        ),
+                                    )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h(px(0.0)),
+            )
+        })
+        .when(card_count == 0, |body| {
+            body.child(div().flex_1().text_color(rgb(palette.muted)).child(
+                if view.browser.scanning {
+                    "Refreshing library…"
+                } else if view.library_query.is_empty() {
+                    "No media in this folder"
+                } else {
+                    "No matching media"
+                },
+            ))
+        })
+}
+
+fn list_row(
+    view: &MediaApp,
+    id: (&'static str, usize),
+    path: &Path,
+    command: Command,
+    selected: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let title = media_title(path);
+    let palette = view.palette();
+    ui_button(id, title.clone(), command, true, cx)
+        .w_full()
+        .h(px(48.0))
+        .justify_start()
+        .px(px(12.0))
+        .gap(px(12.0))
+        .when(selected, |row| row.bg(rgba(palette.hover)))
+        .child(glyph(
+            if id.0 == "playlist" {
+                "\u{ed3b}"
+            } else {
+                "\u{e768}"
+            },
+            16.0,
+        ))
+        .child(div().min_w(px(0.0)).truncate().child(title))
+}
+
+fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
+    let palette = view.palette();
+    let indices: Vec<usize> = view
+        .queue
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            media_title(item)
+                .to_lowercase()
+                .contains(&view.library_query)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    div()
+        .pt(px(20.0))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(12.0))
+        .when(!view.queue.is_empty(), |column| {
+            column.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(command_button(
+                        "save-queue",
+                        "Save as playlist",
+                        "\u{ed3b}",
+                        Command::CreatePlaylist(true),
+                        false,
+                        palette,
+                        cx,
+                    ))
+                    .child(command_button(
+                        "clear-queue",
+                        "Clear queue",
+                        "\u{e74d}",
+                        Command::ClearQueue,
+                        false,
+                        palette,
+                        cx,
+                    )),
+            )
+        })
+        .child(
+            uniform_list(
+                "play-queue-list",
+                indices.len(),
+                cx.processor(move |view, range: Range<usize>, _, cx| {
+                    range
+                        .map(|row| {
+                            let index = indices[row];
+                            let path = view.queue[index].as_path();
+                            let title = media_title(path);
+                            ui_button(
+                                ("queue-item", index),
+                                title.clone(),
+                                Command::PlayQueueItem(index),
+                                true,
+                                cx,
+                            )
+                            .w_full()
+                            .h(px(48.0))
+                            .justify_start()
+                            .px(px(12.0))
+                            .gap(px(10.0))
+                            .when(view.current.as_deref() == Some(path), |row| {
+                                row.bg(rgba(view.palette().surface))
+                            })
+                            .child(glyph("\u{e768}", 14.0))
+                            .child(div().truncate().child(title))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h(px(0.0)),
+        )
+}
+
+fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
+    if view.browser.data.playlists.is_empty() {
+        return empty_library(view, available, cx);
+    }
+    let palette = view.palette();
+    let indices: Vec<usize> = view
+        .browser
+        .data
+        .playlists
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            media_title(item)
+                .to_lowercase()
+                .contains(&view.library_query)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    div()
+        .pt(px(20.0))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(command_button(
+                    "new-playlist",
+                    "New playlist",
+                    "\u{e710}",
+                    Command::CreatePlaylist(false),
+                    true,
+                    palette,
+                    cx,
+                ))
+                .when(view.browser.selected_playlist.is_some(), |bar| {
+                    bar.child(command_button(
+                        "play-playlist",
+                        "Play playlist",
+                        "\u{e768}",
+                        Command::PlaySelectedPlaylist,
+                        false,
+                        palette,
+                        cx,
+                    ))
+                    .child(command_button(
+                        "add-playlist-files",
+                        "Add files",
+                        "\u{e710}",
+                        Command::AddPlaylistFiles,
+                        false,
+                        palette,
+                        cx,
+                    ))
+                }),
+        )
+        .child(
+            uniform_list(
+                "playlist-list",
+                indices.len(),
+                cx.processor(move |view, range: Range<usize>, _, cx| {
+                    range
+                        .map(|row| {
+                            let index = indices[row];
+                            let path = &view.browser.data.playlists[index];
+                            list_row(
+                                view,
+                                ("playlist", index),
+                                path,
+                                Command::SelectPlaylist(index),
+                                view.browser.selected_playlist.as_ref() == Some(path),
+                                cx,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h(px(0.0)),
+        )
+}
+
+fn settings_group(title: &'static str) -> Div {
+    div().w_full().flex().flex_col().gap(px(4.0)).child(
+        div()
+            .mb(px(3.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title),
+    )
+}
+
+fn settings_card(
+    view: &MediaApp,
+    id: &'static str,
+    title: &'static str,
+    icon: &'static str,
+    section: Option<SettingsSection>,
+    summary: impl Into<SharedString>,
+    cx: &Context<MediaApp>,
+) -> Div {
+    let summary = summary.into();
+    let palette = view.palette();
+    let symbol = if section == Some(SettingsSection::Theme) {
+        system_glyph(icon, 20.0)
+    } else {
+        glyph(icon, 20.0)
+    };
+    let header = div()
+        .min_h(px(68.0))
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .gap(px(14.0))
+        .flex()
+        .items_center()
+        .child(symbol)
+        .child(div().flex_1().child(title));
+    div()
+        .rounded(px(5.0))
+        .bg(rgba(palette.surface))
+        .flex()
+        .flex_col()
+        .child(header.when_some(section, |header, section| {
+            let expanded = view.browser.settings.contains(&section);
+            let header = match section {
+                SettingsSection::Music | SettingsSection::Video => {
+                    let music = section == SettingsSection::Music;
+                    header.child(
+                        command_button(
+                            (id, 0usize),
+                            "Add folder",
+                            "\u{e8f4}",
+                            Command::LibraryFolder(music),
+                            false,
+                            palette,
+                            cx,
+                        )
+                        .aria_label(if music {
+                            "Add music folder"
+                        } else {
+                            "Add video folder"
+                        }),
+                    )
+                }
+                SettingsSection::Refresh => header.child(command_button(
+                    "refresh-library",
+                    if view.browser.scanning {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    },
+                    "",
+                    Command::RefreshLibraries,
+                    false,
+                    palette,
+                    cx,
+                )),
+                _ => header,
+            };
+            let trigger = ui_button(id, title, Command::SettingsSection(section), true, cx)
+                .aria_expanded(expanded)
+                .gap(px(12.0))
+                .px(px(8.0))
+                .child(summary)
+                .child(system_glyph(
+                    if expanded { "\u{e70e}" } else { "\u{e70d}" },
+                    12.0,
+                ));
+            header.child([true, false].into_iter().fold(trigger, |trigger, expand| {
+                let view = cx.weak_entity();
+                let action = if expand {
+                    AccessibleAction::Expand
+                } else {
+                    AccessibleAction::Collapse
+                };
+                trigger.on_a11y_action(action, move |_, window, cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        if view.browser.settings.contains(&section) != expand {
+                            view.command(Command::SettingsSection(section), window, cx);
+                        }
+                    });
+                })
+            }))
+        }))
+}
+
+fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
+    let palette = view.palette();
+    let library_rows = [
+        (
+            true,
+            "music-paths",
+            "Music library locations",
+            SettingsSection::Music,
+        ),
+        (
+            false,
+            "video-paths",
+            "Video library locations",
+            SettingsSection::Video,
+        ),
+    ]
+    .into_iter()
+    .map(|(audio, id, title, section)| {
+        let folders = &view.browser.data.locations[usize::from(!audio)];
+        let expanded = view.browser.settings.contains(&section);
+        settings_card(
+            view,
+            id,
+            title,
+            "\u{e8b7}",
+            Some(section),
+            format!("{} folders", folders.len()),
+            cx,
+        )
+        .when(expanded, |card| {
+            card.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgba(palette.border))
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .items_start()
+                    .children(folders.iter().enumerate().map(|(index, folder)| {
+                        let label = folder.to_string_lossy().into_owned();
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                ui_button(
+                                    (id, index),
+                                    format!("Remove {label}"),
+                                    Command::RemoveLibraryFolder(audio, index),
+                                    true,
+                                    cx,
+                                )
+                                .px(px(8.0))
+                                .child("Remove"),
+                            )
+                    }))
+                    .when(folders.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .text_color(rgb(palette.muted))
+                                .child("No folders added"),
+                        )
+                    }),
+            )
+        })
+    });
+    settings_group("Libraries").children(library_rows).child(
+        settings_card(
+            view,
+            "refresh-libraries-details",
+            "Refresh libraries",
+            "\u{e90f}",
+            Some(SettingsSection::Refresh),
+            "",
+            cx,
+        )
+        .when(
+            view.browser.settings.contains(&SettingsSection::Refresh),
+            |card| {
+                card.child(
+                    div()
+                        .p(px(14.0))
+                        .text_color(rgb(palette.muted))
+                        .child("Scan your saved music and video folders for changes."),
+                )
+            },
+        ),
+    )
+}
+
+fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let palette = view.palette();
+    let accent = if view.appearance.system_accent {
+        "System accent"
+    } else {
+        "Zest"
+    };
+    let preference = |id, label, selected, command| {
+        ui_button(id, label, command, true, cx)
+            .role(Role::RadioButton)
+            .aria_toggled(if selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .justify_start()
+            .px(px(10.0))
+            .gap(px(10.0))
+            .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+            .child(
+                div()
+                    .size(px(18.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |ring| {
+                        ring.child(div().size(px(8.0)).rounded_full().bg(rgb(palette.accent)))
+                    }),
+            )
+            .child(label)
+    };
+    div()
+        .id("settings-scroll")
+        .pt(px(30.0))
+        .pb(px(20.0))
+        .min_h(px(0.0))
+        .flex_1()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(28.0))
+        .child(settings_libraries(view, cx))
+        .child(
+            settings_group("Personalization")
+                .child(
+                    settings_card(
+                        view,
+                        "app-theme",
+                        "App theme",
+                        "\u{e771}",
+                        Some(SettingsSection::Theme),
+                        view.appearance.theme.label(),
+                        cx,
+                    )
+                    .when(
+                        view.browser.settings.contains(&SettingsSection::Theme),
+                        |card| {
+                            card.child(div().p(px(10.0)).flex().flex_col().children(
+                                Theme::ALL.into_iter().map(|theme| {
+                                    preference(
+                                        theme.label(),
+                                        theme.label(),
+                                        theme == view.appearance.theme,
+                                        Command::Theme(theme),
+                                    )
+                                }),
+                            ))
+                        },
+                    ),
+                )
+                .child(
+                    settings_card(
+                        view,
+                        "accent-color",
+                        "Accent color",
+                        "\u{e790}",
+                        Some(SettingsSection::Accent),
+                        accent,
+                        cx,
+                    )
+                    .when(
+                        view.browser.settings.contains(&SettingsSection::Accent),
+                        |card| {
+                            card.child(
+                                div()
+                                    .p(px(10.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(preference(
+                                        "accent-zest",
+                                        "Zest",
+                                        !view.appearance.system_accent,
+                                        Command::Accent(false),
+                                    ))
+                                    .child(preference(
+                                        "accent-system",
+                                        "System accent",
+                                        view.appearance.system_accent,
+                                        Command::Accent(true),
+                                    )),
+                            )
+                        },
+                    ),
+                ),
+        )
+        .child(
+            settings_group("Privacy").child(
+                div()
+                    .min_h(px(68.0))
+                    .rounded(px(5.0))
+                    .bg(rgba(palette.surface))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(glyph("\u{e80f}", 20.0))
+                    .child(
+                        div().flex_1().child("Remember recent media").child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.muted))
+                                .child("Store a list of recently opened media items."),
+                        ),
+                    )
+                    .child(
+                        ui_button(
+                            "remember-recent",
+                            "Remember recent media",
+                            Command::RememberRecent,
+                            true,
+                            cx,
+                        )
+                        .role(Role::Switch)
+                        .aria_toggled(if view.browser.remember {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .child(if view.browser.remember {
+                            "Enabled"
+                        } else {
+                            "Off"
+                        })
+                        .child(
+                            div()
+                                .rounded_full()
+                                .w(px(39.0))
+                                .h(px(19.0))
+                                .px(px(3.0))
+                                .border_1()
+                                .border_color(rgb(if view.browser.remember {
+                                    palette.accent
+                                } else {
+                                    palette.muted
+                                }))
+                                .flex()
+                                .items_center()
+                                .when(view.browser.remember, |toggle| {
+                                    toggle.justify_end().bg(rgb(palette.accent))
+                                })
+                                .child(div().size(px(12.0)).rounded_full().bg(rgb(
+                                    if view.browser.remember {
+                                        palette.accent_ink
+                                    } else {
+                                        palette.muted
+                                    },
+                                ))),
+                        ),
+                    ),
+            ),
+        )
+        .child(
+            settings_group("Playback").child(
+                div()
+                    .min_h(px(68.0))
+                    .rounded(px(5.0))
+                    .bg(rgba(palette.surface))
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(glyph("\u{e768}", 20.0))
+                    .child(div().flex_1().child("Playback engine"))
+                    .child(anchored_button(
+                        "engine",
+                        view.engine.label(),
+                        Menu::Engine,
+                        view,
+                        cx,
+                    )),
+            ),
+        )
+        .child(
+            settings_group("About").child(
+                settings_card(
+                    view,
+                    "about-player",
+                    "Media Player",
+                    "\u{e946}",
+                    Some(SettingsSection::About),
+                    env!("CARGO_PKG_VERSION"),
+                    cx,
+                )
+                .when(
+                    view.browser.settings.contains(&SettingsSection::About),
+                    |card| {
+                        card.child(
+                            div()
+                                .px(px(16.0))
+                                .pb(px(14.0))
+                                .text_color(rgb(palette.muted))
+                                .child("Media Player Project"),
+                        )
+                    },
+                ),
+            ),
+        )
+}
+
+pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .children(match view.page {
+            Page::Music | Page::Videos => Some(gallery(view, available, cx).into_any_element()),
+            Page::Queue => Some(queue(view, cx).into_any_element()),
+            Page::Playlists => Some(playlists(view, available, cx).into_any_element()),
+            Page::Settings => Some(
+                settings(view, cx)
+                    .with_animation(
+                        ("settings-entrance", view.page_animation),
+                        Animation::new(Duration::from_millis(250))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                        |body, t| body.relative().top(px(50.0 * (1.0 - t))).opacity(t),
+                    )
+                    .into_any_element(),
+            ),
+            Page::Home => None,
+        })
+}

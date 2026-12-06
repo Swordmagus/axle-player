@@ -21,6 +21,9 @@ inline std::optional<SnapshotLayout> snapshotLayout(BITMAPINFOHEADER const& head
 
 // Experimental local-file backend. All graph COM interfaces live on one worker.
 std::unique_ptr<Backend> makeDirectShow(const std::filesystem::path &runtime);
+std::wstring directShowSubtitleAt(const Backend& backend, double seconds);
+namespace bitmap_subtitles { struct Picture; }
+std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend&, double seconds);
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
 // Fault injection exists only in explicitly instrumented test builds.
 void directShowTestHold(Backend &backend, DWORD milliseconds);

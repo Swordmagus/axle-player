@@ -1,0 +1,2282 @@
+#![windows_subsystem = "windows"]
+
+mod appearance;
+mod browser;
+mod controls;
+mod library;
+mod library_ui;
+mod playback;
+mod search;
+
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use appearance::{Appearance, Palette, Theme};
+use browser::{Browser, SettingsSection};
+use gpui::{
+    Application, Bounds, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels,
+    PromptLevel, Render, RenderImage, ScrollHandle, SharedString, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, prelude::*, px, size,
+};
+use gpui_windows::{VideoPlane, VideoScene, VideoViewport, WindowsPlatform, set_video_scene};
+use library::{Sort, Source};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use playback::{
+    Action, CaptionPicture, ChromeFrame, DiscAction, Engine, EqualizerConfig, LoopAction,
+    LoopMarkers, Navigation, NavigationKind, PlaybackState, Player, Track, TransportLayout,
+};
+
+const ICON_FAMILY: &str = "Media Player Fluent Icons";
+const TITLE_HEIGHT: f32 = 32.0;
+
+#[derive(Clone)]
+struct Options {
+    assets: PathBuf,
+    runtime: PathBuf,
+    worker: PathBuf,
+    clip: Option<PathBuf>,
+    disc: bool,
+    engine: Engine,
+    engines: Vec<Engine>,
+    trace: Option<PathBuf>,
+    profile: Option<PathBuf>,
+    smoke_report: Option<PathBuf>,
+    test_window_title: Option<SharedString>,
+}
+
+impl Options {
+    fn read() -> Result<Self> {
+        let exe = env::current_exe()?;
+        let bin = exe
+            .parent()
+            .context("Could not find the player directory")?;
+        let runtime = bin
+            .ancestors()
+            .nth(2)
+            .context("Could not find the runtime directory")?;
+        let mut options = Self {
+            assets: bin.join("reference-assets"),
+            runtime: runtime.to_path_buf(),
+            worker: bin.join("MediaPlayer.VlcWorker.exe"),
+            clip: None,
+            disc: false,
+            engine: Engine::Vlc,
+            engines: Vec::new(),
+            trace: None,
+            profile: None,
+            smoke_report: None,
+            test_window_title: None,
+        };
+        let mut requested_engine = None;
+        let mut chrome_smoke = false;
+        let mut args = env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            let mut value = || {
+                args.next()
+                    .with_context(|| format!("Missing value for {}", arg.to_string_lossy()))
+            };
+            match arg.to_str() {
+                Some("--open" | "--dvd") => {
+                    options.clip = Some(value()?.into());
+                    options.disc = arg == "--dvd";
+                }
+                Some("--runtime-root") => options.runtime = value()?.into(),
+                Some("--reference-assets") => options.assets = value()?.into(),
+                Some("--worker") => options.worker = value()?.into(),
+                Some("--trace") => options.trace = Some(value()?.into()),
+                Some("--profile-root") => options.profile = Some(value()?.into()),
+                Some("--test-window-title") => {
+                    options.test_window_title =
+                        Some(value()?.to_string_lossy().into_owned().into());
+                }
+                Some("--ui-chrome-smoke") => chrome_smoke = true,
+                Some("--smoke-report") => options.smoke_report = Some(value()?.into()),
+                Some("--backend") => {
+                    requested_engine = Some(match value()?.to_str() {
+                        Some("vlc") => Engine::Vlc,
+                        Some("mpc") => Engine::Mpc,
+                        Some("mpc-native") => Engine::MpcNative,
+                        _ => bail!("Choose vlc, mpc or mpc-native"),
+                    });
+                }
+                _ => bail!("Unknown option {}", arg.to_string_lossy()),
+            }
+        }
+        ensure!(
+            options.assets.join("MediaPlayerAppList.png").is_file(),
+            "The original app icon is missing"
+        );
+        ensure!(
+            chrome_smoke == options.smoke_report.is_some(),
+            "Supply --ui-chrome-smoke together with --smoke-report"
+        );
+        if options.trace.is_none() && options.profile.is_none() {
+            options.profile = env::var_os("LOCALAPPDATA")
+                .map(|root| PathBuf::from(root).join("MediaPlayer.GPUI"));
+        }
+        options.engines = Engine::ALL
+            .into_iter()
+            .filter(|engine| engine.available(&options.runtime, &options.worker))
+            .collect();
+        options.engine = if let Some(engine) = requested_engine {
+            ensure!(
+                options.engines.contains(&engine),
+                "{} is unavailable in this package",
+                engine.label()
+            );
+            engine
+        } else {
+            *options
+                .engines
+                .first()
+                .context("No playback engine was found")?
+        };
+        Ok(options)
+    }
+
+    fn record(&self, message: &str) {
+        let Some(path) = &self.trace else { return };
+        if let Ok(mut output) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(output, "{message}");
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let options = Arc::new(Options::read()?);
+    let font = fs::read(options.assets.join("MediaPlayerIcons.ttf"))
+        .context("Could not read the original Media Player icon font")?;
+    let platform = Rc::new(WindowsPlatform::new(false)?);
+    Application::with_platform(platform).run(move |cx| {
+        cx.set_reduce_motion(Appearance::reduce_motion());
+        let launch = (|| -> Result<()> {
+            cx.text_system().add_fonts(vec![Cow::Owned(font)])?;
+            let bounds = Bounds::centered(None, size(px(1384.0), px(892.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(
+                            options
+                                .test_window_title
+                                .clone()
+                                .unwrap_or_else(|| "Media Player".into()),
+                        ),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_min_size: Some(size(px(390.0), px(116.0))),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| MediaApp::new(options.clone(), window, cx)),
+            )?;
+            cx.activate(true);
+            Ok(())
+        })();
+        if let Err(error) = launch {
+            options.record(&format!("startup-error {error:#}"));
+            let _ = write_startup_error(&error);
+            cx.quit();
+        }
+    });
+    Ok(())
+}
+
+fn write_startup_error(error: &anyhow::Error) -> Result<()> {
+    let exe = env::current_exe()?;
+    fs::write(exe.with_extension("error.log"), format!("{error:#}\n"))?;
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        let _ = write_startup_error(&error);
+        std::process::exit(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Home,
+    Music,
+    Videos,
+    Queue,
+    Playlists,
+    Settings,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Music => "Music library",
+            Self::Videos => "Video library",
+            Self::Queue => "Play queue",
+            Self::Playlists => "Playlists",
+            Self::Settings => "Settings",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Music => "Music",
+            Self::Videos => "Video",
+            _ => self.title(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Menu {
+    Media,
+    Playback,
+    Audio,
+    Video,
+    Subtitle,
+    View,
+    Open,
+    Overflow,
+    TitleOverflow,
+    Volume,
+    Languages,
+    Speed,
+    Engine,
+    AudioTracks,
+    SubtitleTracks,
+    SubtitleTiming,
+    AudioTiming,
+    Recent,
+    Bookmarks,
+    AbRepeat,
+    Advanced,
+    VideoTracks,
+    DiscTitles,
+    Chapters,
+    Disc,
+    LibrarySort,
+    LibraryFolders,
+    LibraryAddTo,
+}
+
+impl Menu {
+    fn in_titlebar(self) -> bool {
+        matches!(
+            self,
+            Self::Media | Self::Playback | Self::Audio | Self::Video | Self::Subtitle | Self::View
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MenuParent {
+    menu: Menu,
+    row: usize,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Files,
+    Folder,
+    Subtitle,
+    Dvd,
+    LibraryMusic,
+    LibraryVideo,
+    PlaylistFiles,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Repeat {
+    #[default]
+    Off,
+    One,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Network,
+    Time,
+    Playlist,
+}
+
+struct Entry {
+    kind: EntryKind,
+    generation: u64,
+    text: String,
+    caret: usize,
+    selected: bool,
+    error: bool,
+}
+
+struct EqualizerPanel {
+    generation: u64,
+    settings: EqualizerConfig,
+    advanced: bool,
+    linked: bool,
+    preset_open: bool,
+    drag_lane: Option<usize>,
+    pending: bool,
+    error: bool,
+}
+
+impl EqualizerPanel {
+    fn band_limit(&self) -> i32 {
+        if self.advanced || self.settings.bands.iter().any(|gain| gain.abs() > 12) {
+            20
+        } else {
+            12
+        }
+    }
+
+    fn set_gain(&mut self, lane: usize, gain: i32) {
+        if lane == 0 {
+            self.settings.preamp = gain.clamp(-20, 20);
+            return;
+        }
+        let limit = self.band_limit();
+        let bands = &mut self.settings.bands;
+        let band = lane - 1;
+        let gain = gain.clamp(-limit, limit);
+        let delta = gain - bands[band];
+        bands[band] = gain;
+        if self.linked && delta != 0 {
+            let offset = (delta as f32 * 0.5).round() as i32;
+            for neighbor in [band.checked_sub(1), Some(band + 1)].into_iter().flatten() {
+                if let Some(value) = bands.get_mut(neighbor) {
+                    *value = (*value + offset).clamp(-limit, limit);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FullscreenProbe {
+    original: Option<gpui::Size<Pixels>>,
+    next: Option<Instant>,
+    toggles: usize,
+    observations: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    ToggleMenu(Menu),
+    Submenu(Menu),
+    MenuItem(Menu, usize),
+    BackMenu,
+    OpenFiles,
+    OpenFolder,
+    OpenDvd,
+    OpenNetwork,
+    OpenRecent(usize),
+    SavePlaylist,
+    GoTo,
+    SubmitEntry,
+    CancelEntry,
+    SubtitleFile,
+    SaveSnapshot,
+    Properties,
+    PlayPause,
+    Native(Action, f64),
+    VolumeDelta(i32),
+    Previous,
+    Next,
+    Shuffle,
+    Repeat,
+    Page(Page),
+    TogglePlaying,
+    Fullscreen,
+    Mini,
+    Engine(Engine),
+    Navigate(NavigationKind, i32),
+    TimingDelay(Action, i32),
+    Loop(LoopAction),
+    AddBookmark,
+    SeekBookmark(f64),
+    ClearBookmarks,
+    ToggleSidebar,
+    Search,
+    ClearSearch,
+    Theme(Theme),
+    Accent(bool),
+    SettingsSection(SettingsSection),
+    RefreshLibraries,
+    RememberRecent,
+    LibraryFolder(bool),
+    RemoveLibraryFolder(bool, usize),
+    LibrarySort(Sort),
+    VideoFolders(bool),
+    ShowFolder(Option<usize>),
+    BrowseVideoFolder(usize),
+    UpVideoFolder,
+    ToggleSelected(usize),
+    SelectAllVisible,
+    ClearSelection,
+    PlayLibrary(bool),
+    QueueSelection(bool),
+    AddSelectionToPlaylist(usize),
+    ClearQueue,
+    PlayQueueItem(usize),
+    CreatePlaylist(bool),
+    SelectPlaylist(usize),
+    AddPlaylistFiles,
+    PlaySelectedPlaylist,
+    OpenLibraryItem(usize),
+    Equalizer,
+    EqToggle,
+    EqGain(usize, i32),
+    EqLink,
+    EqAdvanced,
+    EqPreset,
+    EqReset,
+    EqApply,
+    EqClose,
+    Pin,
+    Close,
+}
+
+struct MediaApp {
+    options: Arc<Options>,
+    player: Option<Player>,
+    hwnd: usize,
+    state: PlaybackState,
+    error: Option<SharedString>,
+    engine: Engine,
+    current: Option<PathBuf>,
+    disc: bool,
+    title: SharedString,
+    recent: Vec<PathBuf>,
+    appearance: Appearance,
+    browser: Browser,
+    page_animation: u64,
+    thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    active_thumbnails: usize,
+    queue: Vec<PathBuf>,
+    focus: FocusHandle,
+    title_focus: FocusHandle,
+    transport_focus: FocusHandle,
+    menu: Option<Menu>,
+    menu_parents: Vec<MenuParent>,
+    menu_index: Option<usize>,
+    menu_generation: u64,
+    menu_focus: FocusHandle,
+    menu_return_focus: Option<FocusHandle>,
+    menu_anchors: Rc<RefCell<HashMap<Menu, (gpui::Size<Pixels>, Bounds<Pixels>)>>>,
+    menu_scrolls: RefCell<HashMap<Menu, ScrollHandle>>,
+    open_request: u64,
+    picker_open: bool,
+    menu_tracks: Vec<(bool, Track)>,
+    rendered_subtitle: SharedString,
+    bitmap_subtitle: Option<CaptionPicture>,
+    subtitle_delay: i32,
+    audio_delay: i32,
+    pinned: bool,
+    volume_drag: bool,
+    loop_markers: LoopMarkers,
+    bookmarks: std::collections::HashMap<PathBuf, Vec<f64>>,
+    entry: Option<Entry>,
+    entry_focus: FocusHandle,
+    equalizer: Option<EqualizerPanel>,
+    equalizer_focus: FocusHandle,
+    confirmed_equalizer: Option<(u64, EqualizerConfig)>,
+    library_query: String,
+    search_edit: search::SearchEdit,
+    search_focus: FocusHandle,
+    navigation: Option<Navigation>,
+    next_navigation: Instant,
+    page: Page,
+    now_playing: bool,
+    compact: bool,
+    compact_restore: Option<gpui::Size<Pixels>>,
+    shuffle: bool,
+    repeat: Repeat,
+    sidebar_open: bool,
+    closing: bool,
+    play_hovered: bool,
+    play_pressed: bool,
+    scrub_position: Option<f64>,
+    chrome: ChromeFrame,
+    chrome_activity: bool,
+    chrome_keyboard: bool,
+    chrome_geometry: Option<(gpui::Size<Pixels>, bool)>,
+    chrome_protected_until: Instant,
+    fullscreen_probe: Option<FullscreenProbe>,
+}
+
+impl MediaApp {
+    fn new(options: Arc<Options>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hwnd = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize,
+            _ => 0,
+        };
+        let player = Player::new(hwnd, &options.runtime, &options.worker);
+        if let (Ok(player), Some(path)) = (&player, &options.trace) {
+            player.trace(path);
+        }
+        let error = player
+            .as_ref()
+            .err()
+            .map(|error| SharedString::from(error.to_string()));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        cx.observe_window_appearance(window, |view, window, cx| {
+            view.appearance.update_system(window.appearance());
+            cx.notify();
+        })
+        .detach();
+        let entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            entity
+                .update(cx, |view, cx| view.request_close(cx))
+                .unwrap_or(true)
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                let delay = view.update_in(cx, |view, window, cx| view.tick(window, cx));
+                let Ok(delay) = delay else { break };
+                cx.background_executor().timer(delay).await;
+            }
+        })
+        .detach();
+        let recent = options
+            .profile
+            .as_ref()
+            .map_or_else(Vec::new, |root| Player::recent_media(root, None));
+        let appearance = Appearance::read(options.profile.as_deref(), window.appearance());
+        let mut browser = Browser::default();
+        browser.ready = options.profile.is_none();
+        browser.remember = options
+            .profile
+            .as_deref()
+            .and_then(|root| library::remember_recent(root, None))
+            .unwrap_or(true);
+        let queue = options
+            .profile
+            .as_deref()
+            .and_then(|root| library::list(root, Source::Queue))
+            .unwrap_or_default();
+        let fullscreen_probe = options
+            .smoke_report
+            .as_ref()
+            .map(|_| FullscreenProbe::default());
+        let mut view = Self {
+            engine: options.engine,
+            options,
+            player: player.ok(),
+            hwnd,
+            state: PlaybackState::default(),
+            error,
+            current: None,
+            disc: false,
+            title: "".into(),
+            recent,
+            appearance,
+            browser,
+            page_animation: 0,
+            thumbnails: HashMap::new(),
+            active_thumbnails: 0,
+            queue,
+            focus,
+            title_focus: cx.focus_handle(),
+            transport_focus: cx.focus_handle(),
+            menu: None,
+            menu_parents: Vec::new(),
+            menu_index: None,
+            menu_generation: 0,
+            menu_focus: cx.focus_handle(),
+            menu_return_focus: None,
+            menu_anchors: Rc::default(),
+            menu_scrolls: RefCell::default(),
+            open_request: 0,
+            picker_open: false,
+            menu_tracks: Vec::new(),
+            rendered_subtitle: "".into(),
+            bitmap_subtitle: None,
+            subtitle_delay: 0,
+            audio_delay: 0,
+            pinned: false,
+            volume_drag: false,
+            loop_markers: LoopMarkers::default(),
+            bookmarks: Default::default(),
+            entry: None,
+            entry_focus: cx.focus_handle(),
+            equalizer: None,
+            equalizer_focus: cx.focus_handle(),
+            confirmed_equalizer: None,
+            library_query: String::new(),
+            search_edit: search::SearchEdit::default(),
+            search_focus: cx.focus_handle(),
+            navigation: None,
+            next_navigation: Instant::now(),
+            page: Page::Home,
+            now_playing: false,
+            compact: false,
+            compact_restore: None,
+            shuffle: false,
+            repeat: Repeat::Off,
+            sidebar_open: false,
+            closing: false,
+            play_hovered: false,
+            play_pressed: false,
+            scrub_position: None,
+            chrome: ChromeFrame::default(),
+            chrome_activity: false,
+            chrome_keyboard: false,
+            chrome_geometry: None,
+            chrome_protected_until: Instant::now(),
+            fullscreen_probe,
+        };
+        view.options
+            .record(&format!("window {} hwnd {hwnd:x}", std::process::id()));
+        view.refresh_libraries(cx);
+        if let Some(path) = view.options.clip.clone() {
+            if view.options.disc {
+                view.open_source(path, true, cx);
+            } else {
+                view.open(vec![path], cx);
+            }
+        }
+        view.queue_thumbnails(cx);
+        view
+    }
+
+    fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(player) = &self.player else {
+            return true;
+        };
+        if self.state.retired() && self.current.is_none() {
+            return true;
+        }
+        if !self.closing {
+            self.closing = true;
+            self.menu = None;
+            set_video_scene(self.hwnd, None);
+            player.request_shutdown();
+            cx.notify();
+        }
+        false
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        let Some(player) = &self.player else {
+            return Duration::from_millis(250);
+        };
+        if let Some(state) = player.poll() {
+            if self.closing && state.retired() {
+                window.remove_window();
+                return Duration::from_millis(250);
+            }
+            let ended = state.ended();
+            let should_advance = ended && (!self.state.ended() || self.loop_markers.active());
+            if self.state != state {
+                let show_progress = !self.now_playing
+                    || self.chrome.opacity > 0.0
+                    || self.state.playing() != state.playing()
+                    || self.state.extent != state.extent
+                    || self.state.surface_generation != state.surface_generation
+                    || state.error().is_some();
+                if self.state.generation != state.generation {
+                    self.navigation = None;
+                    self.next_navigation = Instant::now();
+                }
+                if self.state.extent == 0 && state.extent != 0 {
+                    self.options.record(&format!(
+                        "video-ready {} {}",
+                        self.engine.id(),
+                        state.extent
+                    ));
+                }
+                if let Some(error) = state.error() {
+                    self.error = Some(error.into());
+                }
+                self.state = state;
+                if show_progress {
+                    cx.notify();
+                }
+            }
+            if (self.disc || self.menu.is_some_and(Self::navigation_menu))
+                && Instant::now() >= self.next_navigation
+            {
+                self.next_navigation = Instant::now() + Duration::from_millis(250);
+                let navigation = player.navigation();
+                if navigation != self.navigation {
+                    self.navigation = navigation;
+                    cx.notify();
+                }
+            }
+            if self.engine == Engine::MpcNative {
+                let current = player.subtitle();
+                if current != self.rendered_subtitle {
+                    self.rendered_subtitle = current;
+                    cx.notify();
+                }
+                let serial = self
+                    .bitmap_subtitle
+                    .as_ref()
+                    .map_or(0, |picture| picture.serial);
+                if let Some(updated) = player.bitmap_subtitle(serial) {
+                    self.bitmap_subtitle = updated;
+                    cx.notify();
+                }
+            }
+            if self.loop_markers.has_start() && self.scrub_position.is_none() {
+                let old = self.loop_markers;
+                if !player.loop_action(LoopAction::Poll, &mut self.loop_markers) {
+                    self.loop_markers = LoopMarkers::default();
+                }
+                if self.loop_markers != old {
+                    cx.notify();
+                }
+            }
+            if let Some(editor) = self.equalizer.as_mut()
+                && editor.pending
+                && let Some(applied) = player.equalizer_result(editor.generation)
+            {
+                if applied {
+                    self.confirmed_equalizer = Some((editor.generation, editor.settings));
+                    self.equalizer = None;
+                    window.focus(&self.focus, cx);
+                } else {
+                    editor.pending = false;
+                    editor.error = true;
+                }
+                cx.notify();
+            }
+            if should_advance && !self.loop_markers.active() {
+                if self.repeat == Repeat::One {
+                    self.restart(cx);
+                } else {
+                    self.select_adjacent(1, self.repeat == Repeat::All, cx);
+                }
+            }
+        }
+        self.advance_fullscreen_probe(window, cx);
+        let layout = self.transport_layout(window);
+        if self.update_chrome(window, &layout, cx) {
+            cx.notify();
+        }
+        let interval = if self.chrome.animating() {
+            12
+        } else if self.closing || self.current.is_some() {
+            33
+        } else {
+            200
+        };
+        Duration::from_millis(interval)
+    }
+
+    fn advance_fullscreen_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(probe) = &mut self.fullscreen_probe else {
+            return;
+        };
+        let now = Instant::now();
+        if probe.next.is_none() {
+            if self.state.extent != 0 && self.state.playing() {
+                probe.original = Some(window.viewport_size());
+                probe.next = Some(now + Duration::from_millis(500));
+            }
+            return;
+        }
+        if probe.next.is_some_and(|time| now < time) {
+            return;
+        }
+        let mut passed = true;
+        if probe.toggles != 0 {
+            let viewport = window.viewport_size();
+            let full = window.is_fullscreen();
+            passed = full == (probe.toggles % 2 == 1)
+                && if full {
+                    viewport.width > probe.original.unwrap_or_default().width
+                } else {
+                    probe.original == Some(viewport)
+                };
+            probe.observations.push(format!(
+                "{{\"fullscreen\":{full},\"width\":{},\"height\":{},\"passed\":{passed}}}",
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            ));
+        }
+        if !passed || probe.toggles == 4 {
+            if let Some(path) = &self.options.smoke_report {
+                let report = format!(
+                    "{{\"scripted\":true,\"passed\":{passed},\"transitions\":[{}]}}\n",
+                    probe.observations.join(",")
+                );
+                let _ = fs::write(path, report);
+            }
+            self.fullscreen_probe = None;
+            if self.request_close(cx) {
+                window.remove_window();
+            }
+        } else {
+            probe.toggles += 1;
+            probe.next = Some(now + Duration::from_millis(650));
+            if let Some(player) = &self.player {
+                player.trace_f11();
+            }
+            self.command(Command::Fullscreen, window, cx);
+        }
+    }
+
+    fn open(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(path) = paths.first().cloned()
+            && self.open_source(path, false, cx)
+        {
+            self.queue = paths;
+            self.save_queue_profile();
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.queue.contains(&path) {
+            self.open_source(path, false, cx);
+        } else {
+            self.open(vec![path], cx);
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        self.appearance.palette(self.now_playing)
+    }
+
+    fn queue_thumbnails(&mut self, cx: &mut Context<Self>) {
+        while self.active_thumbnails < 2 {
+            let Some(path) = self
+                .recent
+                .iter()
+                .take(30)
+                .chain(
+                    self.browser
+                        .data
+                        .videos
+                        .iter()
+                        .take(64)
+                        .map(|item| &item.path),
+                )
+                .chain(
+                    self.browser
+                        .data
+                        .music
+                        .iter()
+                        .take(32)
+                        .map(|item| &item.path),
+                )
+                .find(|item| !self.thumbnails.contains_key(*item))
+                .cloned()
+            else {
+                break;
+            };
+            self.thumbnails.insert(path.clone(), None);
+            self.active_thumbnails += 1;
+            cx.spawn(async move |view, cx| {
+                let input = path.clone();
+                let image = cx
+                    .background_executor()
+                    .spawn(async move { Player::thumbnail(&input) })
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    view.active_thumbnails -= 1;
+                    if let Some(entry) = view.thumbnails.get_mut(&path) {
+                        *entry = image;
+                        cx.notify();
+                    }
+                    if !view.closing {
+                        view.queue_thumbnails(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn open_source(&mut self, path: PathBuf, disc: bool, cx: &mut Context<Self>) -> bool {
+        let opened = !self.closing
+            && self.player.as_ref().is_some_and(|player| {
+                if disc {
+                    player.open_disc(&path, self.engine)
+                } else {
+                    player.open(&path, self.engine)
+                }
+            });
+        if opened {
+            self.open_request = self.open_request.wrapping_add(1);
+            self.picker_open = false;
+            self.title = media_title(&path);
+            self.now_playing = true;
+            self.disc = disc;
+            self.navigation = None;
+            self.next_navigation = Instant::now();
+            if disc {
+                self.queue.clear();
+            } else if let Some(profile) = &self.options.profile {
+                self.recent = Player::recent_media(profile, Some(&path));
+            } else if self.browser.remember {
+                self.recent.retain(|entry| *entry != path);
+                self.recent.insert(0, path.clone());
+                self.recent.truncate(30);
+            }
+            self.thumbnails.retain(|path, _| {
+                self.recent.contains(path)
+                    || self
+                        .browser
+                        .data
+                        .videos
+                        .iter()
+                        .take(64)
+                        .any(|item| &item.path == path)
+                    || self
+                        .browser
+                        .data
+                        .music
+                        .iter()
+                        .take(32)
+                        .any(|item| &item.path == path)
+            });
+            self.queue_thumbnails(cx);
+            self.current = Some(path);
+            self.rendered_subtitle = "".into();
+            self.bitmap_subtitle = None;
+            self.subtitle_delay = 0;
+            self.audio_delay = 0;
+            self.loop_markers = LoopMarkers::default();
+            self.entry = None;
+            self.equalizer = None;
+            self.scrub_position = None;
+            self.state = self
+                .player
+                .as_ref()
+                .and_then(Player::poll)
+                .unwrap_or_default();
+            self.error = None;
+        } else {
+            self.error = Some(
+                if disc {
+                    "Choose an authored DVD folder containing VIDEO_TS"
+                } else {
+                    "Could not open the selected media"
+                }
+                .into(),
+            );
+        }
+        self.dismiss_menu();
+        cx.notify();
+        opened
+    }
+
+    fn open_picker(&mut self, picker: Picker, window: &Window, cx: &mut Context<Self>) {
+        let folders = matches!(
+            picker,
+            Picker::Folder | Picker::Dvd | Picker::LibraryMusic | Picker::LibraryVideo
+        );
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: !folders,
+            directories: folders,
+            multiple: matches!(picker, Picker::Files | Picker::PlaylistFiles),
+            prompt: Some(
+                match picker {
+                    Picker::Files => "Open file(s)",
+                    Picker::Folder => "Open folder",
+                    Picker::Subtitle => "Add subtitle file",
+                    Picker::Dvd => "Open DVD folder",
+                    Picker::LibraryMusic | Picker::LibraryVideo => "Add folder",
+                    Picker::PlaylistFiles => "Add files to playlist",
+                }
+                .into(),
+            ),
+        });
+        let playlist = (picker == Picker::PlaylistFiles)
+            .then(|| self.browser.selected_playlist.clone())
+            .flatten();
+        let generation = self.state.generation;
+        self.open_request = self.open_request.wrapping_add(1);
+        let request = self.open_request;
+        self.picker_open = true;
+        cx.spawn_in(window, async move |view, cx| {
+            let mut paths = match selected.await {
+                Ok(Ok(Some(paths))) => Some(paths),
+                _ => None,
+            };
+            if picker == Picker::Folder
+                && let Some(folders) = paths.take()
+            {
+                paths = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut files: Vec<_> = folders
+                            .iter()
+                            .flat_map(|path| fs::read_dir(path).into_iter().flatten().flatten())
+                            .map(|entry| entry.path())
+                            .filter(|path| path.is_file() && media_extension(path).is_some())
+                            .collect();
+                        files.sort();
+                        Some(files)
+                    })
+                    .await;
+            }
+            let _ = view.update_in(cx, |view, _, cx| {
+                if request != view.open_request {
+                    return;
+                }
+                view.picker_open = false;
+                let Some(paths) = paths else {
+                    cx.notify();
+                    return;
+                };
+                if picker == Picker::Subtitle {
+                    if generation == view.state.generation {
+                        if let Some(path) = paths.first() {
+                            view.file_command(Action::SubtitleFile, path, cx);
+                        }
+                    }
+                } else if picker == Picker::Dvd {
+                    if let Some(path) = paths.into_iter().next() {
+                        view.open_source(path, true, cx);
+                    }
+                } else if matches!(picker, Picker::LibraryMusic | Picker::LibraryVideo) {
+                    if let Some(path) = paths.into_iter().next() {
+                        view.change_folder(picker == Picker::LibraryMusic, path, true, cx);
+                    }
+                } else if picker == Picker::PlaylistFiles {
+                    if let Some(list) = playlist {
+                        let entries: Vec<_> = paths
+                            .into_iter()
+                            .filter(|path| media_extension(path).is_some())
+                            .collect();
+                        if !entries.is_empty() {
+                            view.add_playlist_entries(list, &entries);
+                        }
+                    }
+                } else if paths.is_empty() {
+                    view.error = Some("The folder contains no supported media files".into());
+                    cx.notify();
+                } else {
+                    if paths.len() == 1
+                        && paths[0]
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8")
+                            })
+                    {
+                        if let Some(entries) = library::playlist_entries(&paths[0]) {
+                            view.open(entries, cx);
+                        } else {
+                            view.error = Some("This playlist has no readable entries.".into());
+                        }
+                    } else {
+                        view.open(paths, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current.as_ref() else {
+            return;
+        };
+        let directory = path.parent().unwrap_or(&self.options.runtime);
+        let path = cx.prompt_for_new_path(directory, Some("Snapshot.png"));
+        let generation = self.state.generation;
+        cx.spawn_in(window, async move |view, cx| {
+            if let Ok(Ok(Some(path))) = path.await {
+                let _ = view.update_in(cx, |view, _, cx| {
+                    if generation == view.state.generation {
+                        view.file_command(Action::Snapshot, &path, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save_playlist(&self, window: &Window, cx: &mut Context<Self>) {
+        let directory = self
+            .queue
+            .first()
+            .and_then(|path| path.parent())
+            .unwrap_or(&self.options.runtime);
+        let selected = cx.prompt_for_new_path(directory, Some("Play queue.m3u8"));
+        let queue = self.queue.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(path))) = selected.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut playlist = String::from("#EXTM3U\n");
+                    for path in queue {
+                        let path = path.to_string_lossy();
+                        if !path.contains(['\r', '\n']) {
+                            playlist.push_str(&path);
+                            playlist.push('\n');
+                        }
+                    }
+                    fs::write(path, playlist)
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = view.update_in(cx, |view, _, cx| {
+                    view.error = Some(format!("Could not save the playlist. {error}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn show_entry(&mut self, kind: EntryKind, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match kind {
+            EntryKind::Time => controls::clock(self.state.position),
+            EntryKind::Network | EntryKind::Playlist => String::new(),
+        };
+        self.entry = Some(Entry {
+            kind,
+            generation: self.state.generation,
+            caret: text.len(),
+            text,
+            selected: true,
+            error: false,
+        });
+        window.focus(&self.entry_focus, cx);
+    }
+
+    fn close_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.entry = None;
+        window.focus(&self.focus, cx);
+    }
+
+    fn submit_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = &mut self.entry else { return };
+        let text = entry.text.trim();
+        match entry.kind {
+            EntryKind::Playlist => {
+                let title = text.to_owned();
+                if self.create_owned_playlist(&title, cx) {
+                    self.close_entry(window, cx);
+                } else if let Some(entry) = self.entry.as_mut() {
+                    entry.error = true;
+                }
+                return;
+            }
+            EntryKind::Time
+                if entry.generation == self.state.generation && self.state.can_seek() =>
+            {
+                if let Some(seconds) = Player::parse_time(text, self.state.duration) {
+                    self.native(Action::Seek, seconds);
+                    self.close_entry(window, cx);
+                    return;
+                }
+            }
+            EntryKind::Network if self.engine == Engine::Vlc => {
+                let valid = text.split_once("://").is_some_and(|(scheme, target)| {
+                    ["http", "https", "rtsp", "rtmp", "mms"]
+                        .iter()
+                        .any(|s| scheme.eq_ignore_ascii_case(s))
+                        && !target.is_empty()
+                        && !target.starts_with('/')
+                        && !text.chars().any(char::is_whitespace)
+                });
+                if valid {
+                    let path = PathBuf::from(text);
+                    self.close_entry(window, cx);
+                    self.open(vec![path], cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        entry.error = true;
+    }
+
+    fn set_volume(&mut self, volume: i32, cx: &mut Context<Self>) {
+        let volume = volume.clamp(0, 100);
+        if self.state.volume != volume {
+            self.native(Action::Volume, volume.into());
+            self.state.volume = volume;
+            cx.notify();
+        }
+    }
+
+    fn file_command(&mut self, action: Action, path: &Path, cx: &mut Context<Self>) {
+        if self
+            .player
+            .as_ref()
+            .is_none_or(|player| !player.command_with_path(action, path))
+        {
+            self.error = Some("The playback engine could not complete the command".into());
+            cx.notify();
+        }
+    }
+
+    fn native(&mut self, action: Action, number: f64) {
+        if let Some(player) = &self.player {
+            let accepted = player.command(action, number);
+            if self.options.trace.is_some() {
+                self.options
+                    .record(&format!("command {action:?} {number} accepted {accepted}"));
+            }
+        }
+    }
+
+    fn navigation_menu(menu: Menu) -> bool {
+        matches!(
+            menu,
+            Menu::Advanced | Menu::VideoTracks | Menu::DiscTitles | Menu::Chapters | Menu::Disc
+        )
+    }
+
+    fn prepare_menu(&mut self, menu: Menu) {
+        self.menu = Some(menu);
+        self.menu_index = None;
+        self.menu_generation = self.menu_generation.wrapping_add(1);
+        self.menu_scrolls.borrow_mut().remove(&menu);
+        self.options.record(&format!("menu {:?}", self.menu));
+        if matches!(
+            menu,
+            Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks
+        ) {
+            self.menu_tracks = self.player.as_ref().map_or_else(Vec::new, |player| {
+                [true, false]
+                    .into_iter()
+                    .filter(|audio| {
+                        menu == Menu::Languages || *audio == (menu == Menu::AudioTracks)
+                    })
+                    .flat_map(|audio| {
+                        player
+                            .tracks(audio)
+                            .into_iter()
+                            .map(move |track| (audio, track))
+                    })
+                    .collect()
+            });
+        }
+        if Self::navigation_menu(menu) {
+            self.navigation = self.player.as_ref().and_then(Player::navigation);
+            self.next_navigation = Instant::now() + Duration::from_millis(100);
+        }
+    }
+
+    fn menu_anchor(&self) -> Option<Menu> {
+        self.menu_parents
+            .first()
+            .map(|parent| parent.menu)
+            .or(self.menu)
+    }
+
+    fn menu_scroll(&self, menu: Menu) -> ScrollHandle {
+        self.menu_scrolls
+            .borrow_mut()
+            .entry(menu)
+            .or_default()
+            .clone()
+    }
+
+    fn sync_menu_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            if self.menu_return_focus.is_none() {
+                self.menu_return_focus =
+                    Some(window.focused(cx).unwrap_or_else(|| self.focus.clone()));
+            }
+            window.focus(&self.menu_focus, cx);
+        } else if let Some(previous) = self.menu_return_focus.take()
+            && self.menu_focus.contains_focused(window, cx)
+        {
+            window.focus(&previous, cx);
+        }
+    }
+
+    fn hover_title_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        if self
+            .menu_anchor()
+            .is_some_and(|anchor| anchor.in_titlebar() && anchor != menu)
+        {
+            self.dismiss_menu();
+            self.prepare_menu(menu);
+            cx.notify();
+        }
+    }
+
+    fn activate_menu_item(
+        &mut self,
+        menu: Menu,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, _, action, true)) = controls::menu_rows(self, menu, window.is_fullscreen())
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        if self.menu != Some(menu) {
+            let Some(ancestor) = self.menu_parents.iter().position(|item| item.menu == menu) else {
+                return;
+            };
+            self.menu_parents.truncate(ancestor);
+            self.prepare_menu(menu);
+        }
+        self.menu_index = Some(index);
+        self.command(action, window, cx);
+    }
+
+    fn dismiss_menu(&mut self) {
+        self.menu = None;
+        self.menu_parents.clear();
+        self.menu_index = None;
+        self.menu_scrolls.borrow_mut().clear();
+        self.volume_drag = false;
+    }
+
+    fn back_menu(&mut self) {
+        if let Some(parent) = self.menu_parents.pop() {
+            let scroll = self.menu_scroll(parent.menu);
+            self.prepare_menu(parent.menu);
+            self.menu_scrolls
+                .borrow_mut()
+                .insert(parent.menu, scroll.clone());
+            self.menu_index = Some(parent.row);
+            scroll.scroll_to_item(parent.row);
+        } else {
+            self.dismiss_menu();
+        }
+    }
+
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.current.clone() {
+            self.open_source(path, self.disc, cx);
+        }
+    }
+
+    fn select_adjacent(&mut self, direction: isize, wrap: bool, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let index = self
+            .current
+            .as_ref()
+            .and_then(|path| self.queue.iter().position(|entry| entry == path))
+            .unwrap_or(0);
+        let len = self.queue.len() as isize;
+        let next = if self.shuffle && len > 1 {
+            let choice = self.state.generation as usize % (self.queue.len() - 1);
+            (choice + usize::from(choice >= index)) as isize
+        } else {
+            index as isize + direction
+        };
+        let next = if wrap { next.rem_euclid(len) } else { next };
+        if let Ok(next) = usize::try_from(next) {
+            if let Some(path) = self.queue.get(next).cloned() {
+                self.open_path(path, cx);
+            }
+        }
+    }
+
+    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.chrome_activity = true;
+        if let Command::MenuItem(menu, index) = command {
+            self.activate_menu_item(menu, index, window, cx);
+            return;
+        }
+        let previous_menu = self.menu;
+        let previous_anchor = self.menu_anchor();
+        let keeps_menu = matches!(
+            command,
+            Command::ToggleMenu(_)
+                | Command::Submenu(_)
+                | Command::BackMenu
+                | Command::TimingDelay(..)
+                | Command::Loop(_)
+                | Command::AddBookmark
+                | Command::ClearBookmarks
+        ) || matches!(
+            (previous_menu, command),
+            (Some(Menu::Volume), Command::Native(Action::Mute, _))
+        );
+        if !keeps_menu {
+            self.dismiss_menu();
+        }
+        match command {
+            Command::ToggleMenu(menu) => {
+                self.dismiss_menu();
+                if previous_anchor != Some(menu) {
+                    self.prepare_menu(menu);
+                }
+            }
+            Command::Submenu(menu) => {
+                if let Some(parent) = previous_menu
+                    && parent != menu
+                {
+                    self.menu_parents.push(MenuParent {
+                        menu: parent,
+                        row: self.menu_index.unwrap_or(0),
+                        generation: self.menu_generation,
+                    });
+                }
+                self.prepare_menu(menu);
+            }
+            Command::BackMenu => self.back_menu(),
+            Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
+            Command::OpenFiles => self.open_picker(Picker::Files, window, cx),
+            Command::OpenFolder => self.open_picker(Picker::Folder, window, cx),
+            Command::OpenDvd => self.open_picker(Picker::Dvd, window, cx),
+            Command::OpenNetwork if self.engine == Engine::Vlc => {
+                self.show_entry(EntryKind::Network, window, cx)
+            }
+            Command::OpenNetwork => {}
+            Command::OpenRecent(index) => {
+                if let Some(path) = self.recent.get(index).cloned() {
+                    self.open(vec![path], cx);
+                }
+            }
+            Command::SavePlaylist => self.save_playlist(window, cx),
+            Command::GoTo if self.state.can_seek() => self.show_entry(EntryKind::Time, window, cx),
+            Command::GoTo => {}
+            Command::SubmitEntry => self.submit_entry(window, cx),
+            Command::CancelEntry => self.close_entry(window, cx),
+            Command::SubtitleFile => self.open_picker(Picker::Subtitle, window, cx),
+            Command::SaveSnapshot => self.save_snapshot(window, cx),
+            Command::Properties => {
+                if let Some(path) = &self.current {
+                    let details = format!(
+                        "{}\nDuration {}\n{} × {}",
+                        path.display(),
+                        controls::clock(self.state.duration),
+                        self.state.extent >> 16,
+                        self.state.extent & 0xffff
+                    );
+                    drop(window.prompt(
+                        PromptLevel::Info,
+                        "Media properties",
+                        Some(&details),
+                        &["OK"],
+                        cx,
+                    ));
+                }
+            }
+            Command::VolumeDelta(delta) => self.set_volume(self.state.volume + delta, cx),
+            Command::PlayPause if self.current.is_none() => {
+                if let Some(path) = self.queue.first().cloned() {
+                    self.open_path(path, cx);
+                }
+            }
+            Command::PlayPause => {
+                let action = if self.state.playing() {
+                    Action::Pause
+                } else {
+                    Action::Play
+                };
+                self.native(action, 0.0);
+            }
+            Command::Native(action, value) => self.native(action, value),
+            Command::Previous => self.select_adjacent(-1, true, cx),
+            Command::Next => self.select_adjacent(1, true, cx),
+            Command::Shuffle => self.shuffle = !self.shuffle,
+            Command::Repeat => {
+                self.repeat = match self.repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                }
+            }
+            Command::Page(page) => {
+                if self.now_playing || self.sidebar_open {
+                    window.focus(&self.focus, cx);
+                }
+                if self.page != page || self.now_playing {
+                    self.page_animation = self.page_animation.wrapping_add(1);
+                    self.clear_search();
+                    self.browser.selected.clear();
+                }
+                self.page = page;
+                self.now_playing = false;
+                self.sidebar_open = false;
+            }
+            Command::Theme(theme) => {
+                if self
+                    .appearance
+                    .set_theme(self.options.profile.as_deref(), theme)
+                    .is_err()
+                {
+                    self.error = Some("Could not save the app theme.".into());
+                }
+            }
+            Command::Accent(system) => {
+                self.appearance.update_system(window.appearance());
+                if self
+                    .appearance
+                    .set_accent(self.options.profile.as_deref(), system)
+                    .is_err()
+                {
+                    self.error = Some("Could not save the accent color.".into());
+                }
+            }
+            Command::SettingsSection(section) => {
+                if !self.browser.settings.remove(&section) {
+                    self.browser.settings.insert(section);
+                }
+            }
+            Command::RefreshLibraries => self.refresh_libraries(cx),
+            Command::RememberRecent => self.toggle_history(),
+            Command::LibraryFolder(audio) => self.open_picker(
+                if audio {
+                    Picker::LibraryMusic
+                } else {
+                    Picker::LibraryVideo
+                },
+                window,
+                cx,
+            ),
+            Command::RemoveLibraryFolder(audio, index) => {
+                if let Some(folder) = self.browser.data.locations[usize::from(!audio)]
+                    .get(index)
+                    .cloned()
+                {
+                    self.change_folder(audio, folder, false, cx);
+                }
+            }
+            Command::LibrarySort(order) => self.sort_library(order),
+            Command::VideoFolders(folders) => {
+                if self.browser.folders != folders {
+                    self.browser.folders = folders;
+                    self.browser.folder = None;
+                    self.browser.selected.clear();
+                }
+            }
+            Command::ShowFolder(index) => {
+                self.browser.folder =
+                    index.and_then(|index| self.browser.configured_video_folder(index));
+                self.browser.selected.clear();
+            }
+            Command::BrowseVideoFolder(index) => {
+                if let Some(folder) = self.browser.data.video_folders.get(index) {
+                    self.browser.folder = Some(folder.path.clone());
+                    self.browser.selected.clear();
+                }
+            }
+            Command::UpVideoFolder => {
+                self.browser.folder = self.browser.parent_folder();
+                self.browser.selected.clear();
+            }
+            Command::ToggleSelected(index) => {
+                if let Some(path) = self
+                    .browser
+                    .items(self.page)
+                    .get(index)
+                    .map(|item| item.path.clone())
+                    && !self.browser.selected.remove(&path)
+                {
+                    self.browser.selected.insert(path);
+                }
+            }
+            Command::SelectAllVisible => self.select_all_visible(),
+            Command::ClearSelection => self.browser.selected.clear(),
+            Command::PlayLibrary(only_selected) => {
+                let items = self.library_selection(only_selected);
+                if !items.is_empty() {
+                    self.browser.selected.clear();
+                    self.open(items, cx);
+                }
+            }
+            Command::QueueSelection(next) => self.queue_selection(next),
+            Command::AddSelectionToPlaylist(index) => {
+                if let Some(playlist) = self.browser.data.playlists.get(index).cloned() {
+                    self.add_playlist_entries(playlist, &self.library_selection(true));
+                }
+            }
+            Command::ClearQueue => {
+                self.queue.clear();
+                self.save_queue_profile();
+            }
+            Command::PlayQueueItem(index) => {
+                if let Some(path) = self.queue.get(index).cloned() {
+                    self.open_path(path, cx);
+                }
+            }
+            Command::CreatePlaylist(from_queue) => self.request_playlist(from_queue, window, cx),
+            Command::SelectPlaylist(index) => {
+                if let Some(path) = self.browser.data.playlists.get(index).cloned() {
+                    self.select_playlist(path, false, cx);
+                }
+            }
+            Command::PlaySelectedPlaylist => {
+                if let Some(path) = self.browser.selected_playlist.clone() {
+                    self.select_playlist(path, true, cx);
+                }
+            }
+            Command::AddPlaylistFiles => self.add_playlist_files(window, cx),
+            Command::OpenLibraryItem(index) => {
+                if let Some(path) = self
+                    .browser
+                    .items(self.page)
+                    .get(index)
+                    .map(|item| item.path.clone())
+                {
+                    self.open_path(path, cx);
+                }
+            }
+            Command::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Command::Search => {
+                self.now_playing = false;
+                self.sidebar_open = window.viewport_size().width < px(1100.0);
+                window.focus(&self.search_focus, cx);
+            }
+            Command::ClearSearch => {
+                self.clear_search();
+                self.browser.selected.clear();
+                window.focus(&self.search_focus, cx);
+            }
+            Command::Equalizer if self.state.capabilities & 64 != 0 && self.state.ready() => {
+                let generation = self.state.generation;
+                let settings = self
+                    .confirmed_equalizer
+                    .filter(|(confirmed, _)| *confirmed == generation)
+                    .map_or_else(EqualizerConfig::default, |(_, settings)| settings);
+                self.equalizer = Some(EqualizerPanel {
+                    generation,
+                    settings,
+                    advanced: false,
+                    linked: true,
+                    preset_open: false,
+                    drag_lane: None,
+                    pending: false,
+                    error: false,
+                });
+                window.focus(&self.equalizer_focus, cx);
+            }
+            Command::Equalizer => {}
+            Command::EqToggle
+            | Command::EqGain(..)
+            | Command::EqLink
+            | Command::EqAdvanced
+            | Command::EqPreset
+            | Command::EqReset
+            | Command::EqApply
+            | Command::EqClose => {
+                if let Some(editor) = self.equalizer.as_mut().filter(|editor| !editor.pending) {
+                    match command {
+                        Command::EqToggle => editor.settings.enabled ^= 1,
+                        Command::EqGain(lane, gain) => editor.set_gain(lane, gain),
+                        Command::EqLink => editor.linked = !editor.linked,
+                        Command::EqAdvanced => editor.advanced = !editor.advanced,
+                        Command::EqPreset => editor.preset_open = !editor.preset_open,
+                        Command::EqReset => {
+                            editor.preset_open = false;
+                            editor.settings.preamp = 0;
+                            editor.settings.bands = [0; 10];
+                        }
+                        Command::EqApply => {
+                            editor.pending = self.player.as_ref().is_some_and(|player| {
+                                player.apply_equalizer(editor.generation, &editor.settings)
+                            });
+                            editor.error = !editor.pending;
+                        }
+                        Command::EqClose => {
+                            self.equalizer = None;
+                            window.focus(&self.focus, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Command::TogglePlaying => {
+                if self.current.is_some() {
+                    self.now_playing = !self.now_playing;
+                    window.focus(&self.focus, cx);
+                }
+            }
+            Command::Fullscreen => {
+                if !window.is_fullscreen() && self.current.is_some() {
+                    self.now_playing = true;
+                }
+                self.scrub_position = None;
+                self.chrome_protected_until = Instant::now() + Duration::from_millis(500);
+                window.toggle_fullscreen();
+                self.options.record("fullscreen-request");
+            }
+            Command::Mini => {
+                if !window.is_fullscreen() {
+                    if let Some(restore) = self.compact_restore.take() {
+                        window.resize(restore);
+                        self.compact = false;
+                    } else {
+                        self.compact_restore = Some(window.viewport_size());
+                        self.compact = true;
+                        self.now_playing = true;
+                        window.resize(size(px(450.0), px(300.0)));
+                    }
+                }
+            }
+            Command::Pin if !window.is_fullscreen() => {
+                let pinned = !self.pinned;
+                if self
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.set_window_pin(pinned))
+                {
+                    self.pinned = pinned;
+                }
+            }
+            Command::Pin => {}
+            Command::Engine(engine) => {
+                if !(self.disc && engine == Engine::Mpc)
+                    && self
+                        .player
+                        .as_ref()
+                        .is_some_and(|player| player.change_engine(engine))
+                {
+                    self.engine = engine;
+                    self.scrub_position = None;
+                    self.error = None;
+                    self.rendered_subtitle = "".into();
+                    self.bitmap_subtitle = None;
+                    self.subtitle_delay = 0;
+                    self.audio_delay = 0;
+                    self.loop_markers = LoopMarkers::default();
+                    self.navigation = None;
+                    self.next_navigation = Instant::now();
+                }
+            }
+            Command::Navigate(kind, id) => {
+                if let (Some(player), Some(choices)) = (&self.player, &self.navigation) {
+                    let accepted = player.navigate(choices, kind, id);
+                    if !accepted {
+                        self.error = Some("That navigation choice is no longer available".into());
+                    }
+                    self.options
+                        .record(&format!("navigation {kind:?} {id} accepted {accepted}"));
+                    self.next_navigation = Instant::now();
+                }
+            }
+            Command::TimingDelay(action, delay) => {
+                if self
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.command(action, delay.into()))
+                {
+                    match action {
+                        Action::SubtitleDelay => self.subtitle_delay = delay,
+                        Action::AudioDelay => self.audio_delay = delay,
+                        _ => {}
+                    }
+                }
+            }
+            Command::Loop(action) => {
+                if let Some(player) = &self.player {
+                    player.loop_action(action, &mut self.loop_markers);
+                }
+            }
+            Command::AddBookmark if self.state.can_seek() => {
+                if let Some(path) = self.current.clone() {
+                    let items = self.bookmarks.entry(path).or_default();
+                    let seconds = self.state.position;
+                    if items.len() < 50 && !items.iter().any(|old| (old - seconds).abs() < 0.25) {
+                        items.push(seconds);
+                        items.sort_by(f64::total_cmp);
+                    }
+                }
+            }
+            Command::AddBookmark => {}
+            Command::SeekBookmark(seconds) if self.state.can_seek() => {
+                self.native(Action::Seek, seconds)
+            }
+            Command::SeekBookmark(_) => {}
+            Command::ClearBookmarks => {
+                if let Some(path) = &self.current {
+                    self.bookmarks.remove(path);
+                }
+            }
+            Command::Close => {
+                if self.request_close(cx) {
+                    window.remove_window();
+                }
+            }
+        }
+        if self.menu != previous_menu
+            || matches!(command, Command::ToggleMenu(_) | Command::Submenu(_))
+        {
+            self.sync_menu_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.menu else { return false };
+        let key = event.keystroke.key.as_str();
+        if menu == Menu::Volume {
+            match key {
+                "left" | "down" => self.set_volume(self.state.volume - 5, cx),
+                "right" | "up" => self.set_volume(self.state.volume + 5, cx),
+                "home" => self.set_volume(0, cx),
+                "end" => self.set_volume(100, cx),
+                "m" => self.native(Action::Mute, f64::from(!self.state.muted())),
+                "escape" => self.dismiss_menu(),
+                _ => return false,
+            }
+            if self.menu.is_none() {
+                self.sync_menu_focus(window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        let rows = controls::menu_rows(self, menu, window.is_fullscreen());
+        if menu == Menu::Open
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
+            && let Some(row) = rows
+                .iter()
+                .position(|item| item.3 && item.1.eq_ignore_ascii_case(key))
+        {
+            self.activate_menu_item(menu, row, window, cx);
+            cx.stop_propagation();
+            return true;
+        }
+        let active: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.3.then_some(i))
+            .collect();
+        let index = self
+            .menu_index
+            .and_then(|selected| active.iter().position(|i| *i == selected));
+        match key {
+            "escape" | "left" => {
+                self.back_menu();
+                self.sync_menu_focus(window, cx);
+            }
+            "up" | "down" | "home" | "end" if !active.is_empty() => {
+                let end = active.len() - 1;
+                let next = match key {
+                    "up" => index.map_or(end, |i| if i == 0 { end } else { i - 1 }),
+                    "down" => index.map_or(0, |i| if i == end { 0 } else { i + 1 }),
+                    "end" => end,
+                    _ => 0,
+                };
+                self.menu_index = Some(active[next]);
+                self.menu_scroll(menu).scroll_to_item(active[next]);
+                self.sync_menu_focus(window, cx);
+            }
+            "right" | "enter" | "space" => {
+                if let Some(&row) = index.and_then(|i| active.get(i)).or(active.first()) {
+                    let action = rows[row].2;
+                    if key != "right" || matches!(action, Command::Submenu(_)) {
+                        self.activate_menu_item(menu, row, window, cx);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn entry_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = &mut self.entry else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if key == "enter" && !event.is_held {
+            self.submit_entry(window, cx);
+        } else if key == "escape" {
+            self.close_entry(window, cx);
+        } else if key == "tab" {
+            return false;
+        } else {
+            let at = entry.caret;
+            let previous = entry.text[..at]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            let next = at + entry.text[at..].chars().next().map_or(0, char::len_utf8);
+            let inserted = match (modifiers.control, key) {
+                (true, "a") => {
+                    entry.selected = true;
+                    None
+                }
+                (true, "c" | "x") if entry.selected => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.text.clone()));
+                    (key == "x").then(String::new)
+                }
+                (true, "v") => cx.read_from_clipboard().and_then(|item| item.text()),
+                (false, "backspace" | "delete") if entry.selected => Some(String::new()),
+                (false, "backspace" | "delete") => {
+                    let removed = if key == "backspace" {
+                        previous..at
+                    } else {
+                        at..next
+                    };
+                    entry.caret = removed.start;
+                    entry.text.replace_range(removed, "");
+                    entry.error = false;
+                    None
+                }
+                (false, "left" | "right" | "home" | "end") => {
+                    entry.caret = match key {
+                        "left" if !entry.selected => previous,
+                        "right" if !entry.selected => next,
+                        "left" | "home" => 0,
+                        _ => entry.text.len(),
+                    };
+                    entry.selected = false;
+                    None
+                }
+                (false, "space") if !modifiers.alt && !modifiers.platform => {
+                    Some(String::from(" "))
+                }
+                (false, _) if !modifiers.alt && !modifiers.platform => {
+                    event.keystroke.key_char.clone()
+                }
+                _ => None,
+            };
+            if let Some(inserted) = inserted {
+                let replacement: String = inserted
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(8192)
+                    .collect();
+                let range = if entry.selected {
+                    0..entry.text.len()
+                } else {
+                    at..at
+                };
+                if entry.text.len() - range.len() + replacement.len() <= 8192 {
+                    entry.caret = range.start + replacement.len();
+                    entry.text.replace_range(range, &replacement);
+                    entry.selected = false;
+                    entry.error = false;
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        self.chrome_keyboard = true;
+        self.chrome_activity = true;
+        if self.entry_key(event, window, cx) {
+            return;
+        }
+        if self.search_key(event, window, cx) {
+            return;
+        }
+        if self.equalizer.is_some() && key != "tab" {
+            if key == "escape" {
+                self.command(Command::EqClose, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.entry.is_none()
+            && self.now_playing
+            && event.keystroke.modifiers.alt
+            && !window.is_fullscreen()
+        {
+            let menu = match key {
+                "m" => Some(Menu::Media),
+                "p" => Some(Menu::Playback),
+                "a" => Some(Menu::Audio),
+                "v" => Some(Menu::Video),
+                "s" => Some(Menu::Subtitle),
+                "w" => Some(Menu::View),
+                "r" => Some(Menu::TitleOverflow),
+                _ => None,
+            };
+            if let Some(menu) = menu {
+                self.command(Command::ToggleMenu(menu), window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.menu_key(event, window, cx) {
+            return;
+        }
+        if key == "tab" {
+            if self.menu.is_some() {
+                self.dismiss_menu();
+                self.sync_menu_focus(window, cx);
+            }
+            if event.keystroke.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let disc_action = if self.disc
+            && self
+                .navigation
+                .as_ref()
+                .is_some_and(Navigation::interactive)
+        {
+            match key {
+                "up" => Some(DiscAction::Up),
+                "down" => Some(DiscAction::Down),
+                "left" => Some(DiscAction::Left),
+                "right" => Some(DiscAction::Right),
+                "enter" if !event.is_held => Some(DiscAction::Activate),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(action) = disc_action {
+            cx.stop_propagation();
+            self.command(
+                Command::Navigate(NavigationKind::DiscMenu, action as i32),
+                window,
+                cx,
+            );
+            return;
+        }
+        let command = match key {
+            "f11" if !event.is_held => {
+                if let Some(player) = &self.player {
+                    player.trace_f11();
+                }
+                Command::Fullscreen
+            }
+            "escape" if window.is_fullscreen() && !event.is_held => Command::Fullscreen,
+            "escape" if self.compact => Command::Mini,
+            "space" if !event.is_held => Command::PlayPause,
+            "o" if event.keystroke.modifiers.control => Command::OpenFiles,
+            "f" if event.keystroke.modifiers.control && !self.compact => Command::Search,
+            "u" if event.keystroke.modifiers.control => Command::OpenNetwork,
+            "g" if event.keystroke.modifiers.control => Command::GoTo,
+            "left" if self.state.can_seek() => Command::Native(Action::Back10, 0.0),
+            "right" if self.state.can_seek() => Command::Native(Action::Forward30, 0.0),
+            "up" if self.state.ready() => {
+                Command::Native(Action::Volume, (self.state.volume + 5).into())
+            }
+            "down" if self.state.ready() => {
+                Command::Native(Action::Volume, (self.state.volume - 5).into())
+            }
+            "m" => Command::Native(Action::Mute, f64::from(!self.state.muted())),
+            "e" if self.state.capabilities & 4 != 0 => Command::Native(Action::NextFrame, 0.0),
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.command(command, window, cx);
+    }
+
+    fn transport_layout(&self, window: &Window) -> TransportLayout {
+        let viewport = window.viewport_size();
+        let has_video = self.state.extent != 0
+            || self
+                .current
+                .as_ref()
+                .and_then(|path| media_extension(path))
+                .is_some_and(|video| video);
+        TransportLayout::calculate(
+            self.now_playing,
+            has_video,
+            window.is_fullscreen(),
+            self.compact,
+            window.is_maximized(),
+            f32::from(viewport.width).into(),
+            f32::from(viewport.height).into(),
+        )
+    }
+
+    fn pointer_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.chrome_activity = true;
+        if self.chrome.opacity < 1.0 {
+            let layout = self.transport_layout(window);
+            if self.update_chrome(window, &layout, cx) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_chrome(
+        &mut self,
+        window: &Window,
+        layout: &TransportLayout,
+        cx: &Context<Self>,
+    ) -> bool {
+        let viewport = window.viewport_size();
+        let geometry = (viewport, window.is_fullscreen());
+        let now = Instant::now();
+        if self.chrome_geometry != Some(geometry) {
+            self.chrome_geometry = Some(geometry);
+            self.chrome_protected_until = self
+                .chrome_protected_until
+                .max(now + Duration::from_millis(350));
+        }
+        let pointer = window.mouse_position();
+        let y = f32::from(pointer.y);
+        let pointer_over = window.is_window_hovered()
+            && pointer.x >= px(0.0)
+            && pointer.x < viewport.width
+            && y >= 0.0
+            && pointer.y <= viewport.height
+            && ((layout.shows(TransportLayout::TITLE) && y < TITLE_HEIGHT)
+                || y >= f32::from(viewport.height) - layout.footer_height as f32);
+        let keyboard = self.chrome_keyboard
+            && window.is_window_active()
+            && (self.title_focus.contains_focused(window, cx)
+                || self.transport_focus.contains_focused(window, cx));
+        let protect = now < self.chrome_protected_until
+            || self.menu.is_some()
+            || self.entry.is_some()
+            || self.equalizer.is_some()
+            || self.picker_open
+            || self.scrub_position.is_some()
+            || self.play_pressed
+            || keyboard
+            || self.error.is_some();
+        let eligible = self.now_playing
+            && !self.compact
+            && !self.closing
+            && self.state.playing()
+            && self.state.extent != 0
+            && !self
+                .navigation
+                .as_ref()
+                .is_some_and(Navigation::interactive);
+        let activity = std::mem::take(&mut self.chrome_activity);
+        let frame = self
+            .player
+            .as_ref()
+            .map_or_else(ChromeFrame::default, |player| {
+                player.chrome(eligible, protect, pointer_over, activity)
+            });
+        if frame == self.chrome {
+            return false;
+        }
+        self.chrome = frame;
+        true
+    }
+
+    fn picture_insets(&self, window: &Window, layout: &TransportLayout) -> (f32, f32) {
+        let scale = window.scale_factor();
+        let visible = self.chrome.opacity * scale;
+        let title = if layout.shows(TransportLayout::TITLE) {
+            TITLE_HEIGHT
+        } else {
+            0.0
+        };
+        (
+            (title * visible).round(),
+            (layout.footer_height as f32 * visible).round(),
+        )
+    }
+
+    fn publish_picture(&self, window: &Window, layout: &TransportLayout) {
+        let state = &self.state;
+        let width = state.extent >> 16;
+        let height = state.extent & 0xffff;
+        let available = self.now_playing || layout.shows(TransportLayout::ARTWORK);
+        let plane = (available && !self.closing && state.surface != 0 && width != 0 && height != 0)
+            .then(|| {
+                let scale = window.scale_factor();
+                let viewport = if self.now_playing {
+                    let (title_height, transport_height) = self.picture_insets(window, layout);
+                    VideoViewport::Window {
+                        title_height,
+                        transport_height,
+                    }
+                } else {
+                    VideoViewport::Rect {
+                        x: 5.0 * scale,
+                        y: (f32::from(window.viewport_size().height)
+                            - layout.bottom_inset as f32
+                            - 77.0)
+                            * scale,
+                        width: layout.artwork_width as f32 * scale,
+                        height: 72.0 * scale,
+                    }
+                };
+                VideoPlane {
+                    handle: state.surface,
+                    generation: state.surface_generation,
+                    source_width: width,
+                    source_height: height,
+                    viewport,
+                }
+            });
+        set_video_scene(
+            self.hwnd,
+            Some(if self.now_playing {
+                VideoScene::playback(plane)
+            } else {
+                VideoScene::library(plane, self.palette().light)
+            }),
+        );
+    }
+}
+
+impl Render for MediaApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
+        let layout = self.transport_layout(window);
+        self.update_chrome(window, &layout, cx);
+        self.publish_picture(window, &layout);
+        controls::player(self, &layout, width, height, window, cx)
+    }
+}
+
+impl Drop for MediaApp {
+    fn drop(&mut self) {
+        set_video_scene(self.hwnd, None);
+    }
+}
+
+fn media_title(path: &Path) -> SharedString {
+    path.file_stem()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+        .into()
+}
+
+fn media_extension(path: &Path) -> Option<bool> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "wmv" | "m2ts" | "ts" | "mpg" | "mpeg" => {
+            Some(true)
+        }
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "alac" | "aiff" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}

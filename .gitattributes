@@ -1,0 +1,9 @@
+# Keep the Windows release inputs byte-identical across fresh checkouts.
+native/src/* text eol=crlf
+native/src/disc_folder.h text eol=lf
+native/src/directshow_*_subtitles.h text eol=lf
+# Mixed line endings in the released header.
+native/src/directshow_backend.h -text
+native/ui_winui/* text eol=crlf
+native/ui_gpui/** text eol=lf
+native/playback_client/** text eol=lf

@@ -1,0 +1,488 @@
+#Requires -Version 7
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$BuildReceipt,
+    [Parameter(Mandatory)][string]$Fixture,
+    [Parameter(Mandatory)][string]$BoundsTool,
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
+    [switch]$Library,
+    [string]$FrameTool
+)
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class GpuiWindowKeys {
+    delegate bool WindowVisitor(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [DllImport("user32.dll", EntryPoint="PostMessageW")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr key, IntPtr data);
+    public static bool Press(IntPtr hwnd, uint owner, uint key) {
+        GetWindowThreadProcessId(hwnd, out uint actual);
+        if (actual != owner || actual == 0) return false;
+        var down = 1L | ((long)MapVirtualKey(key, 0) << 16);
+        return PostMessage(hwnd, 0x100, (IntPtr)key, (IntPtr)down) &&
+            PostMessage(hwnd, 0x101, (IntPtr)key, (IntPtr)(down | (3L << 30)));
+    }
+    public static IntPtr FindDialog(uint owner) {
+        IntPtr dialog = IntPtr.Zero;
+        var name = new StringBuilder(64);
+        EnumWindows((window, _) => {
+            GetWindowThreadProcessId(window, out uint process);
+            if (process != owner || !IsWindowVisible(window)) return true;
+            name.Clear();
+            if (GetClassName(window, name, name.Capacity) == 0 || name.ToString() != "#32770") return true;
+            dialog = window;
+            return false;
+        }, IntPtr.Zero);
+        return dialog;
+    }
+    public static bool Close(IntPtr hwnd, uint owner) {
+        GetWindowThreadProcessId(hwnd, out uint process);
+        return process == owner && PostMessage(hwnd, 0x10, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
+$build=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
+$Fixture=(Resolve-Path -LiteralPath $Fixture).Path
+$BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
+if($FrameTool){
+    if(!$Library){throw 'The optional UI capture requires the library workflow.'}
+    $FrameTool=(Resolve-Path -LiteralPath $FrameTool).Path
+}
+$shell=(Resolve-Path -LiteralPath $build.shell).Path
+$bridge=Join-Path (Split-Path $shell) 'MediaPlayer.PlaybackBridge.dll'
+if ((Get-FileHash -LiteralPath $shell).Hash -ne $build.shellSha256 -or
+    (Get-FileHash -LiteralPath $bridge).Hash -ne $build.bridgeSha256) {
+    throw 'The candidate does not match its build receipt.'
+}
+if(Test-Path -LiteralPath $OutputDirectory){throw 'Choose a fresh output directory.'}
+$out=[IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($OutputDirectory)).FullName
+
+function Wait-For([scriptblock]$Read, [string]$Description, [int]$Milliseconds=5000) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $value=& $Read
+        if($null -ne $value -and $value -ne $false){return $value}
+        Start-Sleep -Milliseconds 35
+    } while($clock.ElapsedMilliseconds -lt $Milliseconds)
+    throw "Timed out waiting for $Description."
+}
+
+function Find-Control([string]$Name, [switch]$Enabled, [System.Windows.Automation.ControlType]$Type) {
+    $match=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$Name)
+    foreach($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)){
+        try {
+            if($item.Current.ProcessId -eq $player.Id -and !$item.Current.IsOffscreen -and
+                (!$Type -or $item.Current.ControlType -eq $Type) -and
+                (!$Enabled -or $item.Current.IsEnabled)){return $item}
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+    return $null
+}
+
+function Invoke-Control([string]$Name, [System.Windows.Automation.ControlType]$Type) {
+    $item=Wait-For {Find-Control $Name -Enabled -Type $Type} "enabled $Name"
+    $method=$null
+    if($item.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$method)){
+        if($method.Current.ExpandCollapseState -eq 'Expanded'){$method.Collapse()}else{$method.Expand()}
+    } elseif($item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$method)){
+        $method.Select()
+    } elseif($item.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$method)){
+        $method.Toggle()
+    } else {
+        $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    return $item
+}
+
+function Read-Position {
+    return (Find-Control 'Playback position').GetCurrentPattern(
+        [System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value
+}
+
+function Set-Client([int]$Width,[int]$Height) {
+    & $BoundsTool resize $player.Id $handle.ToInt64() $Width $Height | Out-Null
+    if($LASTEXITCODE){throw "Owned window resize failed for $Width x $Height with exit code $LASTEXITCODE."}
+    Start-Sleep -Milliseconds 120
+}
+
+function Send-OwnedKey([uint32]$Code) {
+    if(![GpuiWindowKeys]::Press($handle,$player.Id,$Code)){throw 'Could not send a key to the owned player.'}
+}
+
+function Mark-LibraryCapture([string]$Label) {
+    if($FrameTool){
+        Set-Content -LiteralPath "$folder/pulse" -Value ([DateTime]::UtcNow.Ticks)
+        "$Label,$([Diagnostics.Stopwatch]::GetTimestamp())" | Add-Content -LiteralPath "$folder/capture-marks.csv"
+    }
+}
+
+function Wait-LibraryCapture {
+    if($FrameTool){ Start-Sleep -Milliseconds 350 }
+}
+
+function Test-Selected([string]$Name, [bool]$Selected, [System.Windows.Automation.ControlType]$Type) {
+    $box=Find-Control $Name -Enabled -Type $Type
+    if(!$box){return $false}
+    try {
+        $pattern=$null
+        if($box.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)){
+            return $pattern.Current.IsSelected -eq $Selected
+        }
+        if($box.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)){
+            return ($pattern.Current.ToggleState -eq 'On') -eq $Selected
+        }
+        return $false
+    } catch [System.Windows.Automation.ElementNotAvailableException] {
+        return $false
+    }
+}
+
+function Read-ProfileText([string]$Path) {
+    $file=$null
+    try {
+        $sharing=[IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $file=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,$sharing)
+        $reader=[IO.StreamReader]::new($file)
+        return $reader.ReadToEnd()
+    } catch [IO.IOException] {
+        return ''
+    } finally {
+        if($file){$file.Dispose()}
+    }
+}
+
+function Test-ProfileRecord([string]$Record) {
+    return ((Read-ProfileText $libraryFile) -split '\r?\n') -contains $Record
+}
+
+function Test-Library {
+    Set-Client 1440 980
+    Mark-LibraryCapture 'music-empty'
+    $null=Invoke-Control 'Music library'
+    $null=Wait-For {Find-Control 'Add folder' -Enabled} 'empty Music action'
+    Wait-LibraryCapture
+    $proof.checks.Add('Music empty state has its Add folder action')
+
+    $null=Invoke-Control 'Video library'
+    $alpha=Wait-For {Find-Control 'Alpha' -Enabled} 'first video from the saved library'
+    $zulu=Wait-For {Find-Control 'Zulu' -Enabled} 'second video from the saved library'
+    if($alpha.Current.BoundingRectangle.Left -ge $zulu.Current.BoundingRectangle.Left){
+        throw 'A–Z order did not put Alpha before Zulu.'
+    }
+    $null=Invoke-Control 'Sort by A–Z'
+    $null=Invoke-Control 'Z–A'
+    $null=Wait-For {Find-Control 'Sort by Z–A' -Enabled} 'descending sort chip'
+    $alpha=Find-Control 'Alpha'
+    $zulu=Find-Control 'Zulu'
+    if($zulu.Current.BoundingRectangle.Left -ge $alpha.Current.BoundingRectangle.Left){
+        throw 'Z–A order did not put Zulu before Alpha.'
+    }
+    $proof.checks.Add('Real scanned videos are reordered by the Sort menu')
+
+    $null=Invoke-Control 'Video folders'
+    $null=Invoke-Control 'All folders'
+    $null=Invoke-Control $video
+    $null=Wait-For {Find-Control ([IO.Path]::GetFileName($video)) -Enabled} 'the selected folder filter'
+    $null=Wait-For {Find-Control 'Select Zulu' -Enabled} 'Zulu selection checkbox'
+    if(Find-Control 'Bravo'){throw 'Folder selection leaked a video from a different folder.'}
+    Mark-LibraryCapture 'video-selection'
+    $null=Invoke-Control 'Select Zulu'
+    $null=Wait-For { Test-Selected 'Select Zulu' $true } 'the selected Zulu checkbox'
+    $null=Wait-For {Find-Control 'Select all' -Enabled} 'the selected Video toolbar'
+    Wait-LibraryCapture
+    $null=Invoke-Control 'Select all'
+    $null=Wait-For { (Test-Selected 'Select Zulu' $true) -and (Test-Selected 'Select Alpha' $true) } 'all visible videos selected'
+    $null=Invoke-Control 'Clear selection'
+    $null=Wait-For {
+        (Test-Selected 'Select Zulu' $false) -and (Test-Selected 'Select Alpha' $false) -and !(Find-Control 'Play next')
+    } 'the cleared selection'
+    $null=Invoke-Control 'Select Alpha'
+    $null=Wait-For { Test-Selected 'Select Alpha' $true } 'the selected Alpha checkbox'
+    $null=Invoke-Control 'Play next'
+    $null=Wait-For { Test-ProfileRecord "Q`t$video\Alpha.mp4" } 'queue write'
+    $null=Invoke-Control 'Select Zulu'
+    $null=Wait-For { Test-Selected 'Select Zulu' $true } 'the reselected Zulu checkbox'
+    $null=Invoke-Control 'Add to'
+    $null=Invoke-Control 'Play queue' ([System.Windows.Automation.ControlType]::MenuItem)
+    $null=Wait-For { Test-ProfileRecord "Q`t$video\Zulu.mp4" } 'additional queue write'
+    $proof.checks.Add('Folder filter, selection, clear, Play next and Add to queue update the view and profile')
+
+    $null=Invoke-Control 'Play queue'
+    $null=Wait-For {Find-Control 'Alpha' -Enabled} 'queued Alpha'
+    $null=Wait-For {Find-Control 'Zulu' -Enabled} 'queued Zulu'
+    $null=Invoke-Control 'Save as playlist'
+    $null=Wait-For {Find-Control 'Create' -Enabled} 'playlist name prompt'
+    foreach($key in [char[]]'regression'){Send-OwnedKey ([uint32][char]::ToUpperInvariant($key))}
+    $null=Invoke-Control 'Create'
+    $null=Wait-For {Find-Control 'Play playlist' -Enabled} 'play saved playlist'
+    $list=Wait-For {
+        Get-ChildItem -LiteralPath "$profile/userdata/playlists" -Filter '*.m3u8' -ErrorAction SilentlyContinue |
+            Where-Object {
+                $text=Read-ProfileText $_.FullName
+                $text -match 'Alpha\.mp4' -and $text -match 'Zulu\.mp4'
+            } | Select-Object -First 1
+    } 'saved playlist'
+    $null=Wait-For {Find-Control 'Add files' -Enabled} 'add files to saved playlist'
+    $proof.checks.Add('Save as playlist writes a playable list with both queue entries')
+
+    $null=Invoke-Control 'Settings'
+    $null=Invoke-Control 'App theme'
+    $radio=[System.Windows.Automation.ControlType]::RadioButton
+    Mark-LibraryCapture 'settings-light'
+    $null=Invoke-Control 'Light' $radio
+    $null=Wait-For {
+        (Test-Selected 'Light' $true $radio) -and (Read-ProfileText "$profile/userdata/theme.txt") -eq '1'
+    } 'saved Light theme'
+    Wait-LibraryCapture
+    Mark-LibraryCapture 'settings-dark'
+    $null=Invoke-Control 'Dark' $radio
+    $null=Wait-For {
+        (Test-Selected 'Dark' $true $radio) -and (Read-ProfileText "$profile/userdata/theme.txt") -eq '0'
+    } 'saved Dark theme'
+    Wait-LibraryCapture
+    $null=Invoke-Control 'Use system setting' $radio
+    $null=Wait-For {
+        (Test-Selected 'Use system setting' $true $radio) -and (Read-ProfileText "$profile/userdata/theme.txt") -eq '2'
+    } 'saved system theme'
+    $null=Invoke-Control 'App theme'
+    $null=Invoke-Control 'Accent color'
+    $null=Invoke-Control 'System accent' $radio
+    $null=Wait-For {
+        (Test-Selected 'System accent' $true $radio) -and (Read-ProfileText "$profile/userdata/accent.txt") -eq '1'
+    } 'saved system accent'
+    $null=Invoke-Control 'Zest' $radio
+    $null=Wait-For {
+        (Test-Selected 'Zest' $true $radio) -and (Read-ProfileText "$profile/userdata/accent.txt") -eq '0'
+    } 'saved Zest accent'
+    $null=Invoke-Control 'Accent color'
+    $proof.checks.Add('Light, Dark, system theme, system accent and Zest persist')
+
+    $null=Invoke-Control 'Remember recent media'
+    $null=Wait-For {Test-ProfileRecord "H`t0"} 'disabled recent history'
+    if((Read-ProfileText $libraryFile) -match '(?m)^R\t'){throw 'Disabling recent history retained old entries.'}
+    $null=Invoke-Control 'Remember recent media'
+    $null=Wait-For {Test-ProfileRecord "H`t1"} 'restored history setting'
+    $proof.checks.Add('Recent history can be cleared, disabled and reenabled')
+
+    $null=Invoke-Control 'Add video folder'
+    $dialog=Wait-For {
+        $dialogWindow=[GpuiWindowKeys]::FindDialog($player.Id)
+        if($dialogWindow -ne [IntPtr]::Zero){$dialogWindow}
+    } 'the owned Add folder picker'
+    if(![GpuiWindowKeys]::Close($dialog,$player.Id)){
+        throw 'Could not cancel the owned folder picker.'
+    }
+    $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the canceled folder picker'
+    $null=Invoke-Control 'Refresh'
+    $null=Wait-For {Find-Control 'Refresh' -Enabled} 'the refreshed Settings action'
+    $proof.checks.Add('Settings opens and cancels the native folder picker and refreshes folders')
+
+    $null=Invoke-Control 'Video library locations'
+    $null=Invoke-Control "Remove $secondVideo"
+    $null=Wait-For { !(Test-ProfileRecord "D`t$secondVideo") } 'saved folder removal'
+    $null=Invoke-Control 'Video library'
+    $null=Wait-For {Find-Control 'Zulu' -Enabled} 'remaining saved folder'
+    if(Find-Control 'Bravo'){throw 'Removing a library folder left its video visible.'}
+    $proof.checks.Add('Removing a folder persists and refreshes the gallery')
+    foreach($size in @(@(410,525),@(620,770),@(1440,980))) {
+        Set-Client $size[0] $size[1]
+        $null=Wait-For {Find-Control 'Sort by Z–A' -Enabled} 'the resized sort button'
+        $null=Invoke-Control 'Sort by Z–A'
+        $row=Wait-For {Find-Control 'A–Z' -Enabled} 'the resized sort menu'
+        $window=$root.Current.BoundingRectangle
+        $rect=$row.Current.BoundingRectangle
+        if($rect.Left -lt $window.Left-2 -or $rect.Right -gt $window.Right+2 -or
+           $rect.Top -lt $window.Top-2 -or $rect.Bottom -gt $window.Bottom+2) {
+            throw "Sort menu clipped at $($size -join ' x ')."
+        }
+        Send-OwnedKey 0x1b
+        $proof.checks.Add("Video sort menu stays in bounds at $($size -join ' x ')")
+    }
+}
+
+$results=@(foreach($backend in $Engine) {
+    $folder=[IO.Directory]::CreateDirectory((Join-Path $out $backend)).FullName
+    $trace=Join-Path $folder 'playback.log'
+    $profile=Join-Path $folder 'profile'
+    $run=[Diagnostics.ProcessStartInfo]::new($shell)
+    $run.WorkingDirectory=$build.cache
+    $run.UseShellExecute=$false
+    if($Library){
+        $video=[IO.Directory]::CreateDirectory((Join-Path $folder 'Videos A')).FullName
+        $secondVideo=[IO.Directory]::CreateDirectory((Join-Path $folder 'Videos B')).FullName
+        $userdata=[IO.Directory]::CreateDirectory((Join-Path $profile 'userdata')).FullName
+        $libraryFile=Join-Path $userdata 'library.txt'
+        foreach($leaf in 'Alpha.mp4','Zulu.mp4'){Copy-Item -LiteralPath $Fixture -Destination (Join-Path $video $leaf)}
+        Copy-Item -LiteralPath $Fixture -Destination (Join-Path $secondVideo 'Bravo.mp4')
+        @("D`t$video","D`t$secondVideo","R`t$Fixture","H`t1")|Set-Content -LiteralPath $libraryFile -Encoding utf8
+    }
+    $arguments=@('--backend',$backend,'--trace',$trace,'--profile-root',$profile)
+    if(!$Library){$arguments+=@('--open',$Fixture)}
+    foreach($arg in $arguments){
+        $run.ArgumentList.Add($arg)
+    }
+    $proof=[ordered]@{engine=$backend;checks=[Collections.Generic.List[string]]::new();error=$null;exit=$null}
+    $player=[Diagnostics.Process]::Start($run)
+    $handle=[IntPtr]::Zero
+    $capture=$null
+    try {
+        $handle=Wait-For { $player.Refresh(); if($player.MainWindowHandle -ne [IntPtr]::Zero) { $player.MainWindowHandle } } 'the owned window' 16000
+        if($player.MainModule.FileName -ne $shell){throw 'Unexpected owner.'}
+        $root=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        if($root.Current.ProcessId -ne $player.Id){throw 'Unexpected accessibility owner.'}
+        if($FrameTool){
+            'label,qpc'|Set-Content -LiteralPath "$folder/capture-marks.csv"
+            $frame=[Diagnostics.ProcessStartInfo]::new($FrameTool)
+            $frame.UseShellExecute=$false
+            $frame.CreateNoWindow=$true
+            foreach($arg in @($player.Id,$handle.ToInt64(),$folder,1920,1200)){$frame.ArgumentList.Add([string]$arg)}
+            $capture=[Diagnostics.Process]::Start($frame)
+            $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
+        }
+        if($Library){Test-Library}
+        else {
+        $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+        $null=Wait-For { if(Test-Path -LiteralPath $trace){ Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } } 'the real video surface' 19000
+        $null=Invoke-Control 'Pause'
+        $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
+        $proof.checks.Add('Pause reflects the backend state')
+
+        foreach($menu in @(
+            @('Media','Open file(s)…'),
+            @('Playback','Go to time…'),
+            @('Audio','Increase volume'),
+            @('Video','Video track'),
+            @('Subtitle','Subtitle track'),
+            @('View','Always on top')
+        )){
+            $title,$item=$menu
+            $null=Invoke-Control $title
+            $null=Wait-For { Find-Control $item -Enabled -Type ([System.Windows.Automation.ControlType]::MenuItem) } "the $title menu"
+            Send-OwnedKey 0x1b
+            $null=Wait-For { !(Find-Control $item -Type ([System.Windows.Automation.ControlType]::MenuItem)) } "the dismissed $title menu"
+            $proof.checks.Add("$title opens with usable rows and closes with Escape")
+        }
+
+        $start=Read-Position
+        $null=Invoke-Control 'Skip forward 30 seconds'
+        $null=Wait-For { (Read-Position) -gt $start+28 } 'forward skip position'
+        $forward=Read-Position
+        $null=Invoke-Control 'Skip back 10 seconds'
+        $null=Wait-For { [Math]::Abs((Read-Position)-($forward-10)) -lt 1.1 } 'backward skip position'
+        $proof.checks.Add('Forward 30 and back 10 update the paused position')
+
+        $null=Invoke-Control 'Playback'
+        $speed=Invoke-Control 'Speed'
+        $rate=Wait-For { Find-Control '1.5×' -Enabled } 'the speed submenu'
+        $anchor=$speed.Current.BoundingRectangle
+        $option=$rate.Current.BoundingRectangle
+        if($option.Left -lt $anchor.Right-3 -and $option.Right -gt $anchor.Left+3){
+            throw 'The wide speed submenu overlaps its parent row.'
+        }
+        $null=Invoke-Control '1.5×'
+        $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch 'command Rate 1.5 accepted true' -Quiet} 'rate submission'
+        $proof.checks.Add('Speed submenu opens beside its parent and submits the option')
+
+        $null=Invoke-Control 'Playback'
+        $null=Wait-For { Find-Control 'Speed' -Enabled } 'the open Playback menu'
+        Send-OwnedKey 0x24
+        Send-OwnedKey 0x0d
+        $null=Wait-For { Find-Control 'Pause' -Enabled } 'play from the keyboard menu'
+        if(Find-Control 'Speed'){throw 'The keyboard command left its menu open.'}
+        $null=Invoke-Control 'Pause'
+        $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport after the keyboard command'
+        $proof.checks.Add('Home and Enter select the active command in the open menu')
+
+        $null=Invoke-Control 'Audio'
+        $null=Invoke-Control 'Mute'
+        $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch 'command Mute 1 accepted true' -Quiet} 'mute submission'
+        $null=Invoke-Control 'Audio'
+        $null=Invoke-Control 'Unmute'
+        $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch 'command Mute 0 accepted true' -Quiet} 'unmute submission'
+        $proof.checks.Add('Audio options change and restore mute')
+
+        if($backend -eq 'vlc') {
+            $null=Invoke-Control 'Audio'
+            $null=Invoke-Control 'Equalizer'
+            $null=Invoke-Control 'Enable equalizer'
+            $null=Invoke-Control 'Apply'
+            $null=Wait-For { (-not (Find-Control 'Apply')) } 'equalizer acknowledgement'
+            if(Find-Control "Couldn’t apply the equalizer."){throw 'Equalizer rejected.'}
+            $proof.checks.Add('Equalizer opens and closes after Apply')
+        }
+
+        $null=Invoke-Control 'View'
+        $null=Invoke-Control 'Settings'
+        $engineLabel=if($backend -eq 'vlc'){'VLC'}else{'MPC (LAV + MPC Video Renderer)'}
+        $null=Invoke-Control $engineLabel
+        $null=Wait-For {
+            $same=@($root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new(
+                   [System.Windows.Automation.AutomationElement]::NameProperty,$engineLabel)))
+            $same.Count -ge 2
+        } 'the engine picker under Settings'
+        $null=Invoke-Control 'Home'
+        $fixtureTitle=[IO.Path]::GetFileNameWithoutExtension($Fixture)
+        $null=Wait-For { Find-Control $fixtureTitle -Enabled } 'the recent media tile after returning Home'
+        $null=Invoke-Control 'Open options'
+        $null=Wait-For { Find-Control 'Open folder…' -Enabled } 'the Home Open menu'
+        $null=Invoke-Control 'Open options'
+        $proof.checks.Add('Settings, engine picker and Home Open menu work')
+
+        foreach($bounds in @(@(1784,670),@(605,1320),@(410,525),@(1290,300),@(1180,800))) {
+            Set-Client $bounds[0] $bounds[1]
+            $null=Wait-For { Find-Control 'More options' -Enabled } 'the resized transport'
+            $null=Invoke-Control 'More options'
+            $item=Wait-For { Find-Control 'Speed' -Enabled } 'the resized flyout'
+            $windowRect=$root.Current.BoundingRectangle
+            $rowRect=$item.Current.BoundingRectangle
+            if($rowRect.Left -lt $windowRect.Left-2 -or $rowRect.Right -gt $windowRect.Right+2 -or
+                $rowRect.Top -lt $windowRect.Top-2 -or $rowRect.Bottom -gt $windowRect.Bottom+2){
+                throw "Flyout escaped the resized client $($bounds -join ' x ')."
+            }
+            $null=Invoke-Control 'More options'
+            $proof.checks.Add("Home resize and flyout $($bounds -join ' x ')")
+        }
+        $null=Invoke-Control 'Now playing'
+        $null=Wait-For { Find-Control 'Playback' -Enabled } 'Playback heading after returning from Home'
+        $proof.checks.Add('Live preview returns to Playback')
+        Send-OwnedKey 0x7a
+        $null=Wait-For { Find-Control 'Exit fullscreen' -Enabled } 'fullscreen transport'
+        Send-OwnedKey 0x7a
+        $null=Wait-For { Find-Control 'Playback' -Enabled } 'restored menu bar'
+        $proof.checks.Add('Window-targeted F11 round trip restores the menu bar')
+        }
+    } catch {
+        $proof.error="$($_.Exception.Message) $($_.ScriptStackTrace)"
+    } finally {
+        if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
+            & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
+        }
+        if($player.WaitForExit(7000)){$proof.exit=$player.ExitCode}
+        else { $proof.error+=" Owned process $($player.Id) did not close." }
+        if($capture){
+            if(!$capture.WaitForExit(5500)){$capture.Kill();$capture.WaitForExit();$proof.error+=' Frame capture did not close.'}
+            elseif($capture.ExitCode){$proof.error+=" Frame capture exit $($capture.ExitCode)."}
+            $capture.Dispose()
+        }
+        $player.Dispose()
+        Write-Host "$backend $($proof.checks.Count) checks $($proof.error)"
+    }
+    $proof
+    if($null -eq $proof.exit){break}
+})
+$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;
+    qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
+    testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
+    fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
+$report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
+if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

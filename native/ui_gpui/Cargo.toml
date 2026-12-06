@@ -1,0 +1,23 @@
+[package]
+name = "media-player-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+gpui = { path = "../../zed/crates/gpui", default-features = false, features = ["windows-manifest"] }
+gpui_windows = { path = "../../zed/crates/gpui_windows", default-features = false }
+image = { version = "=0.25.10", default-features = false }
+raw-window-handle = "0.6"
+resvg = { version = "=0.49.0", default-features = false }
+windows = { version = "0.62.2", features = ["UI_ViewManagement"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+incremental = false
+strip = "debuginfo"

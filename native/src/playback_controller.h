@@ -2,6 +2,7 @@
 #include "backend.h"
 #include "pending_seek_acknowledgement.h"
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace media {
@@ -16,6 +17,9 @@ public:
     bool open(const std::wstring& path, HWND video, HWND controller,
               const std::wstring& choice, std::wstring& error);
     Snapshot poll(SeekAcknowledgementObservation* seekObservation = nullptr);
+    // Optional surface preparation on the UI thread, after the previous engine
+    // retires and just before the next engine opens its output.
+    void setPrepareVideo(std::function<void(HWND)> callback) { prepareVideo_ = std::move(callback); }
     // Borrow only for an immediate advanced call; open/switch/shutdown invalidates it.
     Backend* backend() const noexcept { return active_.get(); }
     bool copyData(HWND sender, const COPYDATASTRUCT& data);
@@ -60,6 +64,7 @@ private:
     Snapshot state_;
     std::optional<Restore> restore_;
     PendingSeekAck pendingSeek_;
+    std::function<void(HWND)> prepareVideo_;
     HWND video_ = nullptr, controller_ = nullptr;
     std::wstring path_, choice_ = L"vlc";
     std::uint64_t generation_ = 0;
