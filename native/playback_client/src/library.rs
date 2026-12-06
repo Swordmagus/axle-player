@@ -199,3 +199,38 @@ pub fn extend_playlist(root: &Path, path: &Path, entries: &[PathBuf]) -> Result<
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn profile(label: &str) -> PathBuf {
+        let dir = std::env::var_os("MEDIA_PLAYER_TEST_ROOT").expect("Set MEDIA_PLAYER_TEST_ROOT");
+        let path = PathBuf::from(dir).join(format!("{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn playlist_preserves_repeated_queue_slots_and_appended_items() {
+        let root = profile("repeated-playlist");
+        let first = root.join("Étude 🎵.wav");
+        let second = root.join("Finale.wav");
+        // Two one-sample mono PCM files. Reading a playlist must not open a decoder.
+        let pcm = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        fs::write(&first, pcm).unwrap();
+        fs::write(&second, pcm).unwrap();
+        let slots = [first.clone(), second, first.clone(), first];
+        assert!(save_queue(&root, &slots[..3]));
+        let playlist = create_playlist(&root, "Encore").unwrap();
+        let queue = list(&root, Source::Queue).unwrap();
+        extend_playlist(&root, &playlist, &queue).unwrap();
+        extend_playlist(&root, &playlist, &slots[3..]).unwrap();
+        assert_eq!(playlist_entries(&playlist).unwrap(), slots);
+
+        let before = fs::read(&playlist).unwrap();
+        assert!(extend_playlist(&root, &playlist, &[PathBuf::from("one.wav\ntwo.wav")]).is_err());
+        assert_eq!(fs::read(&playlist).unwrap(), before);
+    }
+}

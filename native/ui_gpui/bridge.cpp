@@ -679,11 +679,12 @@ bool mp_edit_playlist(const wchar_t* root, const wchar_t* path, const wchar_t* c
             visit(output, current.error.data(), current.error.size());
             return false;
         }
+        // A repeated path is a separate playlist slot, including when the
+        // play queue is saved. Keep the same append order as WinUI.
+        current.entries.reserve(current.entries.size() + count);
         for (std::size_t index = 0; index < count; ++index) {
             if (!files[index] || !*files[index]) return false;
-            const std::wstring entry(files[index]);
-            if (std::find(current.entries.begin(), current.entries.end(), entry) == current.entries.end())
-                current.entries.push_back(entry);
+            current.entries.emplace_back(files[index]);
         }
         auto saved = saveEntries(root, path, current.entries, current.revision);
         if (!saved.ok) visit(output, saved.error.data(), saved.error.size());
