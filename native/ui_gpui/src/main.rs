@@ -665,7 +665,7 @@ impl MediaApp {
             .record(&format!("window {} hwnd {hwnd:x}", std::process::id()));
         view.refresh_libraries(cx);
         if !view.options.files.is_empty() {
-            let paths = std::mem::take(&mut view.options.files);
+            let paths = view.options.files.clone();
             if view.options.disc {
                 view.open_source(paths[0].clone(), true, cx);
             } else {
