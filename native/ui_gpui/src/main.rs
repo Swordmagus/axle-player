@@ -782,6 +782,7 @@ impl MediaApp {
                 self.state.ended(),
                 held,
             ) {
+                self.record_slot("queue-eof");
                 self.select_adjacent(Step::End, cx);
             }
         }
@@ -881,6 +882,7 @@ impl MediaApp {
             && self.open_source(path, false, cx)
         {
             self.queue.replace(paths);
+            self.record_slot("queue-start");
             self.save_queue_profile();
         }
     }
@@ -898,6 +900,15 @@ impl MediaApp {
             && self.open_source(path, false, cx)
         {
             self.queue.select(slot);
+            self.record_slot("queue-start");
+        }
+    }
+
+    fn record_slot(&self, event: &str) {
+        if self.options.trace.is_some()
+            && let Some(slot) = self.queue.selected()
+        {
+            self.options.record(&format!("{event} {slot}"));
         }
     }
 
@@ -1540,6 +1551,8 @@ impl MediaApp {
             && let Some(path) = self.current.clone()
         {
             self.open_source(path, true, cx);
+        } else if step == Step::End {
+            self.record_slot("queue-end");
         }
     }
 
@@ -1678,7 +1691,14 @@ impl MediaApp {
             Command::Native(action, value) => self.native(action, value),
             Command::Previous => self.select_adjacent(Step::Previous, cx),
             Command::Next => self.select_adjacent(Step::Next, cx),
-            Command::Shuffle => self.queue.toggle_shuffle(),
+            Command::Shuffle => {
+                self.queue.toggle_shuffle();
+                self.options.record(if self.queue.shuffled() {
+                    "queue-shuffle on"
+                } else {
+                    "queue-shuffle off"
+                });
+            }
             Command::Repeat => {
                 self.repeat = match self.repeat {
                     Repeat::Off => Repeat::All,

@@ -2310,7 +2310,7 @@ fn menu_popups(
                                             div()
                                                 .id(("menu-heading", index))
                                                 .role(Role::Label)
-                                                .aria_label(label.clone())
+                                                .aria_value(label.clone())
                                                 .child(label),
                                         );
                                 }

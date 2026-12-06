@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$Subtitled,
+    [switch]$ComponentOnly,
     [string]$FrameTool
 )
 $ErrorActionPreference='Stop'
@@ -50,6 +52,21 @@ public static class GpuiWindowKeys {
 }
 '@
 $build=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
+if($ComponentOnly){
+    $Engine=@('mpc-native')
+    $build.shell=$build.componentPackage.shell
+    $build.cache=$build.componentPackage.root
+    $manifest=Get-Content -LiteralPath $build.componentPackage.manifest -Raw | ConvertFrom-Json
+    if($manifest.engine -ne 'mpc-native' -or !$manifest.files.Count){throw 'Invalid MPC component manifest.'}
+    foreach($file in $manifest.files){
+        if((Get-FileHash -LiteralPath (Join-Path $build.cache $file.path)).Hash -ne $file.sha256){
+            throw "Changed MPC component $($file.path)"
+        }
+    }
+    if(@(Get-ChildItem -LiteralPath $build.cache -File -Recurse -Filter '*.exe').Count -ne 1){
+        throw 'The standalone package must have a single executable.'
+    }
+}
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
 if($FrameTool){
@@ -435,6 +452,38 @@ $results=@(foreach($backend in $Engine) {
         if(![GpuiWindowKeys]::Close($dialog,$player.Id)){throw 'Could not cancel the subtitle picker.'}
         $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the dismissed subtitle picker'
         $proof.checks.Add('Grouped language menu opens and cancels the subtitle picker while paused')
+        if($Subtitled){
+            # Use a generated fixture with one embedded text track. Read its
+            # engine-specific name, switch away, and restore the original.
+            $radio=[System.Windows.Automation.ControlType]::RadioButton
+            $null=Invoke-Control 'Subtitle'
+            $null=Invoke-Control 'Subtitle track'
+            $null=Wait-For {Find-Control 'Off' -Type $radio} 'subtitle off choice'
+            $tracks=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,$radio))
+            $names=@($tracks | Where-Object { $_.Current.ProcessId -eq $player.Id -and
+                $_.Current.Name -ne 'Off' } | ForEach-Object {$_.Current.Name})
+            if($names.Count -ne 1){throw 'Expected exactly one embedded subtitle choice.'}
+            $choices=if(Test-Selected 'Off' $true $radio){@($names[0],'Off')}else{@('Off',$names[0])}
+            foreach($name in $choices){
+                $null=Invoke-Control $name -Type $radio
+                $null=Wait-For { !(Find-Control 'Off' -Type $radio) } 'dismissal after a change of track'
+                # Enumerate fresh choices after the asynchronous worker replies.
+                $confirmed=$false
+                for($attempt=0;$attempt -lt 12;$attempt++){
+                    Start-Sleep -Milliseconds 125
+                    $null=Invoke-Control 'Languages and subtitles'
+                    $null=Wait-For {Find-Control 'Off' -Type $radio} 'refreshed track menu'
+                    if(Test-Selected $name $true $radio){$confirmed=$true;break}
+                    $null=Invoke-Control 'Languages and subtitles'
+                    $null=Wait-For { !(Find-Control 'Off' -Type $radio) } 'dismissal before retry'
+                }
+                if(!$confirmed){throw "The backend did not confirm the requested subtitle $name."}
+            }
+            $null=Invoke-Control 'Languages and subtitles'
+            $proof.checks.Add('Embedded track and Off both confirmed by a fresh engine track list')
+        }
 
         foreach($menu in @(
             @('Media','Open file(s)…'),
@@ -579,6 +628,8 @@ $results=@(foreach($backend in $Engine) {
     if($null -eq $proof.exit){break}
 })
 $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;
+    shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;
+    boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
     fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
