@@ -94,7 +94,7 @@ impl MediaApp {
         self.library_query.clear();
     }
 
-    fn update_search(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn update_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_edit.text.trim().to_lowercase();
         if query != self.library_query {
             if self

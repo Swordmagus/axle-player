@@ -342,9 +342,11 @@ fn gallery_tile(
             .block_mouse_except_scroll()
             .when(!menu_open, |button| {
                 button
-                    .invisible()
-                    .group_hover(CARD_HOVER, |style| style.visible())
-                    .focus_visible(|style| style.visible().border_color(rgb(0xffffff)))
+                    // Hidden elements publish accessibility nodes but GPUI
+                    // skips registering their action listeners during paint.
+                    .opacity(0.0)
+                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
+                    .focus_visible(|style| style.opacity(1.0).border_color(rgb(0xffffff)))
             })
     };
     let more = ui_button(
@@ -451,9 +453,9 @@ fn gallery_tile(
             .bg(rgba(0x181818c0))
             .when(!selection_mode && !menu_open, |button| {
                 button
-                    .invisible()
-                    .group_hover(CARD_HOVER, |style| style.visible())
-                    .focus_visible(|style| style.visible().border_color(rgb(0xffffff)))
+                    .opacity(0.0)
+                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
+                    .focus_visible(|style| style.opacity(1.0).border_color(rgb(0xffffff)))
             }),
         )
         .when(!selection_mode, |tile| {

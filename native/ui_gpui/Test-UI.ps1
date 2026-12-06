@@ -403,6 +403,9 @@ $results=@(foreach($backend in $Engine) {
         else {
         $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
         $null=Wait-For { if(Test-Path -LiteralPath $trace){ Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } } 'the real video surface' 19000
+        # Playback can reach the idle timeout during graph startup. Reveal
+        # the controls without changing playback or moving the pointer.
+        Send-OwnedKey 0x24
         $null=Invoke-Control 'Pause'
         $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
         $proof.checks.Add('Pause reflects the backend state')

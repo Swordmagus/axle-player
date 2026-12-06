@@ -204,10 +204,10 @@ index ad733bd..3751e28 100644
 +            let rows = PaintedRows::new(scene, self.width, self.height, background_appearance);
 +            let initial = composition.chrome_rows.width == 0;
 +            copied = composition.copy_chrome(&devices.device_context, target, &rows)?;
-+            if prepare_only && copied != 0 {
-+                // Submit the chrome copies while the pending client rectangle is
-+                // still being calculated. Do not wait on the GPU or the compositor
-+                // inside the system's interactive resize loop.
++            let resized = (rows.width, rows.height)
++                != (composition.chrome_rows.width, composition.chrome_rows.height);
++            if copied != 0 && (prepare_only || resized) {
++                // Submit copies while Windows calculates the new bounds, including F11.
 +                unsafe { devices.device_context.Flush() };
 +            }
 +            let picture_changed = composition.playback.apply(

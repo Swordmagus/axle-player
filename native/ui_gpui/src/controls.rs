@@ -2306,7 +2306,13 @@ fn menu_popups(
                                                 row.border_t_1().border_color(rgba(palette.border))
                                             },
                                         )
-                                        .child(label);
+                                        .child(
+                                            div()
+                                                .id(("menu-heading", index))
+                                                .role(Role::Label)
+                                                .aria_label(label.clone())
+                                                .child(label),
+                                        );
                                 }
                                 let opens_submenu = matches!(command, Command::Submenu(_));
                                 let has_separator = menu_separator(group, command);
