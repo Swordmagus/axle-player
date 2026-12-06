@@ -46,7 +46,7 @@ pub(crate) fn track_menu_anchor(
 ) -> Stateful<Div> {
     let anchors = view.menu_anchors.clone();
     let active = view.menu_anchor() == Some(menu);
-    if matches!(menu, Menu::LibraryCard(_)) && !active {
+    if matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)) && !active {
         return button;
     }
     button.relative().child(
@@ -1832,12 +1832,32 @@ pub(crate) fn menu_rows(
                     (
                         media_title(path),
                         "",
-                        C::AddSelectionToPlaylist(index),
+                        C::AddSelectionToPlaylist(view.browser.playlist_row(index)),
                         true,
                     )
                 }),
         )
         .collect(),
+        Menu::Playlist(target) => {
+            use crate::PlaylistAction::{AddFiles, Enqueue, Play};
+            let selected = view.browser.playlist_selection(target);
+            let playable = selected.is_some_and(|s| s.playable());
+            vec![
+                row("Play", "", C::Playlist(target, Play), playable),
+                row(
+                    "Add to play queue",
+                    "",
+                    C::Playlist(target, Enqueue),
+                    playable,
+                ),
+                row(
+                    "Add files",
+                    "",
+                    C::Playlist(target, AddFiles),
+                    selected.is_some(),
+                ),
+            ]
+        }
         Menu::LibraryCard(card) => {
             let playable = view.browser.card_has_media(view.page, card);
             vec![
@@ -2049,6 +2069,9 @@ fn menu_icon(command: Command, playing: bool) -> Option<&'static str> {
         Command::OpenRecent(_) | Command::Submenu(Menu::Recent) => "\u{e81c}",
         Command::PlayPause if playing => "\u{e769}",
         Command::PlayPause | Command::PlayLibraryCard(_) => "\u{e768}",
+        Command::Playlist(_, crate::PlaylistAction::Play) => "\u{e768}",
+        Command::Playlist(_, crate::PlaylistAction::Enqueue) => "\u{e90b}",
+        Command::Playlist(_, crate::PlaylistAction::AddFiles) => "\u{e710}",
         Command::QueueLibraryCard(_, true) => "\u{e93f}",
         Command::QueueLibraryCard(_, false) | Command::QueueSelection(false) => "\u{e90b}",
         Command::Native(Action::Stop, _) => "\u{e71a}",
@@ -2096,6 +2119,7 @@ fn menu_popups(
                 | Menu::LibraryFolders
                 | Menu::LibraryAddTo
                 | Menu::LibraryCard(_)
+                | Menu::Playlist(_)
         );
     let menu_width = 250.0_f32.min(width - 2.0 * MENU_INSET).max(0.0);
     let full_height = (height - 2.0 * MENU_INSET).max(0.0);
@@ -2107,7 +2131,7 @@ fn menu_popups(
         .take_while(|(group, _, _)| *group != anchor)
         .fold(164.0_f32, |x, (_, _, width)| x + width);
     let trigger = menu_anchor_bounds(view, anchor, window);
-    if matches!(anchor, Menu::LibraryCard(_)) && trigger.is_none() {
+    if matches!(anchor, Menu::LibraryCard(_) | Menu::Playlist(_)) && trigger.is_none() {
         return Vec::new();
     }
     let below = trigger.map_or(if title_menu { TITLE_HEIGHT } else { 92.0 }, |bounds| {

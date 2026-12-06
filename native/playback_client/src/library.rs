@@ -166,6 +166,38 @@ pub fn playlist_entries(path: &Path) -> Option<Vec<PathBuf>> {
     success.then(|| output.into_iter().map(PathBuf::from).collect())
 }
 
+pub fn playlist_matches(path: &Path, query: &str) -> bool {
+    query.is_empty() || media_title(path).to_lowercase().contains(query)
+}
+
+/// The native playback parser rejects empty playlists along with broken ones.
+/// Recognize a blank or header-only owned list so the UI can offer Add files.
+/// Never expand paths here or use a partial list after a native parse failure.
+pub fn owned_playlist_entries(path: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    use std::io::Read;
+
+    if let Some(entries) = playlist_entries(path) {
+        return Ok(entries);
+    }
+    // The native writer's empty file contains a header and a title of at most
+    // 100 Unicode characters. Bound the fallback read even for malformed files.
+    let mut header = String::new();
+    let valid = std::fs::File::open(path)
+        .and_then(|file| file.take(4097).read_to_string(&mut header))
+        .is_ok_and(|size| size <= 4096);
+    if valid
+        && !header.contains('\0')
+        && header
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .all(|line| line.is_empty() || line == "#EXTM3U" || line.starts_with("#PLAYLIST:"))
+    {
+        Ok(Vec::new())
+    } else {
+        Err("Could not read this playlist. Check the file and select it again.")
+    }
+}
+
 pub fn create_playlist(root: &Path, title: &str) -> Result<PathBuf, String> {
     let root = wide(root)?;
     let title = wide(title).map_err(|_| "Enter a valid playlist name.")?;
@@ -232,5 +264,32 @@ mod tests {
         let before = fs::read(&playlist).unwrap();
         assert!(extend_playlist(&root, &playlist, &[PathBuf::from("one.wav\ntwo.wav")]).is_err());
         assert_eq!(fs::read(&playlist).unwrap(), before);
+    }
+
+    #[test]
+    fn owned_playlist_distinguishes_empty_nested_and_invalid_files() {
+        let root = profile("playlist-library");
+        let playlist = create_playlist(&root, "SoirÉe 🎵").unwrap();
+        assert!(playlist_matches(&playlist, "soirée"));
+        assert!(!playlist_matches(&playlist, "morning"));
+        assert!(owned_playlist_entries(&playlist).unwrap().is_empty());
+
+        let nested = create_playlist(&root, "One").unwrap();
+        fs::write(&nested, "finale.flac\n").unwrap();
+        fs::write(&playlist, "One.m3u8\nOne.m3u8\n").unwrap();
+        let track = playlist.with_file_name("finale.flac");
+        assert_eq!(
+            owned_playlist_entries(&playlist).unwrap(),
+            [track.clone(), track]
+        );
+        // A bad second item must reject the entire playlist, including the first.
+        for bad in [
+            "One.m3u8\nmissing.m3u8",
+            "SoirÉe 🎵.m3u8",
+            "#PLAYLIST:bad\0",
+        ] {
+            fs::write(&playlist, bad).unwrap();
+            assert!(owned_playlist_entries(&playlist).is_err(), "{bad}");
+        }
     }
 }

@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use appearance::{Appearance, CaptionStyle, Palette, Theme};
-use browser::{Browser, LibraryCard, SettingsSection};
+use browser::{Browser, LibraryCard, PlaylistAction, PlaylistRow, SettingsSection};
 use gpui::{
     Application, Bounds, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels,
     PromptLevel, Render, RenderImage, ScrollHandle, SharedString, TitlebarOptions, Window,
@@ -282,6 +282,7 @@ enum Menu {
     LibraryFolders,
     LibraryAddTo,
     LibraryCard(LibraryCard),
+    Playlist(PlaylistRow),
 }
 
 impl Menu {
@@ -439,13 +440,11 @@ enum Command {
     ClearSelection,
     PlayLibrary(bool),
     QueueSelection(bool),
-    AddSelectionToPlaylist(usize),
+    AddSelectionToPlaylist(PlaylistRow),
     ClearQueue,
     PlayQueueItem(usize),
     CreatePlaylist(bool),
-    SelectPlaylist(usize),
-    AddPlaylistFiles,
-    PlaySelectedPlaylist,
+    Playlist(PlaylistRow, PlaylistAction),
     PlayLibraryCard(LibraryCard),
     QueueLibraryCard(LibraryCard, bool),
     Equalizer,
@@ -510,6 +509,7 @@ struct MediaApp {
     library_query: String,
     search_edit: search::SearchEdit,
     search_focus: FocusHandle,
+    playlist_add_focus: FocusHandle,
     navigation: Option<Navigation>,
     next_navigation: Instant,
     page: Page,
@@ -635,6 +635,7 @@ impl MediaApp {
             library_query: String::new(),
             search_edit: search::SearchEdit::default(),
             search_focus: cx.focus_handle(),
+            playlist_add_focus: cx.focus_handle().tab_stop(true),
             navigation: None,
             next_navigation: Instant::now(),
             page: Page::Home,
@@ -1050,9 +1051,12 @@ impl MediaApp {
                 .into(),
             ),
         });
-        let playlist = (picker == Picker::PlaylistFiles)
-            .then(|| self.browser.selected_playlist.clone())
-            .flatten();
+        let playlist = self
+            .browser
+            .selected_playlist
+            .as_ref()
+            .filter(|_| picker == Picker::PlaylistFiles)
+            .map(|s| s.path.clone());
         let generation = self.state.generation;
         self.open_request = self.open_request.wrapping_add(1);
         let request = self.open_request;
@@ -1103,15 +1107,27 @@ impl MediaApp {
                         view.change_folder(picker == Picker::LibraryMusic, path, true, cx);
                     }
                 } else if picker == Picker::PlaylistFiles {
-                    if let Some(list) = playlist {
-                        let entries: Vec<_> = paths
-                            .into_iter()
-                            .filter(|path| media_extension(path).is_some())
-                            .collect();
-                        if !entries.is_empty() {
-                            view.add_playlist_entries(list, &entries);
+                    if let Some(list) = playlist
+                        && !view.closing
+                        && !view.now_playing
+                        && view.page == Page::Playlists
+                        && view
+                            .browser
+                            .selected_playlist
+                            .as_ref()
+                            .is_some_and(|s| s.path == list)
+                        && !paths.is_empty()
+                    {
+                        if paths.iter().all(|path| media_extension(path).is_some()) {
+                            view.add_playlist_entries(list, &paths, cx);
+                        } else {
+                            view.error = Some(
+                                "Choose supported audio or video files. No files were added."
+                                    .into(),
+                            );
                         }
                     }
+                    cx.notify();
                 } else if paths.is_empty() {
                     view.error = Some("The folder contains no supported media files".into());
                     cx.notify();
@@ -1232,6 +1248,7 @@ impl MediaApp {
                 let title = text.to_owned();
                 if self.create_owned_playlist(&title, cx) {
                     self.close_entry(window, cx);
+                    window.focus(&self.playlist_add_focus, cx);
                 } else if let Some(entry) = self.entry.as_mut() {
                     entry.error = true;
                 }
@@ -1482,7 +1499,7 @@ impl MediaApp {
         self.menu_scrolls.borrow_mut().clear();
         self.menu_anchors
             .borrow_mut()
-            .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_)));
+            .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)));
         self.volume_drag = false;
     }
 
@@ -1559,7 +1576,19 @@ impl MediaApp {
             Command::ToggleMenu(menu) => {
                 self.dismiss_menu();
                 if previous_anchor != Some(menu) {
-                    self.prepare_menu(menu);
+                    if let Menu::Playlist(row) = menu {
+                        if self.browser.playlist_selection(row).is_none() {
+                            self.playlist_action(row, PlaylistAction::Select, window, cx);
+                        }
+                        if self.browser.playlist_selection(row).is_some()
+                            && self.page == Page::Playlists
+                            && !self.now_playing
+                        {
+                            self.prepare_menu(menu);
+                        }
+                    } else {
+                        self.prepare_menu(menu);
+                    }
                 }
             }
             Command::Submenu(menu) => {
@@ -1665,6 +1694,7 @@ impl MediaApp {
                     self.page_animation = self.page_animation.wrapping_add(1);
                     self.clear_search();
                     self.browser.selected.clear();
+                    self.browser.selected_playlist = None;
                 }
                 self.page = page;
                 self.now_playing = false;
@@ -1753,9 +1783,9 @@ impl MediaApp {
                 }
             }
             Command::QueueSelection(next) => self.queue_selection(next),
-            Command::AddSelectionToPlaylist(index) => {
-                if let Some(playlist) = self.browser.data.playlists.get(index).cloned() {
-                    self.add_playlist_entries(playlist, &self.library_selection(true));
+            Command::AddSelectionToPlaylist(row) => {
+                if let Some(playlist) = self.browser.playlist_path(row).cloned() {
+                    self.add_playlist_entries(playlist, &self.library_selection(true), cx);
                 }
             }
             Command::ClearQueue => {
@@ -1766,17 +1796,7 @@ impl MediaApp {
             }
             Command::PlayQueueItem(index) => self.open_slot(index, cx),
             Command::CreatePlaylist(from_queue) => self.request_playlist(from_queue, window, cx),
-            Command::SelectPlaylist(index) => {
-                if let Some(path) = self.browser.data.playlists.get(index).cloned() {
-                    self.select_playlist(path, false, cx);
-                }
-            }
-            Command::PlaySelectedPlaylist => {
-                if let Some(path) = self.browser.selected_playlist.clone() {
-                    self.select_playlist(path, true, cx);
-                }
-            }
-            Command::AddPlaylistFiles => self.add_playlist_files(window, cx),
+            Command::Playlist(row, action) => self.playlist_action(row, action, window, cx),
             Command::PlayLibraryCard(card) => match card {
                 LibraryCard::Media(_) => {
                     if let Some(path) = self.browser.card_path(self.page, card) {

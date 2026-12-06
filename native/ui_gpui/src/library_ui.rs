@@ -1,6 +1,5 @@
 use std::{
     ops::Range,
-    path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -13,7 +12,7 @@ use gpui::{
 use crate::{
     Command, MediaApp, Menu, Page,
     appearance::{Palette, Theme},
-    browser::{LibraryCard, SettingsSection},
+    browser::{LibraryCard, PlaylistAction, SettingsSection},
     controls::{button, glyph, menu_toggle, system_glyph, track_menu_anchor, ui_button},
     media_title,
 };
@@ -714,32 +713,94 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         })
 }
 
-fn list_row(
-    view: &MediaApp,
-    id: (&'static str, usize),
-    path: &Path,
-    command: Command,
-    selected: bool,
-    cx: &Context<MediaApp>,
-) -> Stateful<Div> {
+fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let row = view.browser.playlist_row(index);
+    let path = &view.browser.data.playlists[index];
+    let selected = view.browser.playlist_selection(row);
     let title = media_title(path);
+    let status = selected.map(|s| s.status());
+    let menu = Menu::Playlist(row);
     let palette = view.palette();
-    ui_button(id, title.clone(), command, true, cx)
+    let more = ui_button(
+        "playlist-options",
+        format!("More options for {title}"),
+        Command::ToggleMenu(menu),
+        true,
+        cx,
+    )
+    .flex_none()
+    .size(px(32.0))
+    .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+    .child(glyph("\u{e712}", 14.0));
+    div()
+        .id(("playlist", index))
         .w_full()
         .h(px(48.0))
-        .justify_start()
-        .px(px(12.0))
-        .gap(px(12.0))
-        .when(selected, |row| row.bg(rgba(palette.hover)))
-        .child(glyph(
-            if id.0 == "playlist" {
-                "\u{ed3b}"
-            } else {
-                "\u{e768}"
-            },
-            16.0,
+        .flex()
+        .items_center()
+        .pr(px(8.0))
+        .rounded(px(4.0))
+        .when(selected.is_some(), |row| row.bg(rgba(palette.hover)))
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            cx.listener(move |view, _, window, cx| {
+                cx.stop_propagation();
+                view.command(Command::ToggleMenu(menu), window, cx);
+            }),
+        )
+        .on_key_down(
+            cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f10" && event.keystroke.modifiers.shift && !event.is_held
+                {
+                    cx.stop_propagation();
+                    view.command(Command::ToggleMenu(menu), window, cx);
+                }
+            }),
+        )
+        .child(
+            ui_button(
+                "select-playlist",
+                title.clone(),
+                Command::Playlist(row, PlaylistAction::Select),
+                true,
+                cx,
+            )
+            .role(Role::ListBoxOption)
+            .aria_selected(selected.is_some())
+            .aria_description(status.clone().unwrap_or_else(|| "Select playlist".into()))
+            .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .justify_start()
+            .px(px(12.0))
+            .gap(px(12.0))
+            .child(glyph("\u{ed3b}", 16.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(title))
+                    .when_some(status, |content, text| {
+                        content.child(
+                            div()
+                                .id("playlist-status")
+                                .role(Role::Status)
+                                .aria_label(text.clone())
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.muted))
+                                .child(text),
+                        )
+                    }),
+            ),
+        )
+        .child(track_menu_anchor(
+            menu_toggle(more, view, menu, cx),
+            view,
+            menu,
         ))
-        .child(div().min_w(px(0.0)).truncate().child(title))
 }
 
 fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
@@ -835,13 +896,15 @@ fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         .playlists
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            media_title(item)
-                .to_lowercase()
-                .contains(&view.library_query)
-        })
+        .filter(|(_, item)| crate::library::playlist_matches(item, &view.library_query))
         .map(|(index, _)| index)
         .collect();
+    let selected = indices.iter().find_map(|&index| {
+        let row = view.browser.playlist_row(index);
+        view.browser
+            .playlist_selection(row)
+            .map(|s| (row, s.playable()))
+    });
     div()
         .pt(px(20.0))
         .flex()
@@ -863,50 +926,72 @@ fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                     palette,
                     cx,
                 ))
-                .when(view.browser.selected_playlist.is_some(), |bar| {
-                    bar.child(command_button(
-                        "play-playlist",
-                        "Play playlist",
-                        "\u{e768}",
-                        Command::PlaySelectedPlaylist,
-                        false,
-                        palette,
-                        cx,
-                    ))
-                    .child(command_button(
-                        "add-playlist-files",
-                        "Add files",
-                        "\u{e710}",
-                        Command::AddPlaylistFiles,
-                        false,
-                        palette,
-                        cx,
-                    ))
+                .when_some(selected, |bar, (row, playable)| {
+                    bar.when(playable, |bar| {
+                        bar.child(command_button(
+                            "play-playlist",
+                            "Play playlist",
+                            "\u{e768}",
+                            Command::Playlist(row, PlaylistAction::Play),
+                            false,
+                            palette,
+                            cx,
+                        ))
+                        .child(command_button(
+                            "queue-playlist",
+                            "Add to play queue",
+                            "\u{e90b}",
+                            Command::Playlist(row, PlaylistAction::Enqueue),
+                            false,
+                            palette,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        command_button(
+                            "add-playlist-files",
+                            "Add files",
+                            "\u{e710}",
+                            Command::Playlist(row, PlaylistAction::AddFiles),
+                            false,
+                            palette,
+                            cx,
+                        )
+                        .track_focus(&view.playlist_add_focus),
+                    )
                 }),
         )
-        .child(
-            uniform_list(
-                "playlist-list",
-                indices.len(),
-                cx.processor(move |view, range: Range<usize>, _, cx| {
-                    range
-                        .map(|row| {
-                            let index = indices[row];
-                            let path = &view.browser.data.playlists[index];
-                            list_row(
-                                view,
-                                ("playlist", index),
-                                path,
-                                Command::SelectPlaylist(index),
-                                view.browser.selected_playlist.as_ref() == Some(path),
-                                cx,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }),
+        .when(indices.is_empty(), |column| {
+            column.child(
+                div()
+                    .id("playlist-no-matches")
+                    .role(Role::Status)
+                    .aria_label("No matching playlists")
+                    .child("No matching playlists"),
             )
-            .flex_1()
-            .min_h(px(0.0)),
+        })
+        .child(
+            div()
+                .id("saved-playlists")
+                .role(Role::ListBox)
+                .aria_label("Saved playlists")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    uniform_list(
+                        "playlist-list",
+                        indices.len(),
+                        cx.processor(move |view, range: Range<usize>, _, cx| {
+                            range
+                                .map(|row| playlist_row(view, indices[row], cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h(px(0.0)),
+                ),
         )
 }
 

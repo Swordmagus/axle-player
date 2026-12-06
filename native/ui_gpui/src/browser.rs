@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, Window};
+use gpui::{Context, Task, Window};
 
 use crate::{
     EntryKind, MediaApp, Page, Picker,
@@ -24,6 +24,51 @@ pub enum SettingsSection {
 pub enum LibraryCard {
     Folder(usize),
     Media(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlaylistRow {
+    index: usize,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistAction {
+    Select,
+    Play,
+    Enqueue,
+    AddFiles,
+}
+
+pub struct SelectedPlaylist {
+    pub path: PathBuf,
+    pub count: Option<Result<usize, &'static str>>,
+    pub queued: bool,
+    // Replacing the selection cancels its pending UI completion, even if the
+    // user selected the same path again while the native reader was running.
+    _read: Task<()>,
+}
+
+impl SelectedPlaylist {
+    pub fn playable(&self) -> bool {
+        matches!(self.count, Some(Ok(n)) if n > 0)
+    }
+
+    pub fn status(&self) -> String {
+        match self.count {
+            None => "Reading playlist…".into(),
+            Some(Err(error)) => error.into(),
+            Some(Ok(0)) => "This playlist is empty. Add files to get started.".into(),
+            Some(Ok(n)) => {
+                let items = if n == 1 { "item" } else { "items" };
+                if self.queued {
+                    format!("Added {n} {items} to the play queue.")
+                } else {
+                    format!("{n} {items}")
+                }
+            }
+        }
+    }
 }
 
 pub struct VideoFolder {
@@ -111,7 +156,8 @@ pub struct Browser {
     pub scanning: bool,
     pub ready: bool,
     pub refresh_again: bool,
-    pub selected_playlist: Option<PathBuf>,
+    pub selected_playlist: Option<SelectedPlaylist>,
+    playlist_revision: u64,
     pub durations: HashMap<PathBuf, Option<u64>>,
     duration_queue: VecDeque<PathBuf>,
     duration_active: usize,
@@ -133,6 +179,7 @@ impl Default for Browser {
             ready: false,
             refresh_again: false,
             selected_playlist: None,
+            playlist_revision: 0,
             durations: HashMap::new(),
             duration_queue: VecDeque::new(),
             duration_active: 0,
@@ -143,6 +190,25 @@ impl Default for Browser {
 }
 
 impl Browser {
+    pub fn playlist_row(&self, index: usize) -> PlaylistRow {
+        PlaylistRow {
+            index,
+            revision: self.playlist_revision,
+        }
+    }
+
+    pub fn playlist_path(&self, row: PlaylistRow) -> Option<&PathBuf> {
+        self.data
+            .playlists
+            .get(row.index)
+            .filter(|_| row.revision == self.playlist_revision)
+    }
+
+    pub fn playlist_selection(&self, row: PlaylistRow) -> Option<&SelectedPlaylist> {
+        let path = self.playlist_path(row)?;
+        self.selected_playlist.as_ref().filter(|s| &s.path == path)
+    }
+
     pub fn items(&self, page: Page) -> &[MediaItem] {
         if page == Page::Music {
             &self.data.music
@@ -360,13 +426,29 @@ impl MediaApp {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if view.closing {
+                    return;
+                }
+                view.browser.scanning = false;
+                // A write or folder change requested a new snapshot. Do not
+                // revert selection or publish a list that predates the change.
+                if std::mem::take(&mut view.browser.refresh_again) {
+                    view.refresh_libraries(cx);
+                    return;
+                }
                 if loaded.is_some()
-                    && matches!(view.menu_anchor(), Some(crate::Menu::LibraryCard(_)))
+                    && matches!(
+                        view.menu_anchor(),
+                        Some(
+                            crate::Menu::LibraryCard(_)
+                                | crate::Menu::LibraryAddTo
+                                | crate::Menu::Playlist(_)
+                        )
+                    )
                 {
                     view.dismiss_menu();
                 }
                 let browser = &mut view.browser;
-                browser.scanning = false;
                 browser.ready = true;
                 if let Some(mut data) = loaded {
                     MediaItem::sort(&mut data.music, browser.sort);
@@ -392,10 +474,11 @@ impl MediaApp {
                     if browser
                         .selected_playlist
                         .as_ref()
-                        .is_some_and(|path| !data.playlists.contains(path))
+                        .is_some_and(|s| !data.playlists.contains(&s.path))
                     {
                         browser.selected_playlist = None;
                     }
+                    browser.playlist_revision = browser.playlist_revision.wrapping_add(1);
                     browser.data = data;
                     browser.duration_epoch = browser.duration_epoch.wrapping_add(1);
                     browser.durations.clear();
@@ -403,9 +486,6 @@ impl MediaApp {
                     view.queue_thumbnails(cx);
                 } else {
                     view.error = Some("Could not refresh the library folders.".into());
-                }
-                if std::mem::take(&mut view.browser.refresh_again) && !view.closing {
-                    view.refresh_libraries(cx);
                 }
                 cx.notify();
             });
@@ -529,14 +609,18 @@ impl MediaApp {
                 if !items.is_empty()
                     && let Err(error) = library::extend_playlist(profile, &path, &items)
                 {
-                    self.error = Some(error.into());
+                    self.error = Some(
+                        format!("Created the playlist but could not add the items. {error}").into(),
+                    );
                 }
-                self.browser.selected_playlist = Some(path);
+                self.browser.data.playlists.insert(0, path.clone());
+                self.browser.playlist_revision = self.browser.playlist_revision.wrapping_add(1);
+                self.browser.refresh_again |= self.browser.scanning;
                 self.page = Page::Playlists;
                 self.now_playing = false;
                 self.browser.selected.clear();
                 self.clear_search();
-                self.refresh_libraries(cx);
+                self.read_playlist(path, PlaylistAction::Select, cx);
                 true
             }
             Err(error) => {
@@ -546,30 +630,93 @@ impl MediaApp {
         }
     }
 
-    pub(crate) fn select_playlist(&mut self, path: PathBuf, play: bool, cx: &mut Context<Self>) {
-        self.browser.selected_playlist = Some(path.clone());
-        if play {
-            if let Some(files) = library::playlist_entries(&path) {
-                self.open(files, cx);
-            } else {
-                self.error = Some("This playlist has no playable entries.".into());
-            }
+    pub(crate) fn playlist_action(
+        &mut self,
+        row: PlaylistRow,
+        action: PlaylistAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Playlists || self.now_playing {
+            return;
+        }
+        let Some(path) = self.browser.playlist_path(row).cloned() else {
+            return;
+        };
+        if !library::playlist_matches(&path, &self.library_query)
+            || (action != PlaylistAction::Select && self.browser.playlist_selection(row).is_none())
+        {
+            return;
+        }
+        if action == PlaylistAction::AddFiles {
+            self.open_picker(Picker::PlaylistFiles, window, cx);
+        } else {
+            self.read_playlist(path, action, cx);
         }
     }
 
-    pub(crate) fn add_playlist_entries(&mut self, path: PathBuf, entries: &[PathBuf]) {
+    fn read_playlist(&mut self, path: PathBuf, action: PlaylistAction, cx: &mut Context<Self>) {
+        // Read the file again before acting. A stale preview must not replace
+        // the queue if the playlist has changed or is no longer readable.
+        let request = self.open_request;
+        let file = path.clone();
+        let read = cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { library::owned_playlist_entries(&file) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                let Some(selected) = &mut view.browser.selected_playlist else {
+                    return;
+                };
+                selected.count = Some(result.as_ref().map(Vec::len).map_err(|e| *e));
+                cx.notify();
+                if view.closing
+                    || view.now_playing
+                    || view.page != Page::Playlists
+                    || request != view.open_request
+                    || !selected.playable()
+                {
+                    return;
+                }
+                if let Ok(items) = result {
+                    match action {
+                        PlaylistAction::Play => view.open(items, cx),
+                        PlaylistAction::Enqueue => {
+                            let length = view.queue.len() + items.len();
+                            view.enqueue(items, false);
+                            if let Some(selected) = &mut view.browser.selected_playlist {
+                                selected.queued = view.queue.len() == length;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        });
+        self.browser.selected_playlist = Some(SelectedPlaylist {
+            path,
+            count: None,
+            queued: false,
+            _read: read,
+        });
+    }
+
+    pub(crate) fn add_playlist_entries(
+        &mut self,
+        path: PathBuf,
+        entries: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
         if let Some(profile) = &self.options.profile {
             if let Err(error) = library::extend_playlist(profile, &path, entries) {
                 self.error = Some(error.into());
             } else {
                 self.browser.selected.clear();
+                if self.page == Page::Playlists {
+                    self.read_playlist(path, PlaylistAction::Select, cx);
+                }
             }
-        }
-    }
-
-    pub(crate) fn add_playlist_files(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.browser.selected_playlist.is_some() {
-            self.open_picker(Picker::PlaylistFiles, window, cx);
         }
     }
 

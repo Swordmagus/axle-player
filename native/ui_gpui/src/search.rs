@@ -97,6 +97,18 @@ impl MediaApp {
     fn update_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let query = self.search_edit.text.trim().to_lowercase();
         if query != self.library_query {
+            if self
+                .browser
+                .selected_playlist
+                .as_ref()
+                .is_some_and(|s| !crate::library::playlist_matches(&s.path, &query))
+            {
+                self.browser.selected_playlist = None;
+                if matches!(self.menu_anchor(), Some(crate::Menu::Playlist(_))) {
+                    self.dismiss_menu();
+                    self.sync_menu_focus(window, cx);
+                }
+            }
             self.library_query = query;
             self.browser.selected.clear();
         }

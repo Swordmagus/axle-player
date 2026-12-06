@@ -234,6 +234,57 @@ function Test-Library {
     $null=Wait-For {Find-Control 'Add files' -Enabled} 'add files to saved playlist'
     $proof.checks.Add('Save as playlist writes a playable list with both queue entries')
 
+    $itemType=[System.Windows.Automation.ControlType]::ListItem
+    $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+    $more="More options for $($list.BaseName)"
+    $null=Wait-For {Test-Selected $list.BaseName $true $itemType} 'selected saved playlist'
+    $null=Invoke-Control $more
+    $null=Wait-For {Find-Control 'Play' -Type $menuItem -Enabled} 'playlist Play command'
+    $null=Wait-For {Find-Control 'Add files' -Type $menuItem -Enabled} 'playlist Add files command'
+    $null=Wait-For {Find-Control 'Add to play queue' -Type $menuItem -Enabled} 'playlist queue command'
+    Send-OwnedKey 0x24 # Home
+    Send-OwnedKey 0x28 # Down
+    Send-OwnedKey 0x0d # Enter
+    $expected=@("Q`t$video\Alpha.mp4","Q`t$video\Zulu.mp4") * 2
+    $null=Wait-For {
+        $actual=@((Read-ProfileText $libraryFile) -split '\r?\n' | Where-Object {$_ -like "Q`t*"})
+        ($actual -join "`n") -ceq ($expected -join "`n")
+    } 'playlist appended without removing repeated queue entries'
+    $proof.checks.Add('The playlist menu appends both entries in order from the keyboard and preserves the existing queue')
+
+    $search=Wait-For {Find-Control 'Search this page' -Enabled} 'playlist search field'
+    $search.SetFocus()
+    $null=Wait-For {(Find-Control 'Search this page').Current.HasKeyboardFocus} 'playlist search focus'
+    Send-OwnedKey 0x58 # X does not occur in regression
+    $null=Wait-For {Find-Control 'No matching playlists'} 'filtered playlist view'
+    foreach($label in 'Play playlist','Add to play queue','Add files'){
+        if(Find-Control $label){throw "The filtered playlist still exposes $label."}
+    }
+    $null=Invoke-Control 'Clear search'
+    $null=Wait-For {Test-Selected $list.BaseName $false $itemType} 'selection reset after the filter hid the row'
+    $proof.checks.Add('Filtering a playlist clears its selection and all edit and playback actions')
+
+    $null=Invoke-Control 'New playlist'
+    $null=Wait-For {Find-Control 'Create' -Enabled} 'empty playlist name prompt'
+    foreach($key in [char[]]'empty'){Send-OwnedKey ([uint32][char]::ToUpperInvariant($key))}
+    $null=Invoke-Control 'Create'
+    $null=Wait-For {Find-Control 'This playlist is empty. Add files to get started.'} 'empty playlist guidance'
+    if((Find-Control 'Play playlist') -or (Find-Control 'Add to play queue')){
+        throw 'An empty playlist offers a playback action.'
+    }
+    $before=(Get-FileHash -LiteralPath "$profile/userdata/playlists/empty.m3u8").Hash
+    $null=Invoke-Control 'Add files'
+    $dialog=Wait-For {
+        $dialogWindow=[GpuiWindowKeys]::FindDialog($player.Id)
+        if($dialogWindow -ne [IntPtr]::Zero){$dialogWindow}
+    } 'the owned playlist file picker'
+    if(![GpuiWindowKeys]::Close($dialog,$player.Id)){throw 'Could not cancel the owned file picker.'}
+    $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the canceled file picker'
+    if((Get-FileHash -LiteralPath "$profile/userdata/playlists/empty.m3u8").Hash -ne $before){
+        throw 'Canceling the picker changed the playlist.'
+    }
+    $proof.checks.Add('An empty playlist offers Add files and canceling the native picker preserves its bytes')
+
     $null=Invoke-Control 'Settings'
     $null=Invoke-Control 'App theme'
     $radio=[System.Windows.Automation.ControlType]::RadioButton
