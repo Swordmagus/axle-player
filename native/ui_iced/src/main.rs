@@ -18,6 +18,7 @@ use std::{
 #[derive(Clone)]
 struct Options {
     path: OsString,
+    assets: PathBuf,
     runtime: PathBuf,
     worker: PathBuf,
     engine: Engine,
@@ -29,15 +30,19 @@ impl Options {
     fn read() -> Result<Self, String> {
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let bin = program.parent().ok_or("Missing executable directory")?;
+        Self::parse(bin, std::env::args_os().skip(1))
+    }
+
+    fn parse(bin: &Path, mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let mut options = Self {
             path: OsString::new(),
+            assets: bin.join("reference-assets"),
             runtime: bin.join("../.."),
             worker: bin.join("MediaPlayer.VlcWorker.exe"),
             engine: Engine::Vlc,
             trace: OsString::new(),
             title: "Iced playback comparison".into(),
         };
-        let mut args = std::env::args_os().skip(1);
         while let Some(key) = args.next() {
             let value = args
                 .next()
@@ -45,6 +50,7 @@ impl Options {
             match key.to_str() {
                 Some("--open") => options.path = value,
                 Some("--runtime-root") => options.runtime = value.into(),
+                Some("--reference-assets") => options.assets = value.into(),
                 Some("--worker") => options.worker = value.into(),
                 Some("--trace") => options.trace = value,
                 Some("--test-window-title") => options.title = value.to_string_lossy().into_owned(),
@@ -293,14 +299,35 @@ fn subscription(probe: &Probe) -> Subscription<Message> {
     }
 }
 
+#[test]
+fn engine_override_keeps_the_shell_assets() {
+    let bin = PathBuf::from(std::env::var_os("MEDIA_PLAYER_BRIDGE_DIR").unwrap());
+    let runtime = std::env::var_os("MEDIA_PLAYER_TEST_MPC_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| bin.join("../../../mpc-components"));
+    let options = Options::parse(
+        &bin,
+        [
+            "--open".into(),
+            "viewport-pattern.mp4".into(),
+            "--backend".into(),
+            "mpc-native".into(),
+            "--runtime-root".into(),
+            runtime.into_os_string(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    assert!(options.engine.available(&options.runtime, &options.worker));
+    assert!(!Engine::Mpc.available(&options.runtime, &options.worker));
+    assert_eq!(options.assets, bin.join("reference-assets"));
+    assert!(options.assets.join("MediaPlayerIcons.ttf").is_file());
+}
+
 fn main() -> iced::Result {
     let options = Options::read().unwrap_or_else(|message| panic!("{message}"));
-    let icons = std::fs::read(
-        options
-            .runtime
-            .join("artifacts/native-gpui/reference-assets/MediaPlayerIcons.ttf"),
-    )
-    .expect("The local reference icon font is missing");
+    let icons = std::fs::read(options.assets.join("MediaPlayerIcons.ttf"))
+        .expect("The local reference icon font is missing");
     iced::application(
         move || Probe::new(options.clone()),
         Probe::update,
