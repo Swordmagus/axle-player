@@ -5,6 +5,7 @@
 mod ffi;
 pub mod library;
 mod model;
+pub mod queue;
 mod session;
 pub mod viewport;
 

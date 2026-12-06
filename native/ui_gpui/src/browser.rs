@@ -493,25 +493,14 @@ impl MediaApp {
         self.browser.selected.clear();
     }
 
-    pub(crate) fn enqueue(&mut self, mut items: Vec<PathBuf>, next: bool) {
+    pub(crate) fn enqueue(&mut self, items: Vec<PathBuf>, next: bool) {
         if items.is_empty() {
             return;
         }
-        let at = if next {
-            items.retain(|path| self.current.as_ref() != Some(path));
-            let scheduled: HashSet<_> = items.iter().collect();
-            self.queue.retain(|path| !scheduled.contains(path));
-            self.current
-                .as_ref()
-                .and_then(|current| self.queue.iter().position(|path| path == current))
-                .map_or(0, |position| position + 1)
-        } else {
-            let queued: HashSet<_> = self.queue.iter().collect();
-            items.retain(|path| !queued.contains(path));
-            self.queue.len()
-        };
-        self.queue.splice(at..at, items);
-        self.save_queue_profile();
+        match self.queue.enqueue(items, next) {
+            Ok(()) => self.save_queue_profile(),
+            Err(message) => self.error = Some(message.into()),
+        }
     }
 
     pub(crate) fn request_playlist(
@@ -521,7 +510,7 @@ impl MediaApp {
         cx: &mut Context<Self>,
     ) {
         self.browser.draft_playlist = if queue {
-            self.queue.clone()
+            self.queue.to_vec()
         } else if matches!(self.page, Page::Music | Page::Videos) {
             self.library_selection(true)
         } else {

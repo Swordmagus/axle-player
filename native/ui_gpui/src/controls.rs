@@ -682,7 +682,12 @@ fn transport(
 ) -> Stateful<Div> {
     let has_media = view.current.is_some();
     let size = layout.play_size as f32;
-    let shuffle = if view.shuffle { "\u{e8b1}" } else { "\u{e30d}" };
+    let can_play = has_media || !view.queue.is_empty();
+    let shuffle = if view.queue.shuffled() {
+        "\u{e8b1}"
+    } else {
+        "\u{e30d}"
+    };
     let repeat = match view.repeat {
         Repeat::Off => "\u{f5e7}",
         Repeat::All => "\u{e8ee}",
@@ -720,7 +725,7 @@ fn transport(
                 "Shuffle",
                 shuffle,
                 Command::Shuffle,
-                has_media,
+                can_play,
                 cx,
             ))
         })
@@ -730,7 +735,7 @@ fn transport(
                 "Previous",
                 "\u{e622}",
                 Command::Previous,
-                has_media,
+                view.can_previous(),
                 cx,
             ))
         })
@@ -761,7 +766,7 @@ fn transport(
                 "Next",
                 "\u{e623}",
                 Command::Next,
-                has_media,
+                view.can_next(),
                 cx,
             ))
         })
@@ -771,7 +776,7 @@ fn transport(
                 "Repeat",
                 repeat,
                 Command::Repeat,
-                has_media,
+                can_play,
                 cx,
             ))
         });
@@ -1363,6 +1368,7 @@ pub(crate) fn menu_rows(
 ) -> Vec<(SharedString, &'static str, Command, bool)> {
     use Command as C;
     let has_media = view.current.is_some();
+    let can_play = has_media || !view.queue.is_empty();
     let ready = view.state.ready();
     let supports = |feature| view.state.supports(feature);
     let resume_label = if view.state.playing() {
@@ -1467,10 +1473,10 @@ pub(crate) fn menu_rows(
             .map(|(index, path)| (media_title(path), "", C::OpenRecent(index), true))
             .collect(),
         Menu::Playback => vec![
-            row(resume_label, "Space", C::PlayPause, has_media),
+            row(resume_label, "Space", C::PlayPause, can_play),
             row("Stop", "", C::Native(Action::Stop, 0.0), has_media),
-            row("Previous", "", C::Previous, view.queue.len() > 1),
-            row("Next", "", C::Next, view.queue.len() > 1),
+            row("Previous", "", C::Previous, view.can_previous()),
+            row("Next", "", C::Next, view.can_next()),
             row(
                 "Back 10 seconds",
                 "←",
@@ -1529,16 +1535,16 @@ pub(crate) fn menu_rows(
                 ready && supports(Capability::Chapters),
             ),
             row(
-                if view.shuffle {
+                if view.queue.shuffled() {
                     "Shuffle off"
                 } else {
                     "Shuffle on"
                 },
                 "",
                 C::Shuffle,
-                has_media,
+                can_play,
             ),
-            row("Cycle repeat mode", "", C::Repeat, has_media),
+            row("Cycle repeat mode", "", C::Repeat, can_play),
             row(
                 "Advanced controls",
                 "›",
@@ -1925,9 +1931,9 @@ pub(crate) fn menu_rows(
             ),
             row(
                 "Shuffle",
-                if view.shuffle { "✓" } else { "" },
+                if view.queue.shuffled() { "✓" } else { "" },
                 C::Shuffle,
-                has_media,
+                can_play,
             ),
             row(
                 "Repeat",
@@ -1937,7 +1943,7 @@ pub(crate) fn menu_rows(
                     ""
                 },
                 C::Repeat,
-                has_media,
+                can_play,
             ),
             row(full_label, "F11", C::Fullscreen, true),
             row("Playback engine", "›", C::Submenu(Menu::Engine), true),

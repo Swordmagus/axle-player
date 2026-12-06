@@ -30,6 +30,7 @@ use gpui::{
 };
 use gpui_windows::{VideoPlane, VideoScene, VideoViewport, WindowsPlatform, set_video_scene};
 use media_player_client::library::{self, Sort, Source};
+use media_player_client::queue::{EndOfItem, PlayQueue, Repeat, Step};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use playback::{
@@ -310,14 +311,6 @@ enum Picker {
     PlaylistFiles,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Repeat {
-    #[default]
-    Off,
-    One,
-    All,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
     Network,
@@ -484,7 +477,8 @@ struct MediaApp {
     page_animation: u64,
     thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
     active_thumbnails: usize,
-    queue: Vec<PathBuf>,
+    queue: PlayQueue,
+    end_of_item: EndOfItem,
     focus: FocusHandle,
     title_focus: FocusHandle,
     transport_focus: FocusHandle,
@@ -522,7 +516,6 @@ struct MediaApp {
     now_playing: bool,
     compact: bool,
     compact_restore: Option<gpui::Size<Pixels>>,
-    shuffle: bool,
     repeat: Repeat,
     sidebar_open: bool,
     closing: bool,
@@ -609,7 +602,8 @@ impl MediaApp {
             page_animation: 0,
             thumbnails: HashMap::new(),
             active_thumbnails: 0,
-            queue,
+            queue: PlayQueue::new(queue),
+            end_of_item: EndOfItem::default(),
             focus,
             title_focus: cx.focus_handle(),
             transport_focus: cx.focus_handle(),
@@ -647,7 +641,6 @@ impl MediaApp {
             now_playing: false,
             compact: false,
             compact_restore: None,
-            shuffle: false,
             repeat: Repeat::Off,
             sidebar_open: false,
             closing: false,
@@ -702,8 +695,6 @@ impl MediaApp {
                 window.remove_window();
                 return Duration::from_millis(250);
             }
-            let ended = state.ended();
-            let should_advance = ended && (!self.state.ended() || self.loop_markers.active());
             if self.state != state {
                 let show_progress = !self.now_playing
                     || self.chrome.opacity > 0.0
@@ -780,12 +771,17 @@ impl MediaApp {
                 }
                 cx.notify();
             }
-            if should_advance && !self.loop_markers.active() {
-                if self.repeat == Repeat::One {
-                    self.restart(cx);
-                } else {
-                    self.select_adjacent(1, self.repeat == Repeat::All, cx);
-                }
+            let held = self.loop_markers.active()
+                || self.scrub_position.is_some()
+                || self.picker_open
+                || self.closing;
+            if self.end_of_item.observe(
+                self.state.generation,
+                self.state.ready(),
+                self.state.ended(),
+                held,
+            ) {
+                self.select_adjacent(Step::End, cx);
             }
         }
         if self.menu_session != self.state.generation
@@ -875,19 +871,32 @@ impl MediaApp {
     }
 
     fn open(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if let Err(message) = PlayQueue::check_size(paths.len()) {
+            self.error = Some(message.into());
+            cx.notify();
+            return;
+        }
         if let Some(path) = paths.first().cloned()
             && self.open_source(path, false, cx)
         {
-            self.queue = paths;
+            self.queue.replace(paths);
             self.save_queue_profile();
         }
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.queue.contains(&path) {
-            self.open_source(path, false, cx);
+        if let Some(slot) = self.queue.iter().position(|item| item == &path) {
+            self.open_slot(slot, cx);
         } else {
             self.open(vec![path], cx);
+        }
+    }
+
+    fn open_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
+        if let Some(path) = self.queue.get(slot).cloned()
+            && self.open_source(path, false, cx)
+        {
+            self.queue.select(slot);
         }
     }
 
@@ -1003,6 +1012,7 @@ impl MediaApp {
                 .as_ref()
                 .and_then(Player::poll)
                 .unwrap_or_default();
+            self.end_of_item.opened(self.state.generation);
             self.error = None;
         } else {
             self.error = Some(
@@ -1154,7 +1164,7 @@ impl MediaApp {
             .and_then(|path| path.parent())
             .unwrap_or(&self.options.runtime);
         let selected = cx.prompt_for_new_path(directory, Some("Play queue.m3u8"));
-        let queue = self.queue.clone();
+        let queue = self.queue.to_vec();
         cx.spawn_in(window, async move |view, cx| {
             let Ok(Ok(Some(path))) = selected.await else {
                 return;
@@ -1334,6 +1344,19 @@ impl MediaApp {
     fn native(&mut self, action: Action, number: f64) {
         if let Some(player) = &self.player {
             let accepted = player.command(action, number);
+            if accepted {
+                match action {
+                    Action::Stop => {
+                        self.end_of_item.stop();
+                        self.open_request = self.open_request.wrapping_add(1);
+                        self.picker_open = false;
+                        self.scrub_position = None;
+                        player.loop_action(LoopAction::Clear, &mut self.loop_markers);
+                    }
+                    Action::Play => self.end_of_item.play(self.state.ended()),
+                    _ => {}
+                }
+            }
             if self.options.trace.is_some() {
                 self.options
                     .record(&format!("command {action:?} {number} accepted {accepted}"));
@@ -1477,33 +1500,29 @@ impl MediaApp {
         }
     }
 
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.current.clone() {
-            self.open_source(path, self.disc, cx);
-        }
+    fn previous_rewinds(&self) -> bool {
+        self.state.can_seek() && self.state.position > 3.0
     }
 
-    fn select_adjacent(&mut self, direction: isize, wrap: bool, cx: &mut Context<Self>) {
-        if self.queue.is_empty() {
-            return;
-        }
-        let index = self
-            .current
-            .as_ref()
-            .and_then(|path| self.queue.iter().position(|entry| entry == path))
-            .unwrap_or(0);
-        let len = self.queue.len() as isize;
-        let next = if self.shuffle && len > 1 {
-            let choice = self.state.generation as usize % (self.queue.len() - 1);
-            (choice + usize::from(choice >= index)) as isize
-        } else {
-            index as isize + direction
-        };
-        let next = if wrap { next.rem_euclid(len) } else { next };
-        if let Ok(next) = usize::try_from(next) {
-            if let Some(path) = self.queue.get(next).cloned() {
-                self.open_path(path, cx);
-            }
+    fn can_previous(&self) -> bool {
+        self.previous_rewinds() || self.queue.target(Step::Previous, self.repeat).is_some()
+    }
+
+    fn can_next(&self) -> bool {
+        self.queue.target(Step::Next, self.repeat).is_some()
+    }
+
+    fn select_adjacent(&mut self, step: Step, cx: &mut Context<Self>) {
+        if step == Step::Previous && self.previous_rewinds() {
+            self.native(Action::Seek, 0.0);
+        } else if let Some(slot) = self.queue.target(step, self.repeat) {
+            self.open_slot(slot, cx);
+        } else if step == Step::End
+            && self.repeat == Repeat::One
+            && self.disc
+            && let Some(path) = self.current.clone()
+        {
+            self.open_source(path, true, cx);
         }
     }
 
@@ -1617,9 +1636,7 @@ impl MediaApp {
             }
             Command::VolumeDelta(delta) => self.set_volume(self.state.volume + delta, cx),
             Command::PlayPause if self.current.is_none() => {
-                if let Some(path) = self.queue.first().cloned() {
-                    self.open_path(path, cx);
-                }
+                self.select_adjacent(Step::Next, cx);
             }
             Command::PlayPause => {
                 let action = if self.state.playing() {
@@ -1630,9 +1647,9 @@ impl MediaApp {
                 self.native(action, 0.0);
             }
             Command::Native(action, value) => self.native(action, value),
-            Command::Previous => self.select_adjacent(-1, true, cx),
-            Command::Next => self.select_adjacent(1, true, cx),
-            Command::Shuffle => self.shuffle = !self.shuffle,
+            Command::Previous => self.select_adjacent(Step::Previous, cx),
+            Command::Next => self.select_adjacent(Step::Next, cx),
+            Command::Shuffle => self.queue.toggle_shuffle(),
             Command::Repeat => {
                 self.repeat = match self.repeat {
                     Repeat::Off => Repeat::All,
@@ -1742,14 +1759,12 @@ impl MediaApp {
                 }
             }
             Command::ClearQueue => {
+                self.open_request = self.open_request.wrapping_add(1);
+                self.picker_open = false;
                 self.queue.clear();
                 self.save_queue_profile();
             }
-            Command::PlayQueueItem(index) => {
-                if let Some(path) = self.queue.get(index).cloned() {
-                    self.open_path(path, cx);
-                }
-            }
+            Command::PlayQueueItem(index) => self.open_slot(index, cx),
             Command::CreatePlaylist(from_queue) => self.request_playlist(from_queue, window, cx),
             Command::SelectPlaylist(index) => {
                 if let Some(path) = self.browser.data.playlists.get(index).cloned() {

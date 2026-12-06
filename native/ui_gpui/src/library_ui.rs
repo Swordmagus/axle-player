@@ -810,7 +810,7 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                             .justify_start()
                             .px(px(12.0))
                             .gap(px(10.0))
-                            .when(view.current.as_deref() == Some(path), |row| {
+                            .when(view.queue.selected() == Some(index), |row| {
                                 row.bg(rgba(view.palette().surface))
                             })
                             .child(glyph("\u{e768}", 14.0))
