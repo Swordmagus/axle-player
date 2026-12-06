@@ -74,6 +74,7 @@ __declspec(dllexport) bool mp_open_disc(Playback*, const wchar_t* folder, const 
 __declspec(dllexport) bool mp_switch(Playback*, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_poll(Playback*, PlaybackState*) noexcept;
 __declspec(dllexport) bool mp_action(Playback*, PlaybackAction, double, const wchar_t*) noexcept;
+__declspec(dllexport) bool mp_session_action(Playback*, std::uint64_t generation, PlaybackAction, double, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_tracks(Playback*, bool audio, TrackVisitor, void*) noexcept;
 __declspec(dllexport) std::size_t mp_subtitle(Playback*, wchar_t* text, std::size_t capacity) noexcept;
 __declspec(dllexport) void mp_subtitle_picture(Playback*, std::uint64_t current, SubtitlePicture*,

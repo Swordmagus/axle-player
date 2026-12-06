@@ -33,6 +33,13 @@ unsafe extern "C" {
         value: f64,
         path: *const u16,
     ) -> bool;
+    pub(crate) fn mp_session_action(
+        player: *mut c_void,
+        generation: u64,
+        action: Action,
+        value: f64,
+        path: *const u16,
+    ) -> bool;
     pub(crate) fn mp_tracks(
         player: *mut c_void,
         audio: bool,

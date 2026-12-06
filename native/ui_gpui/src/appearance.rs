@@ -22,8 +22,63 @@ impl Theme {
     }
 }
 
+/// Applies to the text cues painted by this shell. Bitmap cues and captions
+/// composed by another engine retain their original rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionStyle {
+    #[default]
+    Default,
+    HighContrast,
+    Yellow,
+    Large,
+}
+
+impl CaptionStyle {
+    pub const ALL: [Self; 4] = [Self::Default, Self::HighContrast, Self::Yellow, Self::Large];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::HighContrast => "white",
+            Self::Yellow => "yellow",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::HighContrast => "White on black",
+            Self::Yellow => "Yellow on black",
+            Self::Large => "Large white on black",
+        }
+    }
+
+    pub fn ink(self) -> u32 {
+        if self == Self::Yellow {
+            0xffff00
+        } else {
+            0xffffff
+        }
+    }
+
+    pub fn backdrop(self) -> u32 {
+        if self == Self::Default {
+            0x000000cf
+        } else {
+            0x000000ff
+        }
+    }
+
+    pub fn font_size(self, height: f32) -> f32 {
+        let scale = if self == Self::Large { 1.35 } else { 1.0 };
+        (height * 0.034).clamp(16.0, 46.0) * scale
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Appearance {
+    pub captions: CaptionStyle,
     pub theme: Theme,
     pub system_accent: bool,
     system_light: bool,
@@ -41,6 +96,12 @@ impl Appearance {
         let mut value = Self::default();
         if let Some(profile) = profile {
             let userdata = profile.join("userdata");
+            if let Ok(saved) = fs::read_to_string(userdata.join("caption-style.txt")) {
+                value.captions = CaptionStyle::ALL
+                    .into_iter()
+                    .find(|style| style.key() == saved.trim())
+                    .unwrap_or_default();
+            }
             value.theme = match fs::read_to_string(userdata.join("theme.txt"))
                 .ok()
                 .as_deref()
@@ -73,6 +134,11 @@ impl Appearance {
                 read(UIColorType::AccentLight2)?,
             ))
         });
+    }
+
+    pub fn set_captions(&mut self, profile: Option<&Path>, style: CaptionStyle) -> io::Result<()> {
+        self.captions = style;
+        write(profile, "caption-style.txt", style.key())
     }
 
     pub fn set_theme(&mut self, root: Option<&Path>, theme: Theme) -> io::Result<()> {

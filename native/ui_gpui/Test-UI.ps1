@@ -356,6 +356,32 @@ $results=@(foreach($backend in $Engine) {
         $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
         $proof.checks.Add('Pause reflects the backend state')
 
+        $null=Invoke-Control 'Languages and subtitles'
+        $null=Wait-For { Find-Control 'Choose subtitle file' -Enabled } 'the subtitle file choice'
+        $null=Wait-For { Find-Control 'Subtitles' } 'the subtitle section'
+        $null=Wait-For { Find-Control 'Audio' -Type ([System.Windows.Automation.ControlType]::Text) } 'the audio section'
+        if($backend -eq 'mpc-native'){
+            $null=Invoke-Control 'Subtitle styles (MPC text)'
+            $null=Invoke-Control 'Yellow on black'
+            $styleFile=Join-Path $profile 'userdata/caption-style.txt'
+            $null=Wait-For { (Read-ProfileText $styleFile) -eq 'yellow' } 'the saved style'
+            $null=Invoke-Control 'Languages and subtitles'
+            $null=Invoke-Control 'Subtitle styles (MPC text)'
+            $null=Wait-For { Test-Selected 'Yellow on black' $true } 'the selected style'
+            $null=Invoke-Control 'Default'
+            $null=Wait-For { (Read-ProfileText $styleFile) -eq 'default' } 'the restored style'
+            $proof.checks.Add('Native MPC text styles save, expose the checked choice and reset')
+            $null=Invoke-Control 'Languages and subtitles'
+        }
+        $null=Invoke-Control 'Choose subtitle file'
+        $dialog=Wait-For {
+            $picker=[GpuiWindowKeys]::FindDialog($player.Id)
+            if($picker -ne [IntPtr]::Zero){$picker}
+        } 'the owned subtitle picker'
+        if(![GpuiWindowKeys]::Close($dialog,$player.Id)){throw 'Could not cancel the subtitle picker.'}
+        $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the dismissed subtitle picker'
+        $proof.checks.Add('Grouped language menu opens and cancels the subtitle picker while paused')
+
         foreach($menu in @(
             @('Media','Open file(s)…'),
             @('Playback','Go to time…'),

@@ -14,7 +14,7 @@ use gpui::{
 use crate::{
     Command, Entry, EntryKind, EqualizerPanel, ICON_FAMILY, MediaApp, Menu, Page, Repeat,
     TITLE_HEIGHT,
-    appearance::Palette,
+    appearance::{CaptionStyle, Palette},
     library::Sort,
     library_ui, media_extension, media_title,
     playback::{
@@ -96,6 +96,7 @@ fn submenu_toggle(
     view: &MediaApp,
     menu: Menu,
     index: usize,
+    generation: u64,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let expanded = view
@@ -113,6 +114,9 @@ fn submenu_toggle(
             };
             row.on_a11y_action(action, move |_, window, cx| {
                 let _ = entity.update(cx, |view, cx| {
+                    if !view.menu_instance(menu, generation) {
+                        return;
+                    }
                     let parent = view
                         .menu_parents
                         .iter()
@@ -1374,6 +1378,14 @@ pub(crate) fn menu_rows(
         "Fullscreen"
     };
     let row = |label: &'static str, keys, action, enabled| (label.into(), keys, action, enabled);
+    let style_menu = || {
+        row(
+            "Subtitle styles (MPC text)",
+            "›",
+            C::Submenu(Menu::SubtitleStyles),
+            view.engine == Engine::MpcNative,
+        )
+    };
     let tracks = |kind| {
         view.navigation
             .as_ref()
@@ -1612,8 +1624,8 @@ pub(crate) fn menu_rows(
                 C::Submenu(Menu::AudioTiming),
                 DelayTarget::Audio.available(view.engine, &view.state),
             ),
-            row("Increase volume", "↑", C::VolumeDelta(10), true),
-            row("Decrease volume", "↓", C::VolumeDelta(-10), true),
+            row("Increase volume", "↑", C::VolumeDelta(5), true),
+            row("Decrease volume", "↓", C::VolumeDelta(-5), true),
             row(mute_label, "M", mute, true),
         ],
         Menu::Video => vec![
@@ -1637,7 +1649,7 @@ pub(crate) fn menu_rows(
                 "Add subtitle file…",
                 "",
                 C::SubtitleFile,
-                supports(Capability::ExternalSubtitles),
+                ready && supports(Capability::ExternalSubtitles),
             ),
             row(
                 "Subtitle track",
@@ -1651,7 +1663,23 @@ pub(crate) fn menu_rows(
                 C::Submenu(Menu::SubtitleTiming),
                 DelayTarget::Subtitle.available(view.engine, &view.state),
             ),
+            style_menu(),
         ],
+        Menu::SubtitleStyles => CaptionStyle::ALL
+            .into_iter()
+            .map(|style| {
+                row(
+                    style.label(),
+                    if style == view.appearance.captions {
+                        "✓"
+                    } else {
+                        ""
+                    },
+                    C::CaptionStyle(style),
+                    view.engine == Engine::MpcNative,
+                )
+            })
+            .collect(),
         Menu::SubtitleTiming | Menu::AudioTiming => {
             let audio = menu == Menu::AudioTiming;
             let target = if audio {
@@ -1817,25 +1845,65 @@ pub(crate) fn menu_rows(
                 ),
             ]
         }
-        Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks => view
-            .menu_tracks
-            .iter()
-            .map(|(audio, track)| {
-                (
-                    track.label.clone().into(),
-                    if track.selected { "✓" } else { "" },
-                    C::Native(
-                        if *audio {
-                            Action::AudioTrack
+        Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks => {
+            let grouped = menu == Menu::Languages;
+            let live = ready && view.menu_session == view.state.generation;
+            let mut rows = Vec::new();
+            for audio in [false, true] {
+                if !grouped && audio != (menu == Menu::AudioTracks) {
+                    continue;
+                }
+                if grouped {
+                    rows.push(row(
+                        if audio { "Audio" } else { "Subtitles" },
+                        "",
+                        C::MenuHeading,
+                        false,
+                    ));
+                }
+                let start = rows.len();
+                let action = if audio {
+                    Action::AudioTrack
+                } else {
+                    Action::SubtitleTrack
+                };
+                for (_, track) in view.menu_tracks.iter().filter(|(kind, _)| *kind == audio) {
+                    let label = if !audio && track.id == -1 {
+                        "Off".into()
+                    } else {
+                        track.label.clone().into()
+                    };
+                    rows.push((
+                        label,
+                        if track.selected { "✓" } else { "" },
+                        C::SelectTrack(view.menu_session, action, track.id),
+                        live,
+                    ));
+                }
+                if rows.len() == start {
+                    rows.push(row(
+                        if audio {
+                            "No audio tracks"
                         } else {
-                            Action::SubtitleTrack
+                            "No subtitle tracks"
                         },
-                        track.id.into(),
-                    ),
-                    true,
-                )
-            })
-            .collect(),
+                        "",
+                        C::MenuHeading,
+                        false,
+                    ));
+                }
+                if grouped && !audio {
+                    rows.push(row(
+                        "Choose subtitle file",
+                        "",
+                        C::SubtitleFile,
+                        live && supports(Capability::ExternalSubtitles),
+                    ));
+                    rows.push(style_menu());
+                }
+            }
+            rows
+        }
         Menu::TitleOverflow => TITLE_GROUPS
             .into_iter()
             .map(|(group, label, _)| row(label, "›", C::Submenu(group), true))
@@ -1873,6 +1941,12 @@ pub(crate) fn menu_rows(
             ),
             row(full_label, "F11", C::Fullscreen, true),
             row("Playback engine", "›", C::Submenu(Menu::Engine), true),
+            row(
+                "Languages and subtitles",
+                "›",
+                C::Submenu(Menu::Languages),
+                ready,
+            ),
         ],
         Menu::Advanced => vec![
             row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
@@ -1935,7 +2009,7 @@ fn menu_separator(menu: Menu, command: Command) -> bool {
                 Menu::Playback,
                 Command::Native(Action::Back10, _) | Command::Shuffle
             )
-            | (Menu::Audio, Command::VolumeDelta(10))
+            | (Menu::Audio, Command::VolumeDelta(5))
     )
 }
 
@@ -2186,10 +2260,32 @@ fn menu_popups(
                         .flex_col()
                         .children(rows.into_iter().enumerate().map(
                             |(index, (label, keys, command, enabled))| {
+                                if matches!(command, Command::MenuHeading) {
+                                    return div()
+                                        .flex_none()
+                                        .h(px(row_height))
+                                        .px(px(12.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.muted))
+                                        .when(
+                                            group == Menu::Languages && label.as_ref() == "Audio",
+                                            |row| {
+                                                row.border_t_1().border_color(rgba(palette.border))
+                                            },
+                                        )
+                                        .child(label);
+                                }
                                 let opens_submenu = matches!(command, Command::Submenu(_));
                                 let has_separator = menu_separator(group, command);
                                 let checked = keys == "✓";
-                                let icon = if checked {
+                                let choice = matches!(
+                                    command,
+                                    Command::SelectTrack(..) | Command::CaptionStyle(_)
+                                );
+                                let icon = if checked && !choice {
                                     Some("\u{e73e}")
                                 } else {
                                     menu_icon(command, view.state.playing())
@@ -2211,11 +2307,20 @@ fn menu_popups(
                                         ui_button(
                                             ("menu-command", index),
                                             label.clone(),
-                                            Command::MenuItem(group, index),
+                                            Command::MenuItem(group, index, generation),
                                             enabled,
                                             cx,
                                         )
                                         .role(Role::MenuItem)
+                                        .when(choice, |item| {
+                                            item.role(Role::MenuItemRadio).aria_toggled(
+                                                if checked {
+                                                    gpui::Toggled::True
+                                                } else {
+                                                    gpui::Toggled::False
+                                                },
+                                            )
+                                        })
                                         .h(px(row_height))
                                         .w_full()
                                         .px(px(10.0))
@@ -2234,7 +2339,7 @@ fn menu_popups(
                                             row.bg(rgba(palette.hover))
                                         })
                                         .when(opens_submenu && enabled, |row| {
-                                            submenu_toggle(row, view, group, index, cx)
+                                            submenu_toggle(row, view, group, index, generation, cx)
                                         })
                                         .when_some(description, |button, text| {
                                             button.aria_description(text)
@@ -2244,6 +2349,15 @@ fn menu_popups(
                                                 div()
                                                     .w(px(16.0))
                                                     .flex_none()
+                                                    .when(checked && choice, |column| {
+                                                        column.child(
+                                                            div()
+                                                                .w(px(3.0))
+                                                                .h(px(16.0))
+                                                                .rounded(px(2.0))
+                                                                .bg(rgb(palette.accent)),
+                                                        )
+                                                    })
                                                     .when(checked, |icon| {
                                                         icon.text_color(rgb(palette.accent))
                                                     })
@@ -3055,6 +3169,7 @@ pub(crate) fn player(
         .id("player")
         .role(Role::Application)
         .aria_label("Media Player")
+        .on_drop(cx.listener(MediaApp::dropped))
         .relative()
         .size_full()
         .overflow_hidden()
@@ -3137,8 +3252,9 @@ pub(crate) fn player(
                                 .px(px(10.0))
                                 .py(px(3.0))
                                 .rounded(px(3.0))
-                                .bg(rgba(0x000000cf))
-                                .text_size(px((height * 0.034).clamp(16.0, 46.0)))
+                                .bg(rgba(view.appearance.captions.backdrop()))
+                                .text_color(rgb(view.appearance.captions.ink()))
+                                .text_size(px(view.appearance.captions.font_size(height)))
                                 .text_align(TextAlign::Center)
                                 .child(view.rendered_subtitle.clone()),
                         ),

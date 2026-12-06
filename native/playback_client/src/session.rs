@@ -101,21 +101,24 @@ impl Player {
     /// It does not establish an observed timing change on the output device.
     pub fn request_delay(
         &self,
-        generation: u64,
+        state: &PlaybackState,
         engine: Engine,
         target: DelayTarget,
         ms: i32,
     ) -> bool {
-        self.poll()
-            .is_some_and(|state| state.generation == generation && target.available(engine, &state))
-            && self.command(target.action(), ms.into())
+        target.available(engine, state)
+            && self.session_command(state.generation, target.action(), ms.into())
     }
 
-    pub fn command_with_path(&self, action: Action, path: &Path) -> bool {
+    pub fn session_command(&self, generation: u64, action: Action, value: f64) -> bool {
+        unsafe { mp_session_action(self.handle.as_ptr(), generation, action, value, ptr::null()) }
+    }
+
+    pub fn command_with_path(&self, generation: u64, action: Action, path: &Path) -> bool {
         let Ok(path) = wide(path) else {
             return false;
         };
-        unsafe { mp_action(self.handle.as_ptr(), action, 0.0, path.as_ptr()) }
+        unsafe { mp_session_action(self.handle.as_ptr(), generation, action, 0.0, path.as_ptr()) }
     }
 
     pub fn tracks(&self, audio: bool) -> Vec<Track> {

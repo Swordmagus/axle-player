@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use appearance::{Appearance, Palette, Theme};
+use appearance::{Appearance, CaptionStyle, Palette, Theme};
 use browser::{Browser, LibraryCard, SettingsSection};
 use gpui::{
     Application, Bounds, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels,
@@ -46,7 +46,7 @@ struct Options {
     assets: PathBuf,
     runtime: PathBuf,
     worker: PathBuf,
-    clip: Option<PathBuf>,
+    files: Vec<PathBuf>,
     disc: bool,
     engine: Engine,
     engines: Vec<Engine>,
@@ -70,7 +70,7 @@ impl Options {
             assets: bin.join("reference-assets"),
             runtime: runtime.to_path_buf(),
             worker: bin.join("MediaPlayer.VlcWorker.exe"),
-            clip: None,
+            files: Vec::new(),
             disc: false,
             engine: Engine::Vlc,
             engines: Vec::new(),
@@ -89,8 +89,12 @@ impl Options {
             };
             match arg.to_str() {
                 Some("--open" | "--dvd") => {
-                    options.clip = Some(value()?.into());
-                    options.disc = arg == "--dvd";
+                    options.files.push(value()?.into());
+                    options.disc |= arg == "--dvd";
+                }
+                Some("--") => {
+                    options.files.extend(args.map(PathBuf::from));
+                    break;
                 }
                 Some("--runtime-root") => options.runtime = value()?.into(),
                 Some("--reference-assets") => options.assets = value()?.into(),
@@ -111,9 +115,14 @@ impl Options {
                             .context("Choose vlc, mpc or mpc-native")?,
                     );
                 }
-                _ => bail!("Unknown option {}", arg.to_string_lossy()),
+                Some(flag) if flag.starts_with('-') => bail!("Unknown option {flag}"),
+                _ => options.files.push(arg.into()),
             }
         }
+        ensure!(
+            !options.disc || options.files.len() == 1,
+            "Open a DVD folder on its own"
+        );
         ensure!(
             options.assets.join("MediaPlayerAppList.png").is_file(),
             "The original app icon is missing"
@@ -257,6 +266,7 @@ enum Menu {
     Engine,
     AudioTracks,
     SubtitleTracks,
+    SubtitleStyles,
     SubtitleTiming,
     AudioTiming,
     Recent,
@@ -379,7 +389,10 @@ struct FullscreenProbe {
 enum Command {
     ToggleMenu(Menu),
     Submenu(Menu),
-    MenuItem(Menu, usize),
+    MenuItem(Menu, usize, u64),
+    MenuHeading,
+    SelectTrack(u64, Action, i32),
+    CaptionStyle(CaptionStyle),
     BackMenu,
     OpenFiles,
     OpenFolder,
@@ -651,11 +664,12 @@ impl MediaApp {
         view.options
             .record(&format!("window {} hwnd {hwnd:x}", std::process::id()));
         view.refresh_libraries(cx);
-        if let Some(path) = view.options.clip.clone() {
+        if !view.options.files.is_empty() {
+            let paths = std::mem::take(&mut view.options.files);
             if view.options.disc {
-                view.open_source(path, true, cx);
+                view.open_source(paths[0].clone(), true, cx);
             } else {
-                view.open(vec![path], cx);
+                view.open(paths, cx);
             }
         }
         view.queue_thumbnails(cx);
@@ -773,6 +787,24 @@ impl MediaApp {
                     self.select_adjacent(1, self.repeat == Repeat::All, cx);
                 }
             }
+        }
+        if self.menu_session != self.state.generation
+            && self.menu.is_some_and(|menu| {
+                matches!(
+                    menu,
+                    Menu::Languages
+                        | Menu::SubtitleTracks
+                        | Menu::AudioTracks
+                        | Menu::SubtitleTiming
+                        | Menu::AudioTiming
+                        | Menu::SubtitleStyles
+                ) || Self::navigation_menu(menu)
+            })
+        {
+            self.dismiss_menu();
+            self.menu_tracks.clear();
+            self.sync_menu_focus(window, cx);
+            cx.notify();
         }
         self.advance_fullscreen_probe(window, cx);
         let layout = self.transport_layout(window);
@@ -1234,11 +1266,48 @@ impl MediaApp {
         }
     }
 
+    fn dropped(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.picker_open || self.entry.is_some() || self.equalizer.is_some() {
+            return;
+        }
+        let files = paths.paths();
+        self.dismiss_menu();
+        self.sync_menu_focus(window, cx);
+        if let [path] = files
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    ["srt", "ass", "ssa", "vtt"]
+                        .iter()
+                        .any(|e| ext.eq_ignore_ascii_case(e))
+                })
+        {
+            if self.state.ready() && self.state.supports(Capability::ExternalSubtitles) {
+                self.file_command(Action::SubtitleFile, path, cx);
+            } else {
+                self.error = Some("Open a video that supports external subtitles first.".into());
+            }
+        } else if !files.is_empty() && files.iter().all(|p| media_extension(p).is_some()) {
+            self.open(files.to_vec(), cx);
+        } else {
+            self.error =
+                Some("Drop audio or video files together, or drop one subtitle file.".into());
+        }
+        self.chrome_activity = true;
+        cx.notify();
+    }
+
     fn file_command(&mut self, action: Action, path: &Path, cx: &mut Context<Self>) {
         if self
             .player
             .as_ref()
-            .is_none_or(|player| !player.command_with_path(action, path))
+            .is_none_or(|player| !player.command_with_path(self.state.generation, action, path))
         {
             self.error = Some("The playback engine could not complete the command".into());
             cx.notify();
@@ -1250,7 +1319,7 @@ impl MediaApp {
             && self
                 .player
                 .as_ref()
-                .is_some_and(|player| player.request_delay(generation, self.engine, target, ms));
+                .is_some_and(|player| player.request_delay(&self.state, self.engine, target, ms));
         self.options
             .record(&format!("delay {target:?} {ms} submitted {submitted}"));
         if submitted {
@@ -1351,6 +1420,14 @@ impl MediaApp {
         }
     }
 
+    fn menu_instance(&self, menu: Menu, generation: u64) -> bool {
+        (self.menu == Some(menu) && self.menu_generation == generation)
+            || self
+                .menu_parents
+                .iter()
+                .any(|p| p.menu == menu && p.generation == generation)
+    }
+
     fn activate_menu_item(
         &mut self,
         menu: Menu,
@@ -1435,8 +1512,10 @@ impl MediaApp {
             return;
         }
         self.chrome_activity = true;
-        if let Command::MenuItem(menu, index) = command {
-            self.activate_menu_item(menu, index, window, cx);
+        if let Command::MenuItem(menu, index, generation) = command {
+            if self.menu_instance(menu, generation) {
+                self.activate_menu_item(menu, index, window, cx);
+            }
             return;
         }
         let previous_menu = self.menu;
@@ -1478,6 +1557,27 @@ impl MediaApp {
             }
             Command::BackMenu => self.back_menu(),
             Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
+            Command::MenuHeading => return,
+            Command::SelectTrack(generation, action, id) => {
+                let accepted = self
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.session_command(generation, action, id.into()));
+                self.options
+                    .record(&format!("command {action:?} {id} accepted {accepted}"));
+                if !accepted {
+                    self.error = Some("That track is no longer available.".into());
+                }
+            }
+            Command::CaptionStyle(style) => {
+                if self
+                    .appearance
+                    .set_captions(self.options.profile.as_deref(), style)
+                    .is_err()
+                {
+                    self.error = Some("Could not save the subtitle style.".into());
+                }
+            }
             Command::OpenFiles => self.open_picker(Picker::Files, window, cx),
             Command::OpenFolder => self.open_picker(Picker::Folder, window, cx),
             Command::OpenDvd => self.open_picker(Picker::Dvd, window, cx),
@@ -2125,13 +2225,9 @@ impl MediaApp {
             "g" if event.keystroke.modifiers.control => Command::GoTo,
             "left" if self.state.can_seek() => Command::Native(Action::Back10, 0.0),
             "right" if self.state.can_seek() => Command::Native(Action::Forward30, 0.0),
-            "up" if self.state.ready() => {
-                Command::Native(Action::Volume, (self.state.volume + 5).into())
-            }
-            "down" if self.state.ready() => {
-                Command::Native(Action::Volume, (self.state.volume - 5).into())
-            }
-            "m" => Command::Native(Action::Mute, f64::from(!self.state.muted())),
+            "up" if self.state.ready() => Command::VolumeDelta(5),
+            "down" if self.state.ready() => Command::VolumeDelta(-5),
+            "m" if !event.is_held => Command::Native(Action::Mute, f64::from(!self.state.muted())),
             "e" if self.state.supports(Capability::FrameStep) => {
                 Command::Native(Action::NextFrame, 0.0)
             }

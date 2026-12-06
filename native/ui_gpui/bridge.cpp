@@ -20,6 +20,7 @@
 #include <cmath>
 #include <dcomp.h>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <shobjidl.h>
 #include <stdexcept>
@@ -355,8 +356,19 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         if (!backend || controller.retiring()) return false;
         const auto capabilities = backend->capabilities();
         switch (action) {
-        case PlaybackAction::audioTrack: backend->audioTrack(static_cast<int>(value)); return true;
-        case PlaybackAction::subtitleTrack: backend->subtitleTrack(static_cast<int>(value)); return true;
+        case PlaybackAction::audioTrack:
+        case PlaybackAction::subtitleTrack: {
+            if (value != std::trunc(value) || value < (std::numeric_limits<int>::min)() ||
+                value > (std::numeric_limits<int>::max)()) return false;
+            const bool audio = action == PlaybackAction::audioTrack;
+            const int id = static_cast<int>(value);
+            const auto tracks = audio ? backend->audioTracks() : backend->subtitleTracks();
+            if (std::none_of(tracks.begin(), tracks.end(), [id](const auto& t) { return t.id == id; }))
+                return false;
+            if (audio) backend->audioTrack(id);
+            else backend->subtitleTrack(id);
+            return true;
+        }
         case PlaybackAction::subtitleFile: return path && capabilities.externalSubtitles && backend->addSubtitle(path);
         case PlaybackAction::snapshot: return path && capabilities.videoSnapshot && backend->snapshot(path);
         case PlaybackAction::nextFrame:
@@ -382,6 +394,17 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         default: return false;
         }
     } catch (...) { return false; }
+}
+
+// Check against the controller when dispatching. A picker or flyout can
+// outlive the session for which its paths and track IDs were obtained.
+bool mp_session_action(Playback* player, std::uint64_t generation, PlaybackAction action,
+                       double value, const wchar_t* path) noexcept {
+    if (!player || player->closing || player->controller.retiring() ||
+        generation != player->controller.generation() || !player->controller.backend() ||
+        (player->state.status != media::Status::playing &&
+         player->state.status != media::Status::paused)) return false;
+    return mp_action(player, action, value, path);
 }
 
 void mp_tracks(Playback* player, bool audio, TrackVisitor visit, void* output) noexcept {
