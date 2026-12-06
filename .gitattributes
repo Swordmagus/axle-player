@@ -7,3 +7,4 @@ native/src/directshow_backend.h -text
 native/ui_winui/* text eol=crlf
 native/ui_gpui/** text eol=lf
 native/playback_client/** text eol=lf
+native/ui_iced/** text eol=lf

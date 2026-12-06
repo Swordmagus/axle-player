@@ -372,6 +372,24 @@ $results=@(foreach($backend in $Engine) {
             $proof.checks.Add("$title opens with usable rows and closes with Escape")
         }
 
+        $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+        $null=Invoke-Control 'View'
+        $null=Invoke-Control 'Now playing' -Type $menuItem
+        $null=Wait-For { !(Find-Control 'Now playing' -Type $menuItem) } 'View menu dismissal'
+        if((Find-Control 'Now playing' -Type ([System.Windows.Automation.ControlType]::Button)) -or
+            !(Find-Control 'Back' -Enabled)){throw 'View > Now playing navigated back to the library.'}
+        $proof.checks.Add('View > Now playing keeps the active playback surface')
+        if($backend -eq 'vlc'){
+            $null=Invoke-Control 'Audio'
+            $null=Invoke-Control 'Synchronization…'
+            $null=Invoke-Control 'Enter delay…'
+            $null=Invoke-Control 'Set delay'
+            $null=Wait-For { Find-Control 'Enter a whole number from −2147483648 to 2147483647.' } 'empty delay validation'
+            $null=Invoke-Control 'Cancel'
+            $null=Wait-For { !(Find-Control 'Set delay') } 'dismissal without sending a delay'
+            $proof.checks.Add('Audio synchronization opens the custom editor and rejects an empty request')
+        }
+
         $start=Read-Position
         $null=Invoke-Control 'Skip forward 30 seconds'
         $null=Wait-For { (Read-Position) -gt $start+28 } 'forward skip position'

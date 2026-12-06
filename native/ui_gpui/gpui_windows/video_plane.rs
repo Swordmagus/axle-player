@@ -32,80 +32,10 @@ pub struct VideoPlane {
     pub viewport: VideoViewport,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum VideoViewport {
-    Window {
-        title_height: f32,
-        transport_height: f32,
-    },
-    Rect {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
-}
-
-#[derive(Clone, Copy)]
-pub struct PictureRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl VideoViewport {
-    fn bounds(self, width: f32, height: f32) -> PictureRect {
-        match self {
-            Self::Window {
-                title_height,
-                transport_height,
-            } => {
-                let top = title_height.clamp(0.0, height);
-                let bottom = (height - transport_height).clamp(top, height);
-                PictureRect {
-                    x: 0.0,
-                    y: top,
-                    width,
-                    height: bottom - top,
-                }
-            }
-            Self::Rect {
-                x,
-                y,
-                width,
-                height,
-            } => PictureRect {
-                x,
-                y,
-                width,
-                height,
-            },
-        }
-    }
-
-    pub fn fit(
-        self,
-        width: f32,
-        height: f32,
-        source_width: u32,
-        source_height: u32,
-    ) -> Option<PictureRect> {
-        let bounds = self.bounds(width, height);
-        if bounds.width <= 0.0 || bounds.height <= 0.0 || source_width == 0 || source_height == 0 {
-            return None;
-        }
-        let scale = (bounds.width / source_width as f32).min(bounds.height / source_height as f32);
-        let width = source_width as f32 * scale;
-        let height = source_height as f32 * scale;
-        Some(PictureRect {
-            x: bounds.x + (bounds.width - width) * 0.5,
-            y: bounds.y + (bounds.height - height) * 0.5,
-            width,
-            height,
-        })
-    }
-}
+// The Iced client and the patched GPUI renderer use the same fit calculation.
+#[path = "player_viewport.rs"]
+mod viewport;
+pub use viewport::{PictureRect, VideoViewport};
 
 pub const LIBRARY_MATTE_RGB: u32 = 0x24_2528;
 const LIGHT_LIBRARY_MATTE_RGB: u32 = 0xf6_f6f7;

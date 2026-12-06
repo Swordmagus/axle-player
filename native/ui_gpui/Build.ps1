@@ -29,6 +29,7 @@ New-Item -ItemType Directory -Force -Path $bin,(Join-Path $cargoSource 'src') | 
 $zed=Join-Path $BuildRoot 'zed'
 $revision='d62d34e7670e83f6972ce583a54530bab66e8d9e'
 if (!(Test-Path -LiteralPath "$zed/.git")) {
+    if ($Offline) { throw "Offline build needs the pinned GPUI checkout at $zed" }
     git init -q $zed
     if ($LASTEXITCODE) { throw 'Could not initialize the pinned GPUI checkout' }
     git -C $zed remote add origin https://github.com/zed-industries/zed.git
@@ -52,13 +53,26 @@ if (Test-Path -LiteralPath $patch) {
     }
 }
 Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/video_plane.rs" -Destination "$zed/crates/gpui_windows/src/video_plane.rs"
+Copy-Item -LiteralPath "$PSScriptRoot/../playback_client/src/viewport.rs" -Destination "$zed/crates/gpui_windows/src/player_viewport.rs"
 
-if ($PSScriptRoot -ne $cargoSource) {
-    foreach ($file in 'Cargo.toml','Cargo.lock','build.rs','src/main.rs','src/controls.rs','src/playback.rs',
-        'src/appearance.rs','src/browser.rs','src/library.rs','src/library_ui.rs','src/search.rs') {
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination (Join-Path $cargoSource $file)
+# Stage both crates from the same revision. Identical input lists feed the receipt.
+$client=(Resolve-Path -LiteralPath "$PSScriptRoot/../playback_client").Path
+$rustInputs=@(foreach ($source in $PSScriptRoot,$client) {
+    $destination=Join-Path "$BuildRoot/native" (Split-Path $source -Leaf)
+    $files=@('Cargo.toml','Cargo.lock')
+    if ($source -eq $client) { $files+='build.rs' }
+    $files+=@(Get-ChildItem -LiteralPath "$source/src" -File -Recurse -Filter '*.rs' |
+        ForEach-Object { [IO.Path]::GetRelativePath($source,$_.FullName) })
+    foreach ($file in $files) {
+        $inputFile=Join-Path $source $file
+        if ($source -ne $destination) {
+            $target=Join-Path $destination $file
+            New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+            Copy-Item -LiteralPath $inputFile -Destination $target
+        }
+        $inputFile
     }
-}
+})
 
 $clang=Join-Path $LlvmMinGw 'clang++.exe'
 $ffmpeg=Join-Path $SharedProject 'upstream/mpc-hc/src/thirdparty/LAVFilters/src/ffmpeg'
@@ -84,11 +98,16 @@ $inputs+=@('vlc_backend.cpp','isolated_vlc_backend.cpp','mpc_backend.cpp','media
     ForEach-Object { Join-Path "$NativeSource/src" $_ })
 $localDirectShow=Join-Path $ControllerSource 'directshow_backend.cpp'
 $inputs+=if (Test-Path -LiteralPath $localDirectShow) { $localDirectShow } else { Join-Path "$NativeSource/src" 'directshow_backend.cpp' }
-$nativeInputs=@('directshow_backend.h','directshow_text_subtitles.h','directshow_bitmap_subtitles.h','disc_folder.h','library.h','playlist_creation.h' | ForEach-Object {
-    $local=Join-Path $ControllerSource $_
-    if(Test-Path -LiteralPath $local) { $local }
-    elseif(Test-Path -LiteralPath (Join-Path "$NativeSource/src" $_)) { Join-Path "$NativeSource/src" $_ }
-})
+# Include the project's shared policies and transitive controller headers.
+# The upstream headers and external playback runtimes are separate inputs.
+$nativeInputs=@(Get-ChildItem -File -Filter '*.h' -LiteralPath $ControllerSource,
+    "$NativeSource/src","$NativeSource/ui_winui","$SharedProject/native/src" |
+    Select-Object -ExpandProperty FullName -Unique)
+$sourceFiles=$inputs+$nativeInputs+$rustInputs+@(
+    "$PSScriptRoot/bridge.h","$PSScriptRoot/Compile-GpuiShader.cpp",
+    "$PSScriptRoot/Build.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
+    "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs")
+$inputHashes=@(Get-FileHash -LiteralPath $sourceFiles | Select-Object Path,Hash)
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
     '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
@@ -155,6 +174,11 @@ if ($LASTEXITCODE -or !$imports -or $imports -match '(?i)(microsoft\.ui\.|window
     throw 'The executable import check failed'
 }
 $componentPackage = & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components')
+foreach ($record in $inputHashes) {
+    if ((Get-FileHash -LiteralPath $record.Path).Hash -ne $record.Hash) {
+        throw "Source changed during the build. Rebuild from a fixed revision of $($record.Path)"
+    }
+}
 [ordered]@{
     shell=$shell; shellSha256=(Get-FileHash -LiteralPath $shell).Hash;
     cache=$runtime; worker=$worker; workerSha256=$WorkerReceipt.workerSha256;
@@ -162,11 +186,5 @@ $componentPackage = & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime 
     mpcSha=$WorkerReceipt.mpcSha; vlcSha=$WorkerReceipt.vlcSha;
     componentPackage=$componentPackage;
     gpuiRevision=$revision; configuration=$Configuration; imports=$imports;
-    inputHashes=@(Get-FileHash -LiteralPath ($inputs+$nativeInputs+@(
-        "$PSScriptRoot/bridge.h","$PSScriptRoot/Cargo.toml","$PSScriptRoot/Cargo.lock","$PSScriptRoot/src/main.rs",
-        "$PSScriptRoot/src/controls.rs","$PSScriptRoot/src/playback.rs",
-        "$PSScriptRoot/src/appearance.rs","$PSScriptRoot/src/browser.rs",
-        "$PSScriptRoot/src/library.rs","$PSScriptRoot/src/library_ui.rs","$PSScriptRoot/src/search.rs",
-        "$PSScriptRoot/Build.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
-        "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs")) | Select-Object Path,Hash)
+    inputHashes=$inputHashes
 } | ConvertTo-Json -Depth 5 | Tee-Object -FilePath "$OutputRoot/build-$Configuration.json"

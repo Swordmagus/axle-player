@@ -3,7 +3,6 @@
 mod appearance;
 mod browser;
 mod controls;
-mod library;
 mod library_ui;
 mod playback;
 mod search;
@@ -30,12 +29,13 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_windows::{VideoPlane, VideoScene, VideoViewport, WindowsPlatform, set_video_scene};
-use library::{Sort, Source};
+use media_player_client::library::{self, Sort, Source};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use playback::{
-    Action, CaptionPicture, ChromeFrame, DiscAction, Engine, EqualizerConfig, LoopAction,
-    LoopMarkers, Navigation, NavigationKind, PlaybackState, Player, Track, TransportLayout,
+    Action, Capability, CaptionPicture, ChromeFrame, DelayTarget, DiscAction, Engine,
+    EqualizerConfig, LoopAction, LoopMarkers, Navigation, NavigationKind, PlaybackState, Player,
+    Track, TransportLayout,
 };
 
 const ICON_FAMILY: &str = "Media Player Fluent Icons";
@@ -104,12 +104,12 @@ impl Options {
                 Some("--ui-chrome-smoke") => chrome_smoke = true,
                 Some("--smoke-report") => options.smoke_report = Some(value()?.into()),
                 Some("--backend") => {
-                    requested_engine = Some(match value()?.to_str() {
-                        Some("vlc") => Engine::Vlc,
-                        Some("mpc") => Engine::Mpc,
-                        Some("mpc-native") => Engine::MpcNative,
-                        _ => bail!("Choose vlc, mpc or mpc-native"),
-                    });
+                    requested_engine = Some(
+                        value()?
+                            .to_str()
+                            .and_then(Engine::from_cli)
+                            .context("Choose vlc, mpc or mpc-native")?,
+                    );
                 }
                 _ => bail!("Unknown option {}", arg.to_string_lossy()),
             }
@@ -313,6 +313,7 @@ enum EntryKind {
     Network,
     Time,
     Playlist,
+    Delay(DelayTarget),
 }
 
 struct Entry {
@@ -401,11 +402,13 @@ enum Command {
     Repeat,
     Page(Page),
     TogglePlaying,
+    ShowPlaying,
     Fullscreen,
     Mini,
     Engine(Engine),
     Navigate(NavigationKind, i32),
-    TimingDelay(Action, i32),
+    EnterDelay(DelayTarget),
+    TimingDelay(DelayTarget, i32),
     Loop(LoopAction),
     AddBookmark,
     SeekBookmark(f64),
@@ -476,6 +479,7 @@ struct MediaApp {
     menu_parents: Vec<MenuParent>,
     menu_index: Option<usize>,
     menu_generation: u64,
+    menu_session: u64,
     menu_focus: FocusHandle,
     menu_return_focus: Option<FocusHandle>,
     menu_anchors: Rc<RefCell<HashMap<Menu, (gpui::Size<Pixels>, Bounds<Pixels>)>>>,
@@ -485,8 +489,8 @@ struct MediaApp {
     menu_tracks: Vec<(bool, Track)>,
     rendered_subtitle: SharedString,
     bitmap_subtitle: Option<CaptionPicture>,
-    subtitle_delay: i32,
-    audio_delay: i32,
+    subtitle_delay: Option<i32>,
+    audio_delay: Option<i32>,
     pinned: bool,
     volume_drag: bool,
     loop_markers: LoopMarkers,
@@ -600,6 +604,7 @@ impl MediaApp {
             menu_parents: Vec::new(),
             menu_index: None,
             menu_generation: 0,
+            menu_session: 0,
             menu_focus: cx.focus_handle(),
             menu_return_focus: None,
             menu_anchors: Rc::default(),
@@ -609,8 +614,8 @@ impl MediaApp {
             menu_tracks: Vec::new(),
             rendered_subtitle: "".into(),
             bitmap_subtitle: None,
-            subtitle_delay: 0,
-            audio_delay: 0,
+            subtitle_delay: None,
+            audio_delay: None,
             pinned: false,
             volume_drag: false,
             loop_markers: LoopMarkers::default(),
@@ -694,6 +699,8 @@ impl MediaApp {
                     || state.error().is_some();
                 if self.state.generation != state.generation {
                     self.navigation = None;
+                    self.audio_delay = None;
+                    self.subtitle_delay = None;
                     self.next_navigation = Instant::now();
                 }
                 if self.state.extent == 0 && state.extent != 0 {
@@ -722,7 +729,7 @@ impl MediaApp {
                 }
             }
             if self.engine == Engine::MpcNative {
-                let current = player.subtitle();
+                let current: SharedString = player.subtitle().into();
                 if current != self.rendered_subtitle {
                     self.rendered_subtitle = current;
                     cx.notify();
@@ -732,7 +739,7 @@ impl MediaApp {
                     .as_ref()
                     .map_or(0, |picture| picture.serial);
                 if let Some(updated) = player.bitmap_subtitle(serial) {
-                    self.bitmap_subtitle = updated;
+                    self.bitmap_subtitle = updated.map(CaptionPicture::from_native);
                     cx.notify();
                 }
             }
@@ -889,7 +896,7 @@ impl MediaApp {
                 let input = path.clone();
                 let image = cx
                     .background_executor()
-                    .spawn(async move { Player::thumbnail(&input) })
+                    .spawn(async move { playback::thumbnail(&input) })
                     .await;
                 let _ = view.update(cx, |view, cx| {
                     view.active_thumbnails -= 1;
@@ -953,8 +960,8 @@ impl MediaApp {
             self.current = Some(path);
             self.rendered_subtitle = "".into();
             self.bitmap_subtitle = None;
-            self.subtitle_delay = 0;
-            self.audio_delay = 0;
+            self.subtitle_delay = None;
+            self.audio_delay = None;
             self.loop_markers = LoopMarkers::default();
             self.entry = None;
             self.equalizer = None;
@@ -1147,7 +1154,7 @@ impl MediaApp {
     fn show_entry(&mut self, kind: EntryKind, window: &mut Window, cx: &mut Context<Self>) {
         let text = match kind {
             EntryKind::Time => controls::clock(self.state.position),
-            EntryKind::Network | EntryKind::Playlist => String::new(),
+            EntryKind::Network | EntryKind::Playlist | EntryKind::Delay(_) => String::new(),
         };
         self.entry = Some(Entry {
             kind,
@@ -1169,6 +1176,16 @@ impl MediaApp {
         let Some(entry) = &mut self.entry else { return };
         let text = entry.text.trim();
         match entry.kind {
+            EntryKind::Delay(target) => {
+                let generation = entry.generation;
+                let ms = DelayTarget::parse_ms(&entry.text);
+                if ms.is_some_and(|ms| self.request_delay(target, generation, ms)) {
+                    self.close_entry(window, cx);
+                } else if let Some(entry) = &mut self.entry {
+                    entry.error = true;
+                }
+                return;
+            }
             EntryKind::Playlist => {
                 let title = text.to_owned();
                 if self.create_owned_playlist(&title, cx) {
@@ -1228,6 +1245,23 @@ impl MediaApp {
         }
     }
 
+    fn request_delay(&mut self, target: DelayTarget, generation: u64, ms: i32) -> bool {
+        let submitted = self.state.generation == generation
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|player| player.request_delay(generation, self.engine, target, ms));
+        self.options
+            .record(&format!("delay {target:?} {ms} submitted {submitted}"));
+        if submitted {
+            match target {
+                DelayTarget::Audio => self.audio_delay = Some(ms),
+                DelayTarget::Subtitle => self.subtitle_delay = Some(ms),
+            }
+        }
+        submitted
+    }
+
     fn native(&mut self, action: Action, number: f64) {
         if let Some(player) = &self.player {
             let accepted = player.command(action, number);
@@ -1249,6 +1283,7 @@ impl MediaApp {
         self.menu = Some(menu);
         self.menu_index = None;
         self.menu_generation = self.menu_generation.wrapping_add(1);
+        self.menu_session = self.state.generation;
         self.menu_scrolls.borrow_mut().remove(&menu);
         self.options.record(&format!("menu {:?}", self.menu));
         if matches!(
@@ -1654,7 +1689,9 @@ impl MediaApp {
                 self.browser.selected.clear();
                 window.focus(&self.search_focus, cx);
             }
-            Command::Equalizer if self.state.capabilities & 64 != 0 && self.state.ready() => {
+            Command::Equalizer
+                if self.state.supports(Capability::Equalizer) && self.state.ready() =>
+            {
                 let generation = self.state.generation;
                 let settings = self
                     .confirmed_equalizer
@@ -1707,9 +1744,9 @@ impl MediaApp {
                     }
                 }
             }
-            Command::TogglePlaying => {
+            Command::TogglePlaying | Command::ShowPlaying => {
                 if self.current.is_some() {
-                    self.now_playing = !self.now_playing;
+                    self.now_playing = matches!(command, Command::ShowPlaying) || !self.now_playing;
                     window.focus(&self.focus, cx);
                 }
             }
@@ -1758,8 +1795,8 @@ impl MediaApp {
                     self.error = None;
                     self.rendered_subtitle = "".into();
                     self.bitmap_subtitle = None;
-                    self.subtitle_delay = 0;
-                    self.audio_delay = 0;
+                    self.subtitle_delay = None;
+                    self.audio_delay = None;
                     self.loop_markers = LoopMarkers::default();
                     self.navigation = None;
                     self.next_navigation = Instant::now();
@@ -1776,17 +1813,16 @@ impl MediaApp {
                     self.next_navigation = Instant::now();
                 }
             }
-            Command::TimingDelay(action, delay) => {
-                if self
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.command(action, delay.into()))
+            Command::EnterDelay(target) => {
+                if self.menu_session == self.state.generation
+                    && target.available(self.engine, &self.state)
                 {
-                    match action {
-                        Action::SubtitleDelay => self.subtitle_delay = delay,
-                        Action::AudioDelay => self.audio_delay = delay,
-                        _ => {}
-                    }
+                    self.show_entry(EntryKind::Delay(target), window, cx);
+                }
+            }
+            Command::TimingDelay(target, delay) => {
+                if !self.request_delay(target, self.menu_session, delay) {
+                    self.error = Some("The player could not submit this timing change.".into());
                 }
             }
             Command::Loop(action) => {
@@ -2096,7 +2132,9 @@ impl MediaApp {
                 Command::Native(Action::Volume, (self.state.volume - 5).into())
             }
             "m" => Command::Native(Action::Mute, f64::from(!self.state.muted())),
-            "e" if self.state.capabilities & 4 != 0 => Command::Native(Action::NextFrame, 0.0),
+            "e" if self.state.supports(Capability::FrameStep) => {
+                Command::Native(Action::NextFrame, 0.0)
+            }
             _ => return,
         };
         cx.stop_propagation();
@@ -2208,11 +2246,11 @@ impl MediaApp {
 
     fn publish_picture(&self, window: &Window, layout: &TransportLayout) {
         let state = &self.state;
-        let width = state.extent >> 16;
-        let height = state.extent & 0xffff;
         let available = self.now_playing || layout.shows(TransportLayout::ARTWORK);
-        let plane = (available && !self.closing && state.surface != 0 && width != 0 && height != 0)
-            .then(|| {
+        let plane = state
+            .video_source()
+            .filter(|_| available && !self.closing)
+            .map(|source| {
                 let scale = window.scale_factor();
                 let viewport = if self.now_playing {
                     let (title_height, transport_height) = self.picture_insets(window, layout);
@@ -2232,10 +2270,10 @@ impl MediaApp {
                     }
                 };
                 VideoPlane {
-                    handle: state.surface,
-                    generation: state.surface_generation,
-                    source_width: width,
-                    source_height: height,
+                    handle: source.handle,
+                    generation: source.generation,
+                    source_width: source.width,
+                    source_height: source.height,
                     viewport,
                 }
             });
@@ -2269,11 +2307,7 @@ impl Drop for MediaApp {
 }
 
 fn media_title(path: &Path) -> SharedString {
-    path.file_stem()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-        .into()
+    library::media_title(path).into()
 }
 
 fn media_extension(path: &Path) -> Option<bool> {

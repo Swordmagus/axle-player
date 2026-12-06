@@ -19,8 +19,8 @@ use crate::{
     library::Sort,
     library_ui, media_extension, media_title,
     playback::{
-        Action, DiscAction, Engine, LoopAction, Navigation, NavigationKind, RingPalette,
-        TransportLayout,
+        Action, Capability, DelayTarget, DiscAction, Engine, LoopAction, Navigation,
+        NavigationKind, RingPalette, TransportLayout,
     },
 };
 
@@ -785,7 +785,7 @@ fn transport(
                     ui_button(
                         "current-thumbnail",
                         "Now playing",
-                        Command::TogglePlaying,
+                        Command::ShowPlaying,
                         true,
                         cx,
                     )
@@ -1349,7 +1349,7 @@ pub(crate) fn menu_rows(
     use Command as C;
     let has_media = view.current.is_some();
     let ready = view.state.ready();
-    let caps = view.state.capabilities;
+    let supports = |feature| view.state.supports(feature);
     let resume_label = if view.state.playing() {
         "Pause"
     } else {
@@ -1372,7 +1372,7 @@ pub(crate) fn menu_rows(
                     .iter()
                     .map(|track| {
                         (
-                            track.label.clone(),
+                            track.label.clone().into(),
                             if track.selected { "✓" } else { "" },
                             C::Navigate(kind, track.id),
                             true,
@@ -1465,7 +1465,7 @@ pub(crate) fn menu_rows(
                 "Next frame",
                 "E",
                 C::Native(Action::NextFrame, 0.0),
-                ready && caps & 4 != 0,
+                ready && supports(Capability::FrameStep),
             ),
             row("Speed", "›", C::Submenu(Menu::Speed), has_media),
             row(
@@ -1490,20 +1490,20 @@ pub(crate) fn menu_rows(
                 "Chapter",
                 "›",
                 C::Submenu(Menu::Chapters),
-                ready && caps & 8 != 0,
+                ready && supports(Capability::Chapters),
             ),
             row("Disc menu", "›", C::Submenu(Menu::Disc), ready && view.disc),
             row(
                 "Previous chapter",
                 "",
                 C::Native(Action::PreviousChapter, 0.0),
-                ready && caps & 8 != 0,
+                ready && supports(Capability::Chapters),
             ),
             row(
                 "Next chapter",
                 "",
                 C::Native(Action::NextChapter, 0.0),
-                ready && caps & 8 != 0,
+                ready && supports(Capability::Chapters),
             ),
             row(
                 if view.shuffle {
@@ -1589,12 +1589,17 @@ pub(crate) fn menu_rows(
         }
         Menu::Audio => vec![
             row("Audio track", "›", C::Submenu(Menu::AudioTracks), has_media),
-            row("Equalizer", "", C::Equalizer, ready && caps & 64 != 0),
+            row(
+                "Equalizer",
+                "",
+                C::Equalizer,
+                ready && supports(Capability::Equalizer),
+            ),
             row(
                 "Synchronization…",
                 "›",
                 C::Submenu(Menu::AudioTiming),
-                ready && caps & 16 != 0 && view.engine == Engine::Vlc,
+                DelayTarget::Audio.available(view.engine, &view.state),
             ),
             row("Increase volume", "↑", C::VolumeDelta(10), true),
             row("Decrease volume", "↓", C::VolumeDelta(-10), true),
@@ -1607,17 +1612,22 @@ pub(crate) fn menu_rows(
                 "Save video snapshot…",
                 "",
                 C::SaveSnapshot,
-                ready && caps & 2 != 0,
+                ready && supports(Capability::Snapshot),
             ),
             row(
                 "Renderer settings…",
                 "",
                 C::Native(Action::RendererSettings, 0.0),
-                caps & 32 != 0,
+                supports(Capability::RendererSettings),
             ),
         ],
         Menu::Subtitle => vec![
-            row("Add subtitle file…", "", C::SubtitleFile, caps & 1 != 0),
+            row(
+                "Add subtitle file…",
+                "",
+                C::SubtitleFile,
+                supports(Capability::ExternalSubtitles),
+            ),
             row(
                 "Subtitle track",
                 "›",
@@ -1628,41 +1638,56 @@ pub(crate) fn menu_rows(
                 "Synchronization…",
                 "›",
                 C::Submenu(Menu::SubtitleTiming),
-                caps & 16 != 0,
+                DelayTarget::Subtitle.available(view.engine, &view.state),
             ),
         ],
         Menu::SubtitleTiming | Menu::AudioTiming => {
             let audio = menu == Menu::AudioTiming;
-            let action = if audio {
-                Action::AudioDelay
+            let target = if audio {
+                DelayTarget::Audio
             } else {
-                Action::SubtitleDelay
+                DelayTarget::Subtitle
             };
-            let delay = if audio {
+            let requested = if audio {
                 view.audio_delay
             } else {
                 view.subtitle_delay
             };
-            let adjust = |next| C::TimingDelay(action, next);
+            let delay = requested.unwrap_or(0);
+            let enabled = view.menu_session == view.state.generation
+                && target.available(view.engine, &view.state);
+            let adjust = |next| C::TimingDelay(target, next);
             vec![
                 (
-                    format!(
-                        "{} delay  {delay} ms",
-                        if audio { "Audio" } else { "Subtitle" }
-                    )
-                    .into(),
+                    requested
+                        .map_or_else(
+                            || "No delay requested".to_string(),
+                            |ms| format!("Last requested  {ms} ms"),
+                        )
+                        .into(),
                     "",
                     adjust(0),
                     false,
                 ),
-                row("50 ms earlier", "", adjust(delay.saturating_sub(50)), true),
-                row("50 ms later", "", adjust(delay.saturating_add(50)), true),
-                row("Reset timing", "", adjust(0), delay != 0),
+                row(
+                    "50 ms earlier",
+                    "",
+                    adjust(delay.saturating_sub(50)),
+                    enabled && delay.checked_sub(50).is_some(),
+                ),
+                row(
+                    "50 ms later",
+                    "",
+                    adjust(delay.saturating_add(50)),
+                    enabled && delay.checked_add(50).is_some(),
+                ),
+                row("Reset timing", "", adjust(0), enabled),
+                row("Enter delay…", "", C::EnterDelay(target), enabled),
             ]
         }
         Menu::View => vec![
             row("Play queue", "", C::Page(Page::Queue), true),
-            row("Now playing", "", C::TogglePlaying, has_media),
+            row("Now playing", "", C::ShowPlaying, has_media),
             row(
                 if view.compact {
                     "Exit mini player"
@@ -1786,7 +1811,7 @@ pub(crate) fn menu_rows(
             .iter()
             .map(|(audio, track)| {
                 (
-                    track.label.clone(),
+                    track.label.clone().into(),
                     if track.selected { "✓" } else { "" },
                     C::Native(
                         if *audio {
@@ -1807,7 +1832,12 @@ pub(crate) fn menu_rows(
         Menu::Overflow => vec![
             row("Properties", "", C::Properties, has_media),
             row("Speed", "›", C::Submenu(Menu::Speed), has_media),
-            row("Equalizer", "", C::Equalizer, ready && caps & 64 != 0),
+            row(
+                "Equalizer",
+                "",
+                C::Equalizer,
+                ready && supports(Capability::Equalizer),
+            ),
             row(
                 "Advanced controls",
                 "›",
@@ -2402,6 +2432,22 @@ fn volume_popup(
 fn entry_dialog(view: &MediaApp, entry: &Entry, cx: &Context<MediaApp>) -> Stateful<Div> {
     let palette = view.palette();
     let (title, instruction, label, error) = match entry.kind {
+        EntryKind::Delay(target) => (
+            if target == DelayTarget::Audio {
+                "Audio delay"
+            } else {
+                "Subtitle delay"
+            },
+            "Enter whole milliseconds. Positive values play later. Negative values play earlier.",
+            "Set delay",
+            if entry.generation != view.state.generation {
+                "The item changed. Reopen Synchronization for this item."
+            } else if DelayTarget::parse_ms(&entry.text).is_none() {
+                "Enter a whole number from −2147483648 to 2147483647."
+            } else {
+                "The playback engine could not accept that delay."
+            },
+        ),
         EntryKind::Playlist => (
             "Create a new playlist",
             "Enter a name for your playlist.",
@@ -2497,7 +2543,14 @@ fn entry_dialog(view: &MediaApp, entry: &Entry, cx: &Context<MediaApp>) -> State
                         ),
                 )
                 .when(entry.error, |dialog| {
-                    dialog.child(div().text_color(rgb(0xffa99b)).child(error))
+                    dialog.child(
+                        div()
+                            .id("entry-validation")
+                            .role(Role::Alert)
+                            .aria_label(error)
+                            .text_color(rgb(0xffa99b))
+                            .child(error),
+                    )
                 })
                 .child(
                     div()
@@ -2972,20 +3025,17 @@ pub(crate) fn player(
 ) -> Stateful<Div> {
     let scale = window.scale_factor();
     let (title_height, transport_height) = view.picture_insets(window, layout);
-    let picture = (view.now_playing && view.state.extent != 0)
-        .then(|| {
+    let picture = view
+        .state
+        .video_source()
+        .filter(|_| view.now_playing && !view.closing)
+        .and_then(|source| {
             VideoViewport::Window {
                 title_height,
                 transport_height,
             }
-            .fit(
-                width * scale,
-                height * scale,
-                view.state.extent >> 16,
-                view.state.extent & 0xffff,
-            )
-        })
-        .flatten();
+            .fit(width * scale, height * scale, source.width, source.height)
+        });
     div()
         .id("player")
         .role(Role::Application)

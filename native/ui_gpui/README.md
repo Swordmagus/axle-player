@@ -1,5 +1,7 @@
 # Media Player GPUI frontend
 
+See [the shared playback client](../playback_client/README.md) for the controller boundary, build order, headless tests and Windows Iced comparison. Keep the two sibling source directories together when staging GPUI.
+
 The Windows frontend uses GPUI from the Zed 1.31.0 revision pinned in **Build.ps1**. The C++ bridge shares the existing playback controller and presentation policy. Its two validated routes are the project's LibVLC worker and the in-process DirectShow graph using LAV Filters and MPC Video Renderer. The MPC-HC compatibility route is available for workflows using the original player's advanced features.
 
 The build uses Rust 1.100.1 with the **x86_64-pc-windows-gnullvm** target and the installed LLVM-MinGW compiler. GPUI's Windows renderer patch lives under **gpui_windows**. The release build uses FXC if available and the local D3DCompile driver otherwise.
