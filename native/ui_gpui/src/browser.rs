@@ -20,6 +20,12 @@ pub enum SettingsSection {
     About,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LibraryCard {
+    Folder(usize),
+    Media(usize),
+}
+
 pub struct VideoFolder {
     pub path: PathBuf,
     pub parent: Option<PathBuf>,
@@ -178,6 +184,67 @@ impl Browser {
         folders
     }
 
+    pub fn visible_cards(&self, page: Page, query: &str) -> Vec<LibraryCard> {
+        let folders = if page == Page::Videos && self.folders {
+            self.visible_folders(query)
+        } else {
+            Vec::new()
+        };
+        folders
+            .into_iter()
+            .map(LibraryCard::Folder)
+            .chain(
+                self.items(page)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        self.visible(page, item, query)
+                            .then_some(LibraryCard::Media(index))
+                    }),
+            )
+            .collect()
+    }
+
+    pub fn card_path(&self, page: Page, card: LibraryCard) -> Option<&Path> {
+        match card {
+            LibraryCard::Folder(index) => self
+                .data
+                .video_folders
+                .get(index)
+                .map(|folder| folder.path.as_path()),
+            LibraryCard::Media(index) => {
+                self.items(page).get(index).map(|item| item.path.as_path())
+            }
+        }
+    }
+
+    pub fn card_has_media(&self, page: Page, card: LibraryCard) -> bool {
+        match card {
+            LibraryCard::Folder(index) => self
+                .data
+                .video_folders
+                .get(index)
+                .is_some_and(|folder| folder.count > 0),
+            LibraryCard::Media(index) => self.items(page).get(index).is_some(),
+        }
+    }
+
+    pub fn card_media(&self, page: Page, card: LibraryCard) -> Vec<PathBuf> {
+        let Some(path) = self.card_path(page, card) else {
+            return Vec::new();
+        };
+        match card {
+            LibraryCard::Folder(_) => self
+                .data
+                .videos
+                .iter()
+                .filter(|item| in_folder(&item.path, path))
+                .map(|item| item.path.clone())
+                .collect(),
+            LibraryCard::Media(_) => vec![path.to_owned()],
+        }
+    }
+
     pub fn configured_video_folder(&self, index: usize) -> Option<PathBuf> {
         let path = std::path::absolute(self.data.locations[1].get(index)?).ok()?;
         self.data
@@ -196,6 +263,14 @@ impl Browser {
             .parent
             .clone()
     }
+}
+
+fn in_folder(path: &Path, folder: &Path) -> bool {
+    path.starts_with(folder)
+        || path
+            .ancestors()
+            .skip(1)
+            .any(|parent| same_folder(parent, folder))
 }
 
 impl MediaApp {
@@ -285,6 +360,11 @@ impl MediaApp {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if loaded.is_some()
+                    && matches!(view.menu_anchor(), Some(crate::Menu::LibraryCard(_)))
+                {
+                    view.dismiss_menu();
+                }
                 let browser = &mut view.browser;
                 browser.scanning = false;
                 browser.ready = true;
@@ -297,6 +377,7 @@ impl MediaApp {
                             .iter()
                             .chain(&data.videos)
                             .map(|item| &item.path)
+                            .chain(data.video_folders.iter().map(|folder| &folder.path))
                             .collect();
                         browser.selected.retain(|path| present.contains(path));
                     }
@@ -356,19 +437,35 @@ impl MediaApp {
     }
 
     pub(crate) fn library_selection(&self, only_selected: bool) -> Vec<PathBuf> {
+        let folders = if self.page == Page::Videos && self.browser.folders {
+            self.browser
+                .visible_folders(&self.library_query)
+                .into_iter()
+                .map(|index| self.browser.data.video_folders[index].path.as_path())
+                .filter(|path| !only_selected || self.browser.selected.contains(*path))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.browser
             .items(self.page)
             .iter()
             .filter(|item| {
-                self.browser.visible(self.page, item, &self.library_query)
-                    && (!only_selected || self.browser.selected.contains(&item.path))
+                (self.browser.visible(self.page, item, &self.library_query)
+                    && (!only_selected || self.browser.selected.contains(&item.path)))
+                    || folders.iter().any(|path| in_folder(&item.path, path))
             })
             .map(|item| item.path.clone())
             .collect()
     }
 
     pub(crate) fn select_all_visible(&mut self) {
-        let visible = self.library_selection(false);
+        let visible = self
+            .browser
+            .visible_cards(self.page, &self.library_query)
+            .into_iter()
+            .filter_map(|card| self.browser.card_path(self.page, card).map(Path::to_owned))
+            .collect::<Vec<_>>();
         if visible
             .iter()
             .all(|path| self.browser.selected.contains(path))
@@ -388,7 +485,15 @@ impl MediaApp {
     }
 
     pub(crate) fn queue_selection(&mut self, next: bool) {
-        let mut items = self.library_selection(true);
+        let items = self.library_selection(true);
+        if items.is_empty() {
+            return;
+        }
+        self.enqueue(items, next);
+        self.browser.selected.clear();
+    }
+
+    pub(crate) fn enqueue(&mut self, mut items: Vec<PathBuf>, next: bool) {
         if items.is_empty() {
             return;
         }
@@ -406,7 +511,6 @@ impl MediaApp {
             self.queue.len()
         };
         self.queue.splice(at..at, items);
-        self.browser.selected.clear();
         self.save_queue_profile();
     }
 

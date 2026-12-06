@@ -46,6 +46,9 @@ pub(crate) fn track_menu_anchor(
 ) -> Stateful<Div> {
     let anchors = view.menu_anchors.clone();
     let active = view.menu_anchor() == Some(menu);
+    if matches!(menu, Menu::LibraryCard(_)) && !active {
+        return button;
+    }
     button.relative().child(
         gpui::canvas(
             move |bounds, window, _| {
@@ -1765,6 +1768,19 @@ pub(crate) fn menu_rows(
                 }),
         )
         .collect(),
+        Menu::LibraryCard(card) => {
+            let playable = view.browser.card_has_media(view.page, card);
+            vec![
+                row("Play", "", C::PlayLibraryCard(card), playable),
+                row("Play next", "", C::QueueLibraryCard(card, true), playable),
+                row(
+                    "Add to play queue",
+                    "",
+                    C::QueueLibraryCard(card, false),
+                    playable,
+                ),
+            ]
+        }
         Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks => view
             .menu_tracks
             .iter()
@@ -1903,6 +1919,33 @@ fn open_menu_help(command: Command) -> &'static str {
     }
 }
 
+fn menu_icon(command: Command, playing: bool) -> Option<&'static str> {
+    Some(match command {
+        Command::OpenFiles => "\u{e8e5}",
+        Command::OpenFolder => "\u{e8b7}",
+        Command::OpenNetwork => "\u{e774}",
+        Command::OpenDvd => "\u{e958}",
+        Command::OpenRecent(_) | Command::Submenu(Menu::Recent) => "\u{e81c}",
+        Command::PlayPause if playing => "\u{e769}",
+        Command::PlayPause | Command::PlayLibraryCard(_) => "\u{e768}",
+        Command::QueueLibraryCard(_, true) => "\u{e93f}",
+        Command::QueueLibraryCard(_, false) | Command::QueueSelection(false) => "\u{e90b}",
+        Command::Native(Action::Stop, _) => "\u{e71a}",
+        Command::Native(Action::Mute, _) => "\u{e74f}",
+        Command::Native(Action::Back10, _) => "\u{ed3c}",
+        Command::Native(Action::Forward30, _) => "\u{ed3d}",
+        Command::Previous => "\u{e892}",
+        Command::Next => "\u{e893}",
+        Command::SaveSnapshot => "\u{e722}",
+        Command::SubtitleFile | Command::Submenu(Menu::SubtitleTracks) => "\u{ed1e}",
+        Command::Fullscreen => "\u{e740}",
+        Command::Mini => "\u{ee49}",
+        Command::Properties => "\u{e946}",
+        Command::CreatePlaylist(_) => "\u{e710}",
+        _ => return None,
+    })
+}
+
 fn menu_popups(
     view: &MediaApp,
     layout: &TransportLayout,
@@ -1931,6 +1974,7 @@ fn menu_popups(
                 | Menu::LibrarySort
                 | Menu::LibraryFolders
                 | Menu::LibraryAddTo
+                | Menu::LibraryCard(_)
         );
     let menu_width = 250.0_f32.min(width - 2.0 * MENU_INSET).max(0.0);
     let full_height = (height - 2.0 * MENU_INSET).max(0.0);
@@ -1942,6 +1986,9 @@ fn menu_popups(
         .take_while(|(group, _, _)| *group != anchor)
         .fold(164.0_f32, |x, (_, _, width)| x + width);
     let trigger = menu_anchor_bounds(view, anchor, window);
+    if matches!(anchor, Menu::LibraryCard(_)) && trigger.is_none() {
+        return Vec::new();
+    }
     let below = trigger.map_or(if title_menu { TITLE_HEIGHT } else { 92.0 }, |bounds| {
         f32::from(bounds.bottom()) + 3.0
     });
@@ -1957,7 +2004,7 @@ fn menu_popups(
     let right_edge = width - menu_width - MENU_INSET;
     let mut left = trigger
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
-            if title_menu {
+            if title_menu || matches!(anchor, Menu::LibraryCard(_)) {
                 f32::from(bounds.left())
             } else {
                 f32::from(bounds.right()) - menu_width
@@ -1972,6 +2019,9 @@ fn menu_popups(
     let mut panels = Vec::with_capacity(stack.len());
     for (depth, (group, selected, generation)) in stack.into_iter().enumerate() {
         let rows = menu_rows(view, group, window.is_fullscreen());
+        let icon_column = rows.iter().any(|(_, keys, command, _)| {
+            *keys == "✓" || menu_icon(*command, view.state.playing()).is_some()
+        });
         let row_height = if group == Menu::Open {
             OPEN_MENU_ROW
         } else {
@@ -2097,6 +2147,12 @@ fn menu_popups(
                             |(index, (label, keys, command, enabled))| {
                                 let opens_submenu = matches!(command, Command::Submenu(_));
                                 let has_separator = menu_separator(group, command);
+                                let checked = keys == "✓";
+                                let icon = if checked {
+                                    Some("\u{e73e}")
+                                } else {
+                                    menu_icon(command, view.state.playing())
+                                };
                                 let description =
                                     (group == Menu::Open).then(|| open_menu_help(command));
                                 div()
@@ -2122,7 +2178,17 @@ fn menu_popups(
                                         .h(px(row_height))
                                         .w_full()
                                         .px(px(10.0))
+                                        .gap(px(10.0))
                                         .justify_between()
+                                        .when(enabled, |row| {
+                                            row.hover(move |style| style.bg(rgba(palette.hover)))
+                                                .active(move |style| {
+                                                    style.bg(rgba(palette.surface))
+                                                })
+                                                .focus_visible(move |style| {
+                                                    style.border_color(rgb(palette.text))
+                                                })
+                                        })
                                         .when(selected == Some(index), |row| {
                                             row.bg(rgba(palette.hover))
                                         })
@@ -2132,9 +2198,23 @@ fn menu_popups(
                                         .when_some(description, |button, text| {
                                             button.aria_description(text)
                                         })
+                                        .when(icon_column, |row| {
+                                            row.child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .flex_none()
+                                                    .when(checked, |icon| {
+                                                        icon.text_color(rgb(palette.accent))
+                                                    })
+                                                    .when_some(icon, |column, icon| {
+                                                        column.child(system_glyph(icon, 16.0))
+                                                    }),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .min_w(px(0.0))
+                                                .flex_1()
                                                 .flex()
                                                 .flex_col()
                                                 .child(div().truncate().child(label))
@@ -2150,11 +2230,13 @@ fn menu_popups(
                                         )
                                         .child(
                                             div()
-                                                .ml(px(8.0))
                                                 .flex_none()
                                                 .text_size(px(12.0))
                                                 .text_color(rgb(palette.muted))
-                                                .when(!opens_submenu, |mark| mark.child(keys))
+                                                .when(
+                                                    !opens_submenu && !checked && !keys.is_empty(),
+                                                    |mark| mark.child(keys),
+                                                )
                                                 .when(opens_submenu, |mark| {
                                                     mark.child(system_glyph("\u{e76c}", 10.0))
                                                 }),

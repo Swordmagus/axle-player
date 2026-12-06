@@ -13,8 +13,8 @@ use gpui::{
 use crate::{
     Command, MediaApp, Menu, Page,
     appearance::{Palette, Theme},
-    browser::SettingsSection,
-    controls::{button, clock, glyph, menu_toggle, system_glyph, track_menu_anchor, ui_button},
+    browser::{LibraryCard, SettingsSection},
+    controls::{button, glyph, menu_toggle, system_glyph, track_menu_anchor, ui_button},
     media_title,
 };
 
@@ -255,31 +255,143 @@ fn checkbox(
         )
 }
 
+const CARD_HOVER: &str = "library-card-hover";
+
+fn duration_caption(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, (seconds / 60) % 60, seconds % 60) {
+        (0, 0, secs) => format!("{secs} {}", if secs == 1 { "sec" } else { "secs" }),
+        (0, mins, 0) => format!("{mins} {}", if mins == 1 { "min" } else { "mins" }),
+        (0, mins, secs) => format!(
+            "{mins} {} {secs} {}",
+            if mins == 1 { "min" } else { "mins" },
+            if secs == 1 { "sec" } else { "secs" }
+        ),
+        (hours, 0, _) => format!("{hours} {}", if hours == 1 { "hour" } else { "hours" }),
+        (hours, mins, _) => format!(
+            "{hours} {} {mins} {}",
+            if hours == 1 { "hour" } else { "hours" },
+            if mins == 1 { "min" } else { "mins" }
+        ),
+    }
+}
+
 fn gallery_tile(
     view: &MediaApp,
-    index: usize,
+    card: LibraryCard,
     width: f32,
+    selection_mode: bool,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
-    let item = &view.browser.items(view.page)[index];
-    let title: SharedString = item.name.clone().into();
-    let selected = view.browser.selected.contains(&item.path);
-    let thumbnail = view.thumbnails.get(&item.path).and_then(Clone::clone);
+    let (id, title, detail, icon, thumbnail, action) = match card {
+        LibraryCard::Folder(index) => {
+            let folder = &view.browser.data.video_folders[index];
+            (
+                ("video-folder", index),
+                folder.title.clone(),
+                Some(format!(
+                    "{} {}",
+                    folder.count,
+                    if folder.count == 1 { "item" } else { "items" },
+                )),
+                "\u{e8b7}",
+                None,
+                Command::BrowseVideoFolder(index),
+            )
+        }
+        LibraryCard::Media(index) => {
+            let item = &view.browser.items(view.page)[index];
+            (
+                ("play-library-item", index),
+                item.name.clone(),
+                view.browser
+                    .durations
+                    .get(&item.path)
+                    .copied()
+                    .flatten()
+                    .map(duration_caption),
+                if view.page == Page::Music {
+                    "\u{e940}"
+                } else {
+                    "\u{e8b2}"
+                },
+                view.thumbnails.get(&item.path).and_then(Clone::clone),
+                Command::PlayLibraryCard(card),
+            )
+        }
+    };
+    let title: SharedString = title.into();
+    let selected = view
+        .browser
+        .card_path(view.page, card)
+        .is_some_and(|path| view.browser.selected.contains(path));
     let palette = view.palette();
     let aspect = width * 0.5625;
+    let menu = Menu::LibraryCard(card);
+    let menu_open = view.menu_anchor() == Some(menu);
+    let floating = |button: Stateful<Div>| {
+        button
+            .absolute()
+            .top(px(aspect - 39.0))
+            .size(px(32.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0xffffff6b))
+            .text_color(rgb(0xffffff))
+            .bg(rgba(0x171717da))
+            .hover(|style| style.bg(rgb(0x333333)))
+            .block_mouse_except_scroll()
+            .when(!menu_open, |button| {
+                button
+                    .invisible()
+                    .group_hover(CARD_HOVER, |style| style.visible())
+                    .focus_visible(|style| style.visible().border_color(rgb(0xffffff)))
+            })
+    };
+    let more = ui_button(
+        "card-options",
+        format!("More options for {title}"),
+        Command::ToggleMenu(menu),
+        true,
+        cx,
+    )
+    .child(glyph("\u{e712}", 14.0));
+    let more = floating(track_menu_anchor(
+        menu_toggle(more, view, menu, cx),
+        view,
+        menu,
+    ))
+    .right(px(9.0));
     div()
-        .id(("media-tile", index))
+        .id((
+            "media-tile",
+            id.1 * 2 + usize::from(matches!(card, LibraryCard::Folder(_))),
+        ))
+        .group(CARD_HOVER)
         .relative()
         .w(px(width))
         .h(px(aspect + 54.0))
         .flex_none()
         .rounded(px(5.0))
         .when(selected, |tile| tile.bg(rgba(palette.hover)))
+        .when(!selection_mode, |tile| {
+            tile.on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.command(Command::ToggleMenu(menu), window, cx);
+                }),
+            )
+        })
         .child(
             ui_button(
-                ("play-library-item", index),
+                id,
                 title.clone(),
-                Command::OpenLibraryItem(index),
+                if selection_mode {
+                    Command::ToggleSelected(card)
+                } else {
+                    action
+                },
                 true,
                 cx,
             )
@@ -300,16 +412,7 @@ fn gallery_tile(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(thumbnail.is_none(), |image| {
-                        image.child(glyph(
-                            if view.page == Page::Music {
-                                "\u{e940}"
-                            } else {
-                                "\u{e8b2}"
-                            },
-                            34.0,
-                        ))
-                    })
+                    .when(thumbnail.is_none(), |image| image.child(glyph(icon, 40.0)))
                     .when_some(thumbnail, |image, data| {
                         image.child(img(data).size_full().object_fit(gpui::ObjectFit::Cover))
                     }),
@@ -323,25 +426,22 @@ fn gallery_tile(
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.clone()),
             )
-            .when_some(
-                view.browser.durations.get(&item.path).copied().flatten(),
-                |tile, duration| {
-                    tile.child(
-                        div()
-                            .px(px(4.0))
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.muted))
-                            .child(clock(duration as f64 / 1000.0)),
-                    )
-                },
-            ),
+            .when_some(detail, |tile, detail| {
+                tile.child(
+                    div()
+                        .px(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.muted))
+                        .child(detail),
+                )
+            }),
         )
         .child(
             checkbox(
-                ("select-library-item", index),
+                "select-library-item",
                 format!("Select {title}"),
                 selected,
-                Command::ToggleSelected(index),
+                Command::ToggleSelected(card),
                 palette,
                 cx,
             )
@@ -349,100 +449,46 @@ fn gallery_tile(
             .top(px(8.0))
             .left(px(8.0))
             .block_mouse_except_scroll()
-            .bg(rgba(0x181818c0)),
+            .bg(rgba(0x181818c0))
+            .when(!selection_mode && !menu_open, |button| {
+                button
+                    .invisible()
+                    .group_hover(CARD_HOVER, |style| style.visible())
+                    .focus_visible(|style| style.visible().border_color(rgb(0xffffff)))
+            }),
         )
-}
-
-#[derive(Clone, Copy)]
-enum GalleryCard {
-    Folder(usize),
-    Media(usize),
-}
-
-fn folder_tile(view: &MediaApp, index: usize, width: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
-    let folder = &view.browser.data.video_folders[index];
-    let palette = view.palette();
-    let preview_height = width * 0.5625;
-    ui_button(
-        ("video-folder", index),
-        folder.title.clone(),
-        Command::BrowseVideoFolder(index),
-        true,
-        cx,
-    )
-    .w(px(width))
-    .h(px(preview_height + 54.0))
-    .flex_none()
-    .items_start()
-    .justify_start()
-    .flex_col()
-    .child(
-        div()
-            .w_full()
-            .h(px(preview_height))
-            .rounded(px(4.0))
-            .border_1()
-            .border_color(rgba(palette.border))
-            .bg(rgb(palette.chrome))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(glyph("\u{e8b7}", 40.0)),
-    )
-    .child(
-        div()
-            .mt(px(5.0))
-            .px(px(4.0))
-            .w_full()
-            .truncate()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(folder.title.clone()),
-    )
-    .child(
-        div()
-            .px(px(4.0))
-            .text_size(px(12.0))
-            .text_color(rgb(palette.muted))
-            .child(format!(
-                "{} {}",
-                folder.count,
-                if folder.count == 1 { "video" } else { "videos" }
-            )),
-    )
+        .when(!selection_mode, |tile| {
+            tile.child(
+                floating(
+                    ui_button(
+                        "play-card",
+                        format!("Play {title}"),
+                        Command::PlayLibraryCard(card),
+                        view.browser.card_has_media(view.page, card),
+                        cx,
+                    )
+                    .child(glyph("\u{e768}", 13.0)),
+                )
+                .left(px(9.0)),
+            )
+            .child(more)
+        })
 }
 
 fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
     let folder_view = view.page == Page::Videos && view.browser.folders;
-    let folders = if folder_view {
-        view.browser.visible_folders(&view.library_query)
-    } else {
-        Vec::new()
-    };
     if view.browser.items(view.page).is_empty() && view.browser.ready && !folder_view {
         return empty_library(view, available, cx);
     }
-    let visible: Vec<usize> = view
-        .browser
-        .items(view.page)
+    let cards = view.browser.visible_cards(view.page, &view.library_query);
+    let selected = cards
         .iter()
-        .enumerate()
-        .filter(|(_, item)| view.browser.visible(view.page, item, &view.library_query))
-        .map(|(index, _)| index)
-        .collect();
-    let count = visible.len();
-    let selected = visible
-        .iter()
-        .filter(|&&index| {
+        .filter(|&&card| {
             view.browser
-                .selected
-                .contains(&view.browser.items(view.page)[index].path)
+                .card_path(view.page, card)
+                .is_some_and(|path| view.browser.selected.contains(path))
         })
         .count();
-    let cards: Vec<_> = folders
-        .into_iter()
-        .map(GalleryCard::Folder)
-        .chain(visible.into_iter().map(GalleryCard::Media))
-        .collect();
     let card_count = cards.len();
     let palette = view.palette();
     let button = |id, name, icon, command, accent| {
@@ -462,7 +508,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .child(checkbox(
                 "select-all",
                 "Select all",
-                selected == count,
+                selected == card_count,
                 Command::SelectAllVisible,
                 palette,
                 cx,
@@ -513,15 +559,20 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .when(count > 0, |row| {
-                row.child(button(
-                    "play-all",
-                    "Play all",
-                    "\u{e768}",
-                    Command::PlayLibrary(false),
-                    true,
-                ))
-            })
+            .when(
+                cards
+                    .iter()
+                    .any(|&card| view.browser.card_has_media(view.page, card)),
+                |row| {
+                    row.child(button(
+                        "play-all",
+                        "Play all",
+                        "\u{e768}",
+                        Command::PlayLibrary(false),
+                        true,
+                    ))
+                },
+            )
             .child(div().flex_1())
             .when(view.page == Page::Videos && view.browser.folders, |row| {
                 let folder = if let Some(path) = &view.browser.folder {
@@ -540,13 +591,23 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                     cx,
                 ))
             })
-            .child(anchored_button(
-                "library-sort",
-                format!("Sort by {}", view.browser.sort.label()),
-                Menu::LibrarySort,
-                view,
-                cx,
-            ))
+            .child({
+                let menu = Menu::LibrarySort;
+                let label = view.browser.sort.label();
+                let trigger = ui_button(
+                    "library-sort",
+                    format!("Sort by {label}"),
+                    Command::ToggleMenu(menu),
+                    true,
+                    cx,
+                )
+                .px(px(10.0))
+                .gap(px(8.0))
+                .child("Sort by")
+                .child(div().text_color(rgb(palette.accent)).child(label))
+                .child(system_glyph("\u{e70d}", 11.0));
+                track_menu_anchor(menu_toggle(trigger, view, menu, cx), view, menu)
+            })
     };
     let tile = available.clamp(
         128.0,
@@ -609,12 +670,12 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                         let request = cards[start..end]
                             .iter()
                             .filter_map(|card| match *card {
-                                GalleryCard::Media(index) => view
+                                LibraryCard::Media(index) => view
                                     .browser
                                     .items(view.page)
                                     .get(index)
                                     .map(|item| item.path.clone()),
-                                GalleryCard::Folder(_) => None,
+                                LibraryCard::Folder(_) => None,
                             })
                             .collect::<Vec<_>>();
                         view.queue_durations(request, cx);
@@ -627,13 +688,8 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                                     .h(px(tile * 0.5625 + 64.0))
                                     .children(
                                         cards[first..(first + columns).min(card_count)].iter().map(
-                                            |card| match *card {
-                                                GalleryCard::Media(index) => {
-                                                    gallery_tile(view, index, tile, cx)
-                                                }
-                                                GalleryCard::Folder(index) => {
-                                                    folder_tile(view, index, tile, cx)
-                                                }
+                                            |&card| {
+                                                gallery_tile(view, card, tile, selected != 0, cx)
                                             },
                                         ),
                                     )

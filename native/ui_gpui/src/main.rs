@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use appearance::{Appearance, Palette, Theme};
-use browser::{Browser, SettingsSection};
+use browser::{Browser, LibraryCard, SettingsSection};
 use gpui::{
     Application, Bounds, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels,
     PromptLevel, Render, RenderImage, ScrollHandle, SharedString, TitlebarOptions, Window,
@@ -270,6 +270,7 @@ enum Menu {
     LibrarySort,
     LibraryFolders,
     LibraryAddTo,
+    LibraryCard(LibraryCard),
 }
 
 impl Menu {
@@ -424,7 +425,7 @@ enum Command {
     ShowFolder(Option<usize>),
     BrowseVideoFolder(usize),
     UpVideoFolder,
-    ToggleSelected(usize),
+    ToggleSelected(LibraryCard),
     SelectAllVisible,
     ClearSelection,
     PlayLibrary(bool),
@@ -436,7 +437,8 @@ enum Command {
     SelectPlaylist(usize),
     AddPlaylistFiles,
     PlaySelectedPlaylist,
-    OpenLibraryItem(usize),
+    PlayLibraryCard(LibraryCard),
+    QueueLibraryCard(LibraryCard, bool),
     Equalizer,
     EqToggle,
     EqGain(usize, i32),
@@ -1343,6 +1345,9 @@ impl MediaApp {
         self.menu_parents.clear();
         self.menu_index = None;
         self.menu_scrolls.borrow_mut().clear();
+        self.menu_anchors
+            .borrow_mut()
+            .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_)));
         self.volume_drag = false;
     }
 
@@ -1579,12 +1584,8 @@ impl MediaApp {
                 self.browser.folder = self.browser.parent_folder();
                 self.browser.selected.clear();
             }
-            Command::ToggleSelected(index) => {
-                if let Some(path) = self
-                    .browser
-                    .items(self.page)
-                    .get(index)
-                    .map(|item| item.path.clone())
+            Command::ToggleSelected(card) => {
+                if let Some(path) = self.browser.card_path(self.page, card).map(Path::to_owned)
                     && !self.browser.selected.remove(&path)
                 {
                     self.browser.selected.insert(path);
@@ -1626,15 +1627,21 @@ impl MediaApp {
                 }
             }
             Command::AddPlaylistFiles => self.add_playlist_files(window, cx),
-            Command::OpenLibraryItem(index) => {
-                if let Some(path) = self
-                    .browser
-                    .items(self.page)
-                    .get(index)
-                    .map(|item| item.path.clone())
-                {
-                    self.open_path(path, cx);
+            Command::PlayLibraryCard(card) => match card {
+                LibraryCard::Media(_) => {
+                    if let Some(path) = self.browser.card_path(self.page, card) {
+                        self.open_path(path.to_owned(), cx);
+                    }
                 }
+                LibraryCard::Folder(_) => {
+                    let items = self.browser.card_media(self.page, card);
+                    if !items.is_empty() {
+                        self.open(items, cx);
+                    }
+                }
+            },
+            Command::QueueLibraryCard(card, next) => {
+                self.enqueue(self.browser.card_media(self.page, card), next);
             }
             Command::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Command::Search => {

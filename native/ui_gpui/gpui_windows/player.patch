@@ -1,5 +1,5 @@
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..8a71d79 100644
+index ad733bd..3751e28 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -175,7 +175,7 @@ index ad733bd..8a71d79 100644
          self.skip_draws = true;
          Ok(())
      }
-@@ -351,14 +424,74 @@ impl DirectXRenderer {
+@@ -351,14 +424,80 @@ impl DirectXRenderer {
          &mut self,
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
@@ -204,6 +204,12 @@ index ad733bd..8a71d79 100644
 +            let rows = PaintedRows::new(scene, self.width, self.height, background_appearance);
 +            let initial = composition.chrome_rows.width == 0;
 +            copied = composition.copy_chrome(&devices.device_context, target, &rows)?;
++            if prepare_only && copied != 0 {
++                // Submit the chrome copies while the pending client rectangle is
++                // still being calculated. Do not wait on the GPU or the compositor
++                // inside the system's interactive resize loop.
++                unsafe { devices.device_context.Flush() };
++            }
 +            let picture_changed = composition.playback.apply(
 +                &composition.comp_device,
 +                self.hwnd,
@@ -251,7 +257,7 @@ index ad733bd..8a71d79 100644
      }
  
      /// Clear the render target for `background_appearance` and encode every
-@@ -492,9 +625,11 @@ impl DirectXRenderer {
+@@ -492,9 +631,11 @@ impl DirectXRenderer {
          // A CPU-readable copy of the render target.
          let mut desc = D3D11_TEXTURE2D_DESC::default();
          unsafe { render_target.GetDesc(&mut desc) };
@@ -265,7 +271,7 @@ index ad733bd..8a71d79 100644
              Usage: D3D11_USAGE_STAGING,
              BindFlags: 0,
              CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-@@ -510,7 +645,17 @@ impl DirectXRenderer {
+@@ -510,7 +651,17 @@ impl DirectXRenderer {
          let mut staging: Option<ID3D11Texture2D> = None;
          unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
          let staging = staging.context("creating staging texture")?;
@@ -284,7 +290,7 @@ index ad733bd..8a71d79 100644
  
          let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
          unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-@@ -574,13 +719,27 @@ impl DirectXRenderer {
+@@ -574,13 +725,27 @@ impl DirectXRenderer {
          if self.width == width && self.height == height {
              return Ok(());
          }
@@ -314,7 +320,7 @@ index ad733bd..8a71d79 100644
          resources.render_target.take();
          resources.render_target_view.take();
  
-@@ -588,20 +747,22 @@ impl DirectXRenderer {
+@@ -588,20 +753,22 @@ impl DirectXRenderer {
          // The app might have moved to a monitor that's attached to a different graphics device.
          // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
          // But here we just return the error, because we are handling device lost scenarios elsewhere.
@@ -349,7 +355,7 @@ index ad733bd..8a71d79 100644
  
          unsafe {
              devices.device_context.OMSetRenderTargets(
-@@ -911,16 +1072,14 @@ impl DirectXResources {
+@@ -911,16 +1078,14 @@ impl DirectXResources {
          hwnd: HWND,
          disable_direct_composition: bool,
      ) -> Result<Self> {
@@ -372,7 +378,7 @@ index ad733bd..8a71d79 100644
  
          let (
              render_target,
-@@ -928,17 +1087,20 @@ impl DirectXResources {
+@@ -928,17 +1093,20 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -396,7 +402,7 @@ index ad733bd..8a71d79 100644
      }
  
      #[inline]
-@@ -954,14 +1116,29 @@ impl DirectXResources {
+@@ -954,14 +1122,29 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -427,7 +433,7 @@ index ad733bd..8a71d79 100644
  }
  
  impl DirectXRenderPipelines {
-@@ -1035,23 +1212,112 @@ impl DirectXRenderPipelines {
+@@ -1035,23 +1218,112 @@ impl DirectXRenderPipelines {
  }
  
  impl DirectComposition {
@@ -548,7 +554,7 @@ index ad733bd..8a71d79 100644
          }
          Ok(())
      }
-@@ -1343,32 +1609,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1343,32 +1615,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
  
@@ -581,7 +587,7 @@ index ad733bd..8a71d79 100644
  fn create_swap_chain(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1403,7 +1643,7 @@ fn create_swap_chain(
+@@ -1403,7 +1649,7 @@ fn create_swap_chain(
  #[inline]
  fn create_resources(
      devices: &DirectXRendererDevices,
@@ -590,7 +596,7 @@ index ad733bd..8a71d79 100644
      width: u32,
      height: u32,
  ) -> Result<(
-@@ -1414,7 +1654,7 @@ fn create_resources(
+@@ -1414,7 +1660,7 @@ fn create_resources(
      D3D11_VIEWPORT,
  )> {
      let (render_target, render_target_view) =
@@ -599,7 +605,7 @@ index ad733bd..8a71d79 100644
      let (depth_stencil_texture, depth_stencil_view) =
          create_depth_stencil_texture_and_view(&devices.device, width, height)?;
      let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-@@ -1429,10 +1669,32 @@ fn create_resources(
+@@ -1429,10 +1675,32 @@ fn create_resources(
  
  #[inline]
  fn create_render_target_and_its_view(
