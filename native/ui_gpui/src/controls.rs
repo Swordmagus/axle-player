@@ -10,7 +10,6 @@ use gpui::{
     MouseButton, RenderImage, Role, SharedString, Stateful, TextAlign, Window, WindowControlArea,
     div, img, prelude::*, px, rgb, rgba,
 };
-use gpui_windows::VideoViewport;
 
 use crate::{
     Command, Entry, EntryKind, EqualizerPanel, ICON_FAMILY, MediaApp, Menu, Page, Repeat,
@@ -24,7 +23,8 @@ use crate::{
     },
 };
 
-const PLAYBACK_CHROME: u32 = 0x151515;
+// Dark playback surface in the pre-GPUI project's reference transport palette.
+const VIDEO_OVERLAY: u32 = 0x1c1c1cb3;
 const ACCENT: u32 = 0xff8233;
 const INK: u32 = 0xffffff;
 const MUTED: u32 = 0xc6c6c6;
@@ -259,6 +259,14 @@ fn caption_button(
         .child(system_glyph(icon, 10.0))
 }
 
+fn chrome_fill(view: &MediaApp) -> gpui::Rgba {
+    if view.now_playing && !view.compact && view.state.video_source().is_some() {
+        rgba(VIDEO_OVERLAY)
+    } else {
+        rgb(view.palette().chrome)
+    }
+}
+
 fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
     let playback = view.now_playing;
     let menu_width = if width >= 700.0 { 314.0 } else { 0.0 };
@@ -284,7 +292,8 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
         .flex()
         .items_center()
         .text_size(px(12.0))
-        .bg(rgb(view.palette().chrome))
+        .bg(chrome_fill(view))
+        .when(playback, |bar| bar.block_mouse_except_scroll())
         .child(
             ui_button(
                 "title-back",
@@ -897,7 +906,9 @@ fn transport(
         .pb(px(layout.bottom_inset as f32))
         .flex()
         .flex_col()
-        .when(view.now_playing, |panel| panel.bg(rgb(PLAYBACK_CHROME)))
+        .when(view.now_playing, |panel| {
+            panel.bg(chrome_fill(view)).block_mouse_except_scroll()
+        })
         .when(!view.now_playing && !preview, |panel| {
             panel.bg(rgb(view.palette().chrome))
         })
@@ -3024,18 +3035,22 @@ pub(crate) fn player(
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let scale = window.scale_factor();
-    let (title_height, transport_height) = view.picture_insets(window, layout);
+    let viewport = view.playback_viewport(window, layout);
+    let bounds = viewport.bounds(width * scale, height * scale);
     let picture = view
         .state
         .video_source()
         .filter(|_| view.now_playing && !view.closing)
         .and_then(|source| {
-            VideoViewport::Window {
-                title_height,
-                transport_height,
-            }
-            .fit(width * scale, height * scale, source.width, source.height)
+            viewport.fit(width * scale, height * scale, source.width, source.height)
         });
+    let (caption_margin, picture_bottom) = picture.map_or((width * 0.1, 0.0), |rect| {
+        (
+            (rect.x + rect.width * 0.1) / scale,
+            height - (rect.y + rect.height) / scale,
+        )
+    });
+    let caption_bottom = picture_bottom.max(layout.footer_height as f32) + 18.0;
     div()
         .id("player")
         .role(Role::Application)
@@ -3060,8 +3075,8 @@ pub(crate) fn player(
                 div()
                     .id("picture")
                     .absolute()
-                    .top(px(title_height / scale))
-                    .bottom(px(transport_height / scale))
+                    .top(px(bounds.y / scale))
+                    .bottom(px((height - (bounds.y + bounds.height) / scale).max(0.0)))
                     .left(px(0.0))
                     .right(px(0.0))
                     .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
@@ -3111,9 +3126,9 @@ pub(crate) fn player(
                 root.child(
                     div()
                         .absolute()
-                        .left(px(width * 0.1))
-                        .right(px(width * 0.1))
-                        .bottom(px(transport_height / scale + 18.0))
+                        .left(px(caption_margin))
+                        .right(px(caption_margin))
+                        .bottom(px(caption_bottom))
                         .flex()
                         .justify_center()
                         .child(

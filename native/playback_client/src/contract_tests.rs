@@ -244,3 +244,46 @@ fn delay_input_and_engine_support_match_the_native_timing_contract() {
     state.retired = 1;
     assert!(!DelayTarget::Audio.available(Engine::Vlc, &state));
 }
+
+#[test]
+fn full_client_playback_fits_the_picture_across_overlay_window_shapes() {
+    use crate::viewport::{PictureRect, VideoViewport};
+
+    let fit = |width, height| VideoViewport::FULL_CLIENT.fit(width, height, 640, 360);
+    assert_eq!(
+        fit(1600.0, 900.0),
+        Some(PictureRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1600.0,
+            height: 900.0
+        }),
+    );
+    assert_eq!(
+        fit(1600.0, 1200.0),
+        Some(PictureRect {
+            x: 0.0,
+            y: 150.0,
+            width: 1600.0,
+            height: 900.0
+        }),
+    );
+    assert_eq!(
+        fit(2048.0, 900.0),
+        Some(PictureRect {
+            x: 224.0,
+            y: 0.0,
+            width: 1600.0,
+            height: 900.0
+        }),
+    );
+    assert_eq!(
+        fit(3840.0, 2160.0),
+        Some(PictureRect {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2160.0
+        }),
+    );
+}

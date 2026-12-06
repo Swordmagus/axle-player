@@ -24,6 +24,11 @@ pub struct PictureRect {
 }
 
 impl VideoViewport {
+    pub const FULL_CLIENT: Self = Self::Window {
+        title_height: 0.0,
+        transport_height: 0.0,
+    };
+
     pub fn bounds(self, width: f32, height: f32) -> PictureRect {
         match self {
             Self::Window {

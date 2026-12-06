@@ -2230,18 +2230,20 @@ impl MediaApp {
         true
     }
 
-    fn picture_insets(&self, window: &Window, layout: &TransportLayout) -> (f32, f32) {
+    fn playback_viewport(&self, window: &Window, layout: &TransportLayout) -> VideoViewport {
+        if !self.compact {
+            return VideoViewport::FULL_CLIENT;
+        }
         let scale = window.scale_factor();
-        let visible = self.chrome.opacity * scale;
         let title = if layout.shows(TransportLayout::TITLE) {
             TITLE_HEIGHT
         } else {
             0.0
         };
-        (
-            (title * visible).round(),
-            (layout.footer_height as f32 * visible).round(),
-        )
+        VideoViewport::Window {
+            title_height: (title * scale).round(),
+            transport_height: (layout.footer_height as f32 * scale).round(),
+        }
     }
 
     fn publish_picture(&self, window: &Window, layout: &TransportLayout) {
@@ -2253,11 +2255,7 @@ impl MediaApp {
             .map(|source| {
                 let scale = window.scale_factor();
                 let viewport = if self.now_playing {
-                    let (title_height, transport_height) = self.picture_insets(window, layout);
-                    VideoViewport::Window {
-                        title_height,
-                        transport_height,
-                    }
+                    self.playback_viewport(window, layout)
                 } else {
                     VideoViewport::Rect {
                         x: 5.0 * scale,
