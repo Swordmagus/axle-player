@@ -1,13 +1,34 @@
-use crate::Message;
+use crate::{Element, Message, Probe, rail::Rail};
 use iced::{
-    Color, Element, Fill, Font, Theme, border, gradient,
-    widget::{Space, button, column, container, row, slider, text},
+    Color, Fill, Font, Point, Size, Theme, Vector, border, gradient,
+    widget::{Space, button, column, container, float, row, slider, text},
 };
-use media_player_client::{PlaybackState, RingPalette, TransportLayout};
+use media_player_client::{RingPalette, TransportLayout};
 use std::sync::OnceLock;
 
 const ICON: Font = Font::with_name("Media Player Fluent Icons");
 const PANEL: Color = Color::from_rgb8(21, 21, 21);
+// Dark playback surface from ui_winui/reference_transport_values.h.
+const OVERLAY: Color = Color::from_rgba8(28, 28, 28, 179. / 255.);
+pub const ACCENT: Color = Color::from_rgb8(237, 117, 37);
+const TITLE: f32 = 32.;
+
+pub fn contains(layout: &TransportLayout, size: Size, at: Point) -> bool {
+    at.x >= 0.
+        && at.x < size.width
+        && at.y >= 0.
+        && at.y <= size.height
+        && ((at.y < TITLE && layout.shows(TransportLayout::TITLE))
+            || at.y >= size.height - layout.footer_height as f32)
+}
+
+fn offsets(layout: &TransportLayout, opacity: f32) -> (f32, f32) {
+    let hidden = 1. - opacity;
+    (
+        -TITLE * hidden,
+        104_f32.min(layout.footer_height as f32) * hidden,
+    )
+}
 
 fn clock(value: f64) -> String {
     let total = value.max(0.) as u64;
@@ -39,24 +60,40 @@ fn play_style(_: &Theme, status: button::Status) -> button::Style {
 
 fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
     let mut style = slider::default(theme, status).with_circular_handle(6.);
-    let accent = Color::from_rgb8(237, 117, 37);
     style.rail.width = 4.;
-    style.rail.backgrounds = (accent.into(), Color::from_rgb8(130, 130, 130).into());
-    style.handle.background = accent.into();
+    style.rail.backgrounds = (ACCENT.into(), Color::from_rgb8(152, 152, 152).into());
+    style.handle.background = ACCENT.into();
     style
 }
 
-pub fn render(
-    state: &PlaybackState,
-    layout: &TransportLayout,
-    full: bool,
-    detail: String,
-) -> Element<'static, Message> {
-    let panel = |_: &Theme| container::Style::default().background(PANEL);
+pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
+    let state = &probe.playback;
+    let interactive = probe.chrome.interactive();
+    let (top, bottom) = offsets(layout, probe.chrome.opacity);
+    let brush = if state.video_source().is_some() {
+        OVERLAY
+    } else {
+        PANEL
+    };
+    let panel = move |_: &Theme| container::Style::default().background(brush);
     let command = |glyph: &'static str, action: Option<Message>| {
+        let enabled = action.is_some();
         button(container(text(glyph).font(ICON).size(16)).center(Fill))
-            .on_press_maybe(action)
-            .style(button::text)
+            .on_press_maybe(action.filter(|_| interactive))
+            .style(move |_: &Theme, status| {
+                let (fill, ink) = match status {
+                    button::Status::Hovered => (15, 255),
+                    button::Status::Pressed => (10, 197),
+                    button::Status::Disabled if !enabled => (0, 93),
+                    _ => (0, 255),
+                };
+                button::Style {
+                    background: Some(Color::WHITE.scale_alpha(fill as f32 / 255.).into()),
+                    text_color: Color::WHITE.scale_alpha(ink as f32 / 255.),
+                    border: border::rounded(18),
+                    ..Default::default()
+                }
+            })
             .padding(0)
             .width(36)
             .height(36)
@@ -64,34 +101,37 @@ pub fn render(
     let mut root = column![].width(Fill).height(Fill);
     if layout.shows(TransportLayout::TITLE) {
         root = root.push(
-            container(text("Media Player").size(12))
-                .padding(6)
-                .height(32)
-                .width(Fill)
-                .clip(true)
-                .style(panel),
+            float(
+                container(text("Media Player").size(12))
+                    .padding(6)
+                    .height(TITLE)
+                    .width(Fill)
+                    .clip(true)
+                    .style(panel),
+            )
+            .translate(move |_, _| Vector::new(0., top))
+            .style(|_| float::Style::default()),
         );
     }
-    root = root.push(
-        container(text(detail))
-            .center(Fill)
-            .style(|_: &Theme| container::Style::default().background(Color::BLACK)),
-    );
+    root = if let Some(detail) = &probe.error {
+        root.push(container(container(text(detail.clone())).padding(12).style(panel)).center(Fill))
+    } else {
+        root.push(Space::new().height(Fill))
+    };
     let mut footer = column![].width(Fill).height(Fill);
     if layout.shows(TransportLayout::PROGRESS) {
-        let duration = if state.can_seek() {
-            state.duration
-        } else {
-            0.001
-        };
-        let position = state.position.clamp(0., duration);
+        let duration = state.duration.max(0.);
+        let position = probe.scrub.unwrap_or(state.position).clamp(0., duration);
         let rail = row![
             text(clock(position))
                 .size(12)
                 .width(layout.clock_width as f32),
-            slider(0.0..=duration, position, Message::Seek)
-                .step(0.1)
-                .style(slider_style),
+            Element::new(Rail {
+                position,
+                duration,
+                enabled: state.can_seek() && interactive,
+                generation: state.generation,
+            }),
             text(clock(duration - position))
                 .size(12)
                 .align_x(iced::Right)
@@ -122,7 +162,7 @@ pub fn render(
         .height(size)
         .padding(if size <= 36. { 2 } else { 4 })
         .style(play_style)
-        .on_press(Message::PlayPause);
+        .on_press_maybe(interactive.then_some(Message::PlayPause));
         let mut center = row![].spacing(8).align_y(iced::Center);
         if layout.shows(TransportLayout::SKIP) {
             center = center
@@ -141,13 +181,23 @@ pub fn render(
         let mut right = row![].align_y(iced::Center).spacing(8);
         if layout.shows(TransportLayout::VOLUME) {
             right = right.push(
-                slider(0..=100, state.volume.clamp(0, 100) as u32, Message::Volume)
-                    .style(slider_style)
-                    .width(90),
+                slider(0..=100, state.volume.clamp(0, 100) as u32, move |v| {
+                    if interactive {
+                        Message::Volume(v)
+                    } else {
+                        Message::Activity
+                    }
+                })
+                .style(slider_style)
+                .width(90),
             );
         }
         right = right.push(command(
-            if full { "\u{e73f}" } else { "\u{e740}" },
+            if probe.fullscreen {
+                "\u{e73f}"
+            } else {
+                "\u{e740}"
+            },
             Some(Message::Fullscreen),
         ));
         footer = footer.push(
@@ -161,15 +211,39 @@ pub fn render(
         );
     }
     root.push(
-        container(footer)
-            .padding(iced::Padding {
-                bottom: layout.bottom_inset as f32,
-                ..Default::default()
-            })
-            .height(layout.footer_height as f32)
-            .width(Fill)
-            .clip(true)
-            .style(panel),
+        float(
+            container(footer)
+                .padding(iced::Padding {
+                    bottom: layout.bottom_inset as f32,
+                    ..Default::default()
+                })
+                .height(layout.footer_height as f32)
+                .width(Fill)
+                .clip(true)
+                .style(panel),
+        )
+        .translate(move |_, _| Vector::new(0., bottom))
+        .style(|_| float::Style::default()),
     )
     .into()
+}
+
+#[test]
+fn pointer_protection_and_travel_follow_the_title_and_footer() {
+    for full in [true, false] {
+        let size = Size::new(1280., 720.);
+        let layout = TransportLayout::calculate(true, true, full, false, false, 1280., 720.);
+        assert_eq!(
+            contains(&layout, size, Point::new(100., 10.)),
+            layout.shows(TransportLayout::TITLE)
+        );
+        let start = size.height - layout.footer_height as f32;
+        assert!(contains(&layout, size, Point::new(640., start)));
+        assert!(!contains(&layout, size, Point::new(640., start - 0.5)));
+        assert!(!contains(&layout, size, Point::new(1280., start + 1.)));
+        assert_eq!(offsets(&layout, 1.), (0., 0.));
+        let (top, bottom) = offsets(&layout, 0.5);
+        assert_eq!(top, -16.);
+        assert_eq!(bottom, 0.5 * 104_f32.min(layout.footer_height as f32));
+    }
 }

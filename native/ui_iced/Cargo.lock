@@ -787,6 +787,7 @@ name = "iced-playback-probe"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "iced_wgpu",
  "media-player-client",
  "windows 0.62.2",
  "windows-numerics",

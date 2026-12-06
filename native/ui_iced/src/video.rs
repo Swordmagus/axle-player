@@ -1,22 +1,16 @@
 use media_player_client::{
-    Surface, TransportLayout,
+    Surface,
     viewport::{PictureRect, VideoViewport},
 };
 use windows::{
     Win32::{
-        Foundation::{
-            DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED, E_INVALIDARG, HANDLE, HWND, RECT,
-            RPC_E_CHANGED_MODE,
-        },
+        Foundation::{HANDLE, HWND, RPC_E_CHANGED_MODE},
         Graphics::DirectComposition::{
-            DCompositionCreateDevice2, IDCompositionDevice, IDCompositionRectangleClip,
+            DCompositionCreateDevice2, IDCompositionDevice, IDCompositionEffectGroup,
             IDCompositionTarget, IDCompositionVisual,
         },
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-        UI::{
-            HiDpi::GetDpiForWindow,
-            WindowsAndMessaging::{GetClientRect, IsZoomed},
-        },
+        UI::WindowsAndMessaging::IsZoomed,
     },
     core::Result,
 };
@@ -43,163 +37,129 @@ impl Drop for Apartment {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Client {
-    width: i32,
-    height: i32,
-    dpi: u32,
-    maximized: bool,
-    fullscreen: bool,
+pub fn maximized(hwnd: usize) -> bool {
+    unsafe { IsZoomed(HWND(hwnd as *mut _)).as_bool() }
 }
 
-// Refit whenever the source dimensions, handle generation, DPI or client change.
-// An extent can become ready after the first poll, without a window size event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Scene {
-    client: Client,
-    source: Option<Surface>,
+// These are the physical dimensions of the UI frame being presented.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scene {
+    pub width: u32,
+    pub height: u32,
+    pub source: Option<Surface>,
+    pub opacity: f32,
 }
 
 impl Scene {
-    fn layout(self) -> TransportLayout {
-        let scale = f64::from(self.client.dpi) / 96.;
-        TransportLayout::calculate(
-            true,
-            true,
-            self.client.fullscreen,
-            false,
-            self.client.maximized,
-            f64::from(self.client.width) / scale,
-            f64::from(self.client.height) / scale,
+    pub fn picture(self) -> Option<PictureRect> {
+        let source = self.source?;
+        VideoViewport::FULL_CLIENT.fit(
+            self.width as f32,
+            self.height as f32,
+            source.width,
+            source.height,
         )
     }
 
-    fn picture(self, layout: &TransportLayout) -> Option<(Surface, PictureRect, PictureRect)> {
+    fn identity(self) -> Option<(usize, u64)> {
+        self.picture()?;
         let source = self.source?;
-        let scale = self.client.dpi as f32 / 96.;
-        let viewport = VideoViewport::Window {
-            title_height: if layout.shows(TransportLayout::TITLE) {
-                (32. * scale).round()
-            } else {
-                0.
-            },
-            transport_height: (layout.footer_height as f32 * scale).round(),
-        };
-        let (width, height) = (self.client.width as f32, self.client.height as f32);
-        let picture = viewport.fit(width, height, source.width, source.height)?;
-        Some((source, viewport.bounds(width, height), picture))
+        Some((source.handle, source.generation))
     }
 }
 
 pub struct Layer {
-    window: HWND,
     device: IDCompositionDevice,
     target: IDCompositionTarget,
-    clip: IDCompositionRectangleClip,
-    visual: IDCompositionVisual,
+    pub matte: IDCompositionVisual,
+    video: IDCompositionVisual,
+    pub controls: IDCompositionVisual,
+    fade: IDCompositionEffectGroup,
     committed: Option<Scene>,
-    attached: Option<(usize, u64)>,
 }
 
 impl Layer {
     pub fn new(hwnd: usize) -> Result<Self> {
-        let window = HWND(hwnd as *mut _);
         unsafe {
             let device: IDCompositionDevice = DCompositionCreateDevice2(None)?;
-            let target = match device.CreateTargetForHwnd(window, true) {
-                Err(e) if e.code() == DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED => {
-                    device.CreateTargetForHwnd(window, false)?
-                }
-                result => result?,
-            };
-            let container = device.CreateVisual()?;
-            let visual = device.CreateVisual()?;
-            let clip = device.CreateRectangleClip()?;
-            container.SetClip(&clip)?;
-            container.AddVisual(&visual, true, None)?;
-            target.SetRoot(&container)?;
-            device.Commit()?;
+            let target = device.CreateTargetForHwnd(HWND(hwnd as *mut _), true)?;
+            let root = device.CreateVisual()?;
+            let matte = device.CreateVisual()?;
+            let video = device.CreateVisual()?;
+            let controls = device.CreateVisual()?;
+            let fade = device.CreateEffectGroup()?;
+            controls.SetEffect(&fade)?;
+            // As in GPUI, cover newly exposed client pixels even before the
+            // first UI frame at the larger size. Only the matte is enlarged.
+            matte.SetTransform2(&Matrix3x2::scale(32768., 32768.))?;
+            root.AddVisual(&matte, true, None)?;
+            root.AddVisual(&video, true, &matte)?;
+            root.AddVisual(&controls, true, &video)?;
+            target.SetRoot(&root)?;
             Ok(Self {
-                window,
                 device,
                 target,
-                clip,
-                visual,
+                matte,
+                video,
+                controls,
+                fade,
                 committed: None,
-                attached: None,
             })
         }
     }
 
-    pub fn present(
-        &mut self,
-        fullscreen: bool,
-        source: Option<Surface>,
-    ) -> Result<Option<TransportLayout>> {
-        let mut bounds = RECT::default();
-        unsafe {
-            GetClientRect(self.window, &mut bounds)?;
-        }
-        let dpi = unsafe { GetDpiForWindow(self.window) };
-        if dpi == 0 {
-            return Err(E_INVALIDARG.into());
-        }
-        let client = Client {
-            width: bounds.right - bounds.left,
-            height: bounds.bottom - bounds.top,
-            dpi,
-            fullscreen,
-            maximized: unsafe { IsZoomed(self.window).as_bool() },
-        };
-        let next = Scene { client, source };
-        if self.committed == Some(next) {
-            return Ok(None);
-        }
-        let layout = next.layout();
-        let plane = next.picture(&layout);
-        let identity = plane.map(|(surface, _, _)| (surface.handle, surface.generation));
+    pub fn hidden_unchanged(&self, next: Scene) -> bool {
+        next.opacity == 0. && self.committed == Some(next)
+    }
 
-        // A failed setter or commit leaves the queued state uncertain. Force
-        // a full rebind on the next attempt, even if the size has reverted.
-        let rebind = self.committed.take().is_none() || self.attached != identity;
+    // If a setter, UI present or commit fails, the next attempt must rebind
+    // everything, even if the extent or opacity has since reverted.
+    pub fn stage(&mut self, next: Scene) -> Result<()> {
+        let previous = self.committed.take();
+        let identity = next.identity();
         unsafe {
-            if rebind {
+            if previous.is_none_or(|p| p.identity() != identity) {
                 if let Some((handle, _)) = identity {
                     let content = self
                         .device
                         .CreateSurfaceFromHandle(HANDLE(handle as *mut _))?;
-                    self.visual.SetContent(&content)?;
+                    self.video.SetContent(&content)?;
                 } else {
-                    self.visual.SetContent(None)?;
+                    self.video.SetContent(None)?;
                 }
             }
-            if let Some((source, clip, picture)) = plane {
-                // The clip belongs to the unscaled parent in client pixels.
-                self.clip.SetLeft2(clip.x)?;
-                self.clip.SetTop2(clip.y)?;
-                self.clip.SetRight2(clip.x + clip.width)?;
-                self.clip.SetBottom2(clip.y + clip.height)?;
-                let scale = picture.width / source.width as f32;
-                self.visual.SetTransform2(&Matrix3x2 {
+            if previous.is_none_or(|p| {
+                p.width != next.width || p.height != next.height || p.source != next.source
+            }) && let (Some(rect), Some(source)) = (next.picture(), next.source)
+            {
+                let scale = rect.width / source.width as f32;
+                self.video.SetTransform2(&Matrix3x2 {
                     M11: scale,
                     M12: 0.,
                     M21: 0.,
                     M22: scale,
-                    M31: picture.x,
-                    M32: picture.y,
+                    M31: rect.x,
+                    M32: rect.y,
                 })?;
             }
-            self.device.Commit()?;
+            if previous.is_none_or(|p| p.opacity != next.opacity) {
+                self.fade.SetOpacity2(next.opacity)?;
+            }
         }
-        self.attached = identity;
-        self.committed = Some(next);
-        Ok(Some(layout))
+        Ok(())
+    }
+
+    pub fn commit(&mut self, scene: Scene) -> Result<()> {
+        unsafe { self.device.Commit()? };
+        self.committed = Some(scene);
+        Ok(())
     }
 }
 
 impl Drop for Layer {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.video.SetContent(None);
             let _ = self.target.SetRoot(None);
             let _ = self.device.Commit();
         }
@@ -210,62 +170,73 @@ impl Drop for Layer {
 mod tests {
     use super::*;
 
+    const SOURCE: Surface = Surface {
+        handle: 1,
+        generation: 2,
+        width: 1920,
+        height: 1080,
+    };
+
     #[test]
     fn refit_when_a_delayed_surface_appears_or_changes() {
-        let client = Client {
+        let pending = Scene {
             width: 1280,
             height: 720,
-            dpi: 96,
-            maximized: false,
-            fullscreen: false,
-        };
-        let pending = Scene {
-            client,
+            opacity: 1.,
             source: None,
         };
-        let source = Surface {
-            handle: 1,
-            generation: 2,
-            width: 1920,
-            height: 1080,
-        };
         let ready = Scene {
-            client,
-            source: Some(source),
+            source: Some(SOURCE),
+            ..pending
         };
         let revised = Scene {
             source: Some(Surface {
                 width: 1440,
-                ..source
+                ..SOURCE
             }),
             ..ready
         };
-        let hidpi = Scene {
-            client: Client { dpi: 144, ..client },
-            ..ready
-        };
-        let fullscreen = Scene {
-            client: Client {
-                fullscreen: true,
-                ..client
-            },
-            ..ready
-        };
-        assert!(pending.picture(&pending.layout()).is_none());
-        let frame = |scene: Scene| scene.picture(&scene.layout()).unwrap().2;
-        assert_ne!(pending, ready);
-        for scene in [revised, hidpi, fullscreen] {
-            assert_ne!(ready, scene);
-            assert_ne!(frame(ready), frame(scene));
-        }
         let rebound = Scene {
             source: Some(Surface {
                 generation: 3,
-                ..source
+                ..SOURCE
             }),
             ..ready
         };
-        assert_ne!(ready, rebound);
-        assert_eq!(frame(ready), frame(rebound));
+        assert_eq!(pending.identity(), None);
+        assert_eq!(pending.picture(), None);
+        assert_ne!(ready.picture(), revised.picture());
+        assert_eq!(ready.identity(), revised.identity());
+        assert_ne!(ready.identity(), rebound.identity());
+        assert_eq!(ready.picture(), rebound.picture());
+        assert_eq!(Scene { width: 0, ..ready }.identity(), None);
+    }
+
+    #[test]
+    fn visible_mid_fade_and_hidden_fit_the_same_full_client() {
+        for (width, height, x, y) in [
+            (1280, 720, 0., 0.),
+            (1440, 900, 0., 45.),
+            (1680, 720, 200., 0.),
+            (480, 810, 0., 270.),
+        ] {
+            for opacity in [1., 0.5, 0.] {
+                let scene = Scene {
+                    width,
+                    height,
+                    opacity,
+                    source: Some(SOURCE),
+                };
+                assert_eq!(
+                    scene.picture().unwrap(),
+                    PictureRect {
+                        x,
+                        y,
+                        width: width as f32 - x * 2.,
+                        height: height as f32 - y * 2.,
+                    }
+                );
+            }
+        }
     }
 }
