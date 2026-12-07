@@ -1,5 +1,5 @@
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..3751e28 100644
+index ad733bd..1d2a97f 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -641,7 +641,7 @@ index ad733bd..3751e28 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..efc52e4 100644
+index d7511dc..0865a73 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -702,7 +702,7 @@ index d7511dc..efc52e4 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +256,84 @@ impl WindowsWindowInner {
+@@ -228,52 +256,87 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -740,6 +740,9 @@ index d7511dc..efc52e4 100644
 -        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
 -        Some(0)
 +    fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
++        if self.state.changing_frame_style.get() {
++            return Some(0);
++        }
 +        let prepared = self.state.preparing_client_resize.replace(false);
 +        let handled = self.sync_client_size(handle, force);
 +        if prepared {
@@ -821,46 +824,73 @@ index d7511dc..efc52e4 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -780,21 +840,48 @@ impl WindowsWindowInner {
+@@ -780,21 +843,77 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
 -        if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
-+        if !self.hide_title_bar || wparam.0 == 0 || lparam.0 == 0 {
++        if !self.hide_title_bar || lparam.0 == 0 {
              return None;
          }
  
 -        unsafe {
-+        let (result, client, resized) = unsafe {
-             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
-             let saved_top = (*params).rgrc[0].top;
-             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
+-            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+-            let saved_top = (*params).rgrc[0].top;
+-            let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
 -            (*params).rgrc[0].top = saved_top;
 -            if self.state.is_maximized() {
 -                let dpi = GetDpiForWindow(handle);
 -                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
-+            if !self.state.is_fullscreen() {
-+                (*params).rgrc[0].top = saved_top;
++        let (result, client, resized) = unsafe {
++            // Both forms begin with the proposed outer RECT. Keep one origin
++            // for the UI and video, including the internal resize grips.
++            let rect = lparam.0 as *mut RECT;
++            let outer = *rect;
++            let result = if self.state.is_fullscreen() {
++                0
++            } else if self.is_resizable {
 +                if self.state.is_maximized() {
-+                    let dpi = GetDpiForWindow(handle);
-+                    (*params).rgrc[0].top += get_frame_thicknessx(dpi);
++                    // Windows may overhang the work area with resize gutters.
++                    // On a DPI change it can also supply the exact work area.
++                    let monitor = MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST);
++                    let mut info = MONITORINFO {
++                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
++                        ..Default::default()
++                    };
++                    let mut visible = RECT::default();
++                    if GetMonitorInfoW(monitor, &mut info).as_bool()
++                        && IntersectRect(&mut visible, &outer, &info.rcWork).as_bool()
++                    {
++                        *rect = visible;
++                    }
 +                }
++                0
++            } else {
++                if wparam.0 == 0 {
++                    return None;
++                }
++                let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
++                (*rect).top = outer.top;
++                result.0
++            };
++            if wparam.0 == 0 {
++                return Some(result);
              }
 -            Some(result.0 as isize)
++            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
 +            let resized = (*params).lppos.as_ref().is_some_and(|position| {
 +                !position.flags.contains(SWP_NOSIZE) || position.flags.contains(SWP_FRAMECHANGED)
 +            });
 +            (result, (*params).rgrc[0], resized)
 +        };
 +
-+        // Prepare the scene while Windows calculates the client rectangle.
-+        // During a system move/resize loop, the old bounds still display until
-+        // Windows accepts the proposed rectangle. Outside that loop, queue
-+        // the scene with the application or system's pending size change.
++        // Prepare the scene at the proposed size. While dragging or growing
++        // in place, submit after the window accepts its new clipping bounds.
 +        if resized
++            && !self.state.changing_frame_style.get()
 +            && client.right > client.left
 +            && client.bottom > client.top
-+            && self.state.client_geometry.get().is_some()
++            && let Some(previous) = self.state.client_geometry.get()
 +            && !unsafe { IsIconic(handle) }.as_bool()
 +            && self
 +                .state
@@ -868,16 +898,32 @@ index d7511dc..efc52e4 100644
 +                .try_borrow()
 +                .is_ok_and(|renderer| renderer.supports_prepared_composition())
 +        {
++            let growing = !previous.fullscreen
++                && !self.state.is_fullscreen()
++                && previous.maximized == self.state.is_maximized()
++                && (client.right - client.left > previous.size.width.0
++                    || client.bottom - client.top > previous.size.height.0);
 +            self.state
 +                .preparing_client_resize
-+                .set(self.state.in_size_move_loop.get());
++                .set(self.state.in_size_move_loop.get() || growing);
 +            self.apply_client_size(handle, client, false);
          }
-+        Some(result.0)
++        Some(result)
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -914,11 +1001,6 @@ impl WindowsWindowInner {
+@@ -883,7 +1002,9 @@ impl WindowsWindowInner {
+         let is_maximized = self.state.is_maximized();
+         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+         self.state.scale_factor.set(new_scale_factor);
+-        self.state.border_offset.update(handle).log_err();
++        if !(self.hide_title_bar && self.is_resizable) {
++            self.state.border_offset.update(handle).log_err();
++        }
+ 
+         self.state
+             .direct_manipulation
+@@ -914,11 +1035,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -889,7 +935,7 @@ index d7511dc..efc52e4 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,6 +1025,9 @@ impl WindowsWindowInner {
+@@ -943,6 +1059,9 @@ impl WindowsWindowInner {
              }
          }
  
@@ -899,7 +945,16 @@ index d7511dc..efc52e4 100644
          Some(0)
      }
  
-@@ -1008,37 +1093,37 @@ impl WindowsWindowInner {
+@@ -975,7 +1094,7 @@ impl WindowsWindowInner {
+ 
+     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+         if self.state.is_fullscreen() {
+-            return None;
++            return self.hide_title_bar.then_some(HTCLIENT as _);
+         }
+ 
+         let callback = self.state.callbacks.hit_test_window_control.take();
+@@ -1008,37 +1127,37 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -948,17 +1003,28 @@ index d7511dc..efc52e4 100644
 +                (_, _, _, true) => Some(HTBOTTOM as _),
 +                (true, _, _, _) => Some(HTLEFT as _),
 +                (_, true, _, _) => Some(HTRIGHT as _),
-+                _ => drag_area,
++                _ => drag_area.or(Some(HTCLIENT as _)),
 +            }
 +        } else {
-+            drag_area
++            drag_area.or(self.is_resizable.then_some(HTCLIENT as _))
          }
 -
 -        drag_area
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1252,12 +1337,13 @@ impl WindowsWindowInner {
+@@ -1228,7 +1347,9 @@ impl WindowsWindowInner {
+     ) -> Option<isize> {
+         if wparam.0 != 0 {
+             self.state.click_state.system_update(wparam.0);
+-            self.state.border_offset.update(handle).log_err();
++            if !(self.hide_title_bar && self.is_resizable) {
++                self.state.border_offset.update(handle).log_err();
++            }
+             // system settings may emit a window message which wants to take the refcell self.state, so drop it
+ 
+             self.system_settings().update(wparam.0);
+@@ -1252,12 +1373,13 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -996,20 +1062,21 @@ index e7a45a0..14b7634 100644
  
  pub(crate) use windows::Win32::Foundation::HWND;
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 3418138..0213da7 100644
+index 3418138..6769c15 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
-@@ -45,6 +45,9 @@ impl std::ops::Deref for WindowsWindow {
+@@ -45,6 +45,10 @@ impl std::ops::Deref for WindowsWindow {
  pub struct WindowsWindowState {
      pub origin: Cell<Point<Pixels>>,
      pub logical_size: Cell<Size<Pixels>>,
 +    pub(crate) client_geometry: Cell<Option<ClientGeometry>>,
 +    pub(crate) preparing_client_resize: Cell<bool>,
++    pub(crate) changing_frame_style: Cell<bool>,
 +    pub(crate) in_size_move_loop: Cell<bool>,
      pub min_size: Option<Size<Pixels>>,
      pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
      pub border_offset: WindowBorderOffset,
-@@ -93,6 +96,14 @@ pub struct WindowsWindowState {
+@@ -93,6 +97,14 @@ pub struct WindowsWindowState {
      pub mouse_position: Cell<Point<Pixels>>,
  }
  
@@ -1024,17 +1091,42 @@ index 3418138..0213da7 100644
  pub(crate) struct WindowsWindowInner {
      hwnd: HWND,
      pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
-@@ -162,6 +173,9 @@ impl WindowsWindowState {
+@@ -162,6 +174,10 @@ impl WindowsWindowState {
          Ok(Self {
              origin: Cell::new(origin),
              logical_size: Cell::new(logical_size),
 +            client_geometry: Cell::new(None),
 +            preparing_client_resize: Cell::new(false),
++            changing_frame_style: Cell::new(false),
 +            in_size_move_loop: Cell::new(false),
              fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
              border_offset,
              appearance: Cell::new(appearance),
-@@ -1037,7 +1051,11 @@ impl PlatformWindow for WindowsWindow {
+@@ -346,8 +362,12 @@ impl WindowsWindowInner {
+                         }
+                     }
+                 };
++                // The style change can synchronously recalculate the old
++                // window. Only the following SetWindowPos has the F11 bounds.
++                this.state.changing_frame_style.set(true);
+                 set_non_rude_hwnd(this.hwnd, !this.state.is_fullscreen());
+                 unsafe { set_window_long(this.hwnd, GWL_STYLE, style.0 as isize) };
++                this.state.changing_frame_style.set(false);
+                 unsafe {
+                     SetWindowPos(
+                         this.hwnd,
+@@ -572,7 +592,9 @@ impl WindowsWindow {
+         register_drag_drop(&this)?;
+         set_non_rude_hwnd(hwnd, true);
+         configure_dwm_dark_mode(hwnd, appearance);
+-        this.state.border_offset.update(hwnd)?;
++        if !(this.hide_title_bar && this.is_resizable) {
++            this.state.border_offset.update(hwnd)?;
++        }
+         let placement =
+             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+         if params.show {
+@@ -1037,7 +1059,11 @@ impl PlatformWindow for WindowsWindow {
          self.state
              .renderer
              .borrow_mut()

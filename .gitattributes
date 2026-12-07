@@ -6,5 +6,7 @@ native/src/directshow_*_subtitles.h text eol=lf
 native/src/directshow_backend.h -text
 native/ui_winui/* text eol=crlf
 native/ui_gpui/** text eol=lf
+# An empty context line in a unified diff is one space.
+native/ui_gpui/gpui_windows/player.patch whitespace=-blank-at-eol
 native/playback_client/** text eol=lf
 native/ui_iced/** text eol=lf

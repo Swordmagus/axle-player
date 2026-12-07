@@ -25,6 +25,7 @@ Use a recent owned-window helper that supports `resize` and `close`. Run each co
 
 ```powershell
 $controls = @{ BuildReceipt = "$out/build-Release.json"; BoundsTool = $bounds }
+& "$src/native/ui_gpui/Test-Frame.ps1" -BuildReceipt "$out/build-Release.json" -OutputDirectory "$out/frame"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -OutputDirectory "$out/playback"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -ComponentOnly -OutputDirectory "$out/components"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $smallVideo -Library -OutputDirectory "$out/library"
