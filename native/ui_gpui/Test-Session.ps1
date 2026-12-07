@@ -34,6 +34,10 @@ function Assert-Hashes {
 Assert-Hashes
 if(Test-Path -LiteralPath $OutputDirectory){throw 'Choose a fresh output directory.'}
 $out=(New-Item -ItemType Directory -Path $OutputDirectory).FullName
+$subtitle=Join-Path $out 'Session test.srt'
+@('1','00:00:00,000 --> 00:01:00,000','Session test caption','') |
+    Set-Content -LiteralPath $subtitle -Encoding utf8
+$hashes[$subtitle]=(Get-FileHash -LiteralPath $subtitle).Hash
 $probe=Join-Path $out 'SessionActions.exe'
 $compiler=Join-Path $LlvmMinGw 'clang++.exe'
 $flags=@('-std=c++20','-O2','-Wall','-Wextra','-static','-municode','-Wl,--no-insert-timestamp',
@@ -48,7 +52,7 @@ $hashes[$localBridge]=$build.bridgeSha256
 Assert-Hashes
 $results=@(foreach($engine in 'vlc','directshow'){
     $log=Join-Path $out "$engine.log"
-    & $probe $build.cache $build.worker $engine $Fixture *> $log
+    & $probe $build.cache $build.worker $engine $Fixture $subtitle *> $log
     $exit=$LASTEXITCODE
     Get-Content -LiteralPath $log | Out-Host
     [ordered]@{engine=$engine;exit=$exit;log=$log;logHash=(Get-FileHash -LiteralPath $log).Hash}

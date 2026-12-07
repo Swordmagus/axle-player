@@ -8,7 +8,8 @@
 
 namespace {
 constexpr unsigned playing = 2, paused = 3, error = 5;
-constexpr int off = -1, unknown = -2;
+// The native MPC engine reports an attached file as -2.
+constexpr int off = -1, unknown = -1000000;
 
 struct Subtitles {
     int stream = unknown, selected = unknown;
@@ -28,14 +29,15 @@ Subtitles subtitles(Playback* player) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5 || (std::wcscmp(argv[3], L"vlc") && std::wcscmp(argv[3], L"directshow"))) {
-        std::wprintf(L"test.exe <runtime> <worker> vlc|directshow <fixture>\n");
+    if (argc != 6 || (std::wcscmp(argv[3], L"vlc") && std::wcscmp(argv[3], L"directshow"))) {
+        std::wprintf(L"test.exe <runtime> <worker> vlc|directshow <fixture> <generated-srt>\n");
         return 2;
     }
     const DWORD attributes = GetFileAttributesW(argv[4]);
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return 2;
-    // A file cannot have a child path. Never use an existing sidecar for the stale picker result.
-    const auto missing = std::wstring(argv[4]) + L"\\missing.srt";
+    // Reuse a real, generated file for the stale and current calls. A missing
+    // file could otherwise be rejected independently of the generation check.
+    if (GetFileAttributesW(argv[5]) == INVALID_FILE_ATTRIBUTES) return 2;
     struct Host {
         HWND window;
         ~Host() { if (window) DestroyWindow(window); }
@@ -94,7 +96,7 @@ int wmain(int argc, wchar_t** argv) {
         check(L"reject old track after reopen", !track(former, alternate));
         check(L"reject old delay", !mp_session_action(player, former, PlaybackAction::subtitleDelay, -50, nullptr));
         check(L"reject old file picker result",
-              !mp_session_action(player, former, PlaybackAction::subtitleFile, 0, missing.c_str()));
+              !mp_session_action(player, former, PlaybackAction::subtitleFile, 0, argv[5]));
         check(L"reject unknown track", !track(current, unknown));
         check(L"reject fractional track", !track(current, stream + 0.5));
         for (const int target : {alternate, initial}) {
@@ -105,6 +107,19 @@ int wmain(int argc, wchar_t** argv) {
             if (target == stream)
                 check(L"accept current delay", mp_session_action(player, current, PlaybackAction::subtitleDelay,
                                                                   -50, nullptr));
+        }
+        if (!check(L"attach current external subtitle",
+                   mp_session_action(player, current, PlaybackAction::subtitleFile, 0, argv[5]))) break;
+        if (!check(L"observe newly selected external track", wait([&] {
+                return state.generation == current && state.status == paused &&
+                       tracks.selected != off && tracks.selected != unknown && tracks.selected != stream;
+            }))) break;
+        if (!std::wcscmp(argv[3], L"directshow")) {
+            check(L"read external cue from MPC", wait([&] {
+                wchar_t text[96]{};
+                const auto length = mp_subtitle(player, text, 96);
+                return std::wstring(text, length) == L"Session test caption";
+            }));
         }
     } while (false);
 
