@@ -11,14 +11,19 @@ The two Rust frontends use the same C++ controller and the same DirectCompositio
 | FFI declarations and string validation | `playback_client/src/ffi.rs` |
 | Engine IDs, feature flags, timing support and surface readiness | `playback_client/src/model.rs` |
 | Commands, text and bitmap subtitles, navigation, equalizer, A–B and transport visibility | `playback_client/src/session.rs` |
-| Queue, playlist, library and metadata operations | `playback_client/src/library.rs` |
+| Queue occurrences, shuffle order, repeat and end-of-file transitions | `playback_client/src/queue.rs` |
+| Saving the queue, reading and editing playlists, library and metadata | `playback_client/src/library.rs` |
 | Physical picture rectangle, including preview and subtitles | `playback_client/src/viewport.rs` |
 | GPUI image conversion, Windows composition and controls | `ui_gpui/src/playback.rs`, `ui_gpui/gpui_windows`, `ui_gpui/src/controls.rs` |
-| Iced composition and transport drawing | `ui_iced/src/video.rs`, `ui_iced/src/transport.rs` |
+| Iced composition, presentation and transport | `ui_iced/src/compositor.rs`, `video.rs`, `rail.rs` and `transport.rs` |
 
 Keep a single `Player` on the window thread. A surface handle is borrowed. Check `video_source()` every time the scene changes. Refit on extent or DPI changes and rebind on generation changes, even when Windows reuses the handle. Clear per-media state on replacement. Treat successful submission and observed output as separate outcomes. In particular, the MPC-HC compatibility API can submit a delay without confirming it was applied.
 
 The renderer patch gets a copy of `viewport.rs` during the GPUI build. Edit the original here. The native image visitor copies bounded BGRA bytes once. GPUI uses them directly. Call `into_rgba()` only for an RGBA destination.
+
+Use the session generation recorded when opening a picker or track menu. `session_command`, `command_with_path` and `request_delay` check that generation in the C++ bridge. Track IDs must still be in the current engine's list. Keep a single poller so a second command cannot consume a state transition before the window sees it.
+
+A queue slot identifies one occurrence of a path. Move the selection only after the controller accepts an open. A shuffle pass visits each slot once, with explicit Play next entries taking precedence. Repeat all wraps, and Repeat one reopens the current slot at EOF. End-of-file advancement belongs to the current playback generation. A loop, drag or open picker can defer it. A stop cancels it.
 
 ## Rebuild and check
 

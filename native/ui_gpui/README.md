@@ -11,3 +11,25 @@ Run **Build.ps1** from PowerShell 7 with **BuildRoot** pointing to an isolated w
 The full executable accepts **--backend vlc**, **--backend mpc-native**, and **--backend mpc**. The build also produces an **mpc-components** folder with its own **Launch Media Player.cmd**. That package includes the GPUI shell, playback bridge and assets, LAV Filters, MPC Video Renderer, and the bundled graphics dependency. It starts with the component-only MPC engine and exposes the engines present in its package. An optional **-OutputRoot** keeps the packaged binaries separate from the shared build cache.
 
 Run **Test-UI.ps1** with the release build receipt, a local video fixture longer than 35 seconds, the existing owned-window bounds helper and a fresh output directory. It starts each requested engine with a private profile, invokes the rendered controls through Windows accessibility, and sends shortcut messages only to its own player window. The result binds the checks to the shell, bridge, fixture and test script hashes.
+
+## Trying the player
+
+- Double-click the shell for Home. Open files with Ctrl+O or drop local media into the window. The first item plays and the remaining files form the queue. The executable accepts multiple positional paths or repeated `--open` options. Use `--` before paths beginning with a hyphen. Open a DVD folder by itself with `--dvd`.
+- Use **Languages and subtitles** in playback or **More options** to choose tracks and subtitle files. Drop one SRT, SSA, ASS or VTT file to attach it to a ready engine that accepts external subtitles. Text styles apply to GPUI's native MPC text cues. Bitmap images and engine-rendered captions keep their own appearance.
+- Use the playlist's **More options**, right-click or Shift+F10 for Play, Add to play queue and Add files. Search clears a selection when it becomes hidden. Saving or extending a queue preserves repeated items.
+- Supply `--profile-root <folder>` to separate settings, history, queue and playlists. Use a new private folder for tests.
+
+## Desktop checks
+
+Use a recent owned-window helper that supports `resize` and `close`. Run each command to completion. Choose generated fixtures without personal data. Supply a long video with exactly one embedded subtitle, a small playable MP4 for library copies and two distinct three-second clips for EOF.
+
+```powershell
+$controls = @{ BuildReceipt = "$out/build-Release.json"; BoundsTool = $bounds }
+& "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -OutputDirectory "$out/playback"
+& "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -ComponentOnly -OutputDirectory "$out/components"
+& "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $smallVideo -Library -OutputDirectory "$out/library"
+& "$src/native/ui_gpui/Test-Queue.ps1" -BuildReceipt "$out/build-Release.json" -FixtureA $a -FixtureB $b -Shuffle -OutputDirectory "$out/queue"
+& "$src/native/ui_gpui/Test-Session.ps1" -BuildReceipt "$out/build-Release.json" -Fixture $captioned -OutputDirectory "$out/session"
+```
+
+Run physical drags and F11 checks on the exact shell separately. Check video, captions, controls and window origin on the first acquired frame and through recovery. Following a failed run, preserve the report and use a fresh directory.
