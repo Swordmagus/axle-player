@@ -271,9 +271,21 @@ function Test-Library {
 
     $search=Wait-For {Find-Control 'Search this page' -Enabled} 'playlist search field'
     $search.SetFocus()
-    $null=Wait-For {(Find-Control 'Search this page').Current.HasKeyboardFocus} 'playlist search focus'
+    # UIA can report the application root as focused while the caret
+    # receives keys. Keep that observation separate from keyboard routing.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $proof.searchFocusReported=(Find-Control 'Search this page').Current.HasKeyboardFocus
+        if($proof.searchFocusReported){break}
+        Start-Sleep -Milliseconds 35
+    } while($timer.ElapsedMilliseconds -lt 450)
     Send-OwnedKey 0x58 # X does not occur in regression
     $null=Wait-For {Find-Control 'No matching playlists'} 'filtered playlist view'
+    $search=Find-Control 'Search this page'
+    $proof.searchFocusAfterKey=$search.Current.HasKeyboardFocus
+    $value=$null
+    if($search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
+       $value.Current.Value -ne 'x'){throw 'The filter does not match the key sent to Search.'}
     foreach($label in 'Play playlist','Add to play queue','Add files'){
         if(Find-Control $label){throw "The filtered playlist still exposes $label."}
     }
