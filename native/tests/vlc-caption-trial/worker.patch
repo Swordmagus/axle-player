@@ -1,0 +1,86 @@
+--- a/vlc_backend.h
++++ b/vlc_backend.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "backend.h"
++#include "caption.h"
+ #include <cmath>
+ #include <limits>
+ #include <thread>
+@@ -43,6 +44,7 @@
+     Capabilities capabilities() const override;
+     bool open(const std::wstring& path, HWND video, HWND controller, std::wstring& error) override;
+     Snapshot poll() override;
++    void updateCaptionTrial(caption_trial::Trial&, bool reset = false);
+     void play() override;
+     void pause() override;
+     void stop() override;
+--- a/vlc_backend.cpp
++++ b/vlc_backend.cpp
+@@ -408,6 +408,18 @@
+     if (state.status == Status::error && state.error.empty()) state.error = L"VLC could not decode or present this media.";
+     impl_->cache(state); return state;
+ }
++// Scratch worker only. Sample the parent before acquiring the backend lock.
++void VlcBackend::updateCaptionTrial(caption_trial::Trial& trial, bool reset) {
++    if (!trial.pending()) return;
++    const auto view = reset ? caption_trial::View{} : trial.view();
++    auto lock = impl_->discreteLock();
++    if (!lock || !impl_->player || impl_->stopRequested.load()) return;
++    auto& api = impl_->api;
++    auto* player = impl_->player;
++    trial.update(view, api.library, api.core, player, api.libvlc_video_get_track(player),
++                 api.libvlc_video_get_spu(player));
++}
++
+ void VlcBackend::play() {
+     impl_->stopRequested.store(false);
+     impl_->desiredPaused.store(false);
+--- a/vlc_worker.cpp
++++ b/vlc_worker.cpp
+@@ -137,6 +137,7 @@
+     HANDLE parent_{}; // Borrowed from wWinMain; remains valid through shutdown.
+     HWND window_{};
+     Handle surface_, surfaceReady_, surfaceExtent_;
++    media::caption_trial::Trial caption_;
+     std::unique_ptr<media::VlcBackend> backend_;
+     std::deque<wire::Packet> commands_;
+     std::uint64_t lastRequest_{};
+@@ -295,6 +296,8 @@
+         if (!backend_ || !liveParent()) return;
+         auto observed = rejectedOpen_.value_or(backend_->poll());
+         send(wire::Op::status, request, wire::statusPayload(observed));
++        if (observed.status == media::Status::playing || observed.status == media::Status::paused)
++            backend_->updateCaptionTrial(caption_);
+         // An accepted open starts a background thread. Advertise the extension
+         // only after the native player has actually produced a playback state.
+         if (!equalizerOffered_ && (observed.status==media::Status::playing || observed.status==media::Status::paused))
+@@ -343,6 +346,7 @@
+             }
+             std::wstring message;
+             const bool opened = backend_->open(source, video, window_, message);
++            if (opened) caption_.bind(source, video, pid, surfaceExtent_.get());
+             result = opened ? wire::ackBooleanTrue : wire::ackBooleanFalse;
+             rejectedOpen_.reset();
+             if (!opened) {
+@@ -383,7 +387,9 @@
+             const auto id = in.i32(); in.done(); backend_->audioTrack(id); break;
+         }
+         case wire::Op::subtitleTrack: {
+-            const auto id = in.i32(); in.done(); backend_->subtitleTrack(id); break;
++            const auto id = in.i32(); in.done();
++            backend_->updateCaptionTrial(caption_, true);
++            backend_->subtitleTrack(id); break;
+         }
+         case wire::Op::audioTracks:
+             in.done(); send(wire::Op::tracks, packet.request,
+@@ -411,6 +417,9 @@
+         case wire::Op::addSubtitle: {
+             auto path = in.string(); in.done();
+             if (path.empty() || !noEmbeddedNull(path)) throw std::runtime_error("Invalid subtitle path.");
++            // A slave can contain authored placement or bitmap captions.
++            caption_.disable();
++            backend_->updateCaptionTrial(caption_, true);
+             result = backend_->addSubtitle(path) ? wire::ackBooleanTrue : wire::ackBooleanFalse;
+             break;
+         }
