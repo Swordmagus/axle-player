@@ -18,6 +18,7 @@ Run **Test-UI.ps1** with the release build receipt, a local video fixture longer
 - Use **Languages and subtitles** in playback or **More options** to choose tracks and subtitle files. Drop one SRT, SSA, ASS or VTT file to attach it to a ready engine that accepts external subtitles. Text styles apply to GPUI's native MPC text cues. Bitmap images and engine-rendered captions keep their own appearance.
 - Use the playlist's **More options**, right-click or Shift+F10 for Play, Add to play queue and Add files. Search clears a selection when it becomes hidden. Saving or extending a queue preserves repeated items.
 - Supply `--profile-root <folder>` to separate settings, history, queue and playlists. Use a new private folder for tests.
+- The window can shrink to 390 × 300 logical pixels. Short pages and navigation scroll independently. View → Mini player starts at 450 × 300. Press F11 for fullscreen and again to return to Mini. Escape or Exit mini player restores the original window size.
 
 ## Desktop checks
 
@@ -27,6 +28,7 @@ Use a recent owned-window helper that supports `resize` and `close`. Run each co
 $controls = @{ BuildReceipt = "$out/build-Release.json"; BoundsTool = $bounds }
 & "$src/native/ui_gpui/Test-Frame.ps1" -BuildReceipt "$out/build-Release.json" -OutputDirectory "$out/frame"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -OutputDirectory "$out/playback"
+& "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Compact -OutputDirectory "$out/compact"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -ComponentOnly -OutputDirectory "$out/components"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $smallVideo -Library -OutputDirectory "$out/library"
 & "$src/native/ui_gpui/Test-Queue.ps1" -BuildReceipt "$out/build-Release.json" -FixtureA $a -FixtureB $b -Shuffle -OutputDirectory "$out/queue"

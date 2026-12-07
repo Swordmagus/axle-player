@@ -263,8 +263,8 @@ fn caption_button(
         .child(system_glyph(icon, 10.0))
 }
 
-fn chrome_fill(view: &MediaApp) -> gpui::Rgba {
-    if view.now_playing && !view.compact && view.state.video_source().is_some() {
+fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
+    if view.now_playing && !view.mini_player(fullscreen) && view.state.video_source().is_some() {
         rgba(VIDEO_OVERLAY)
     } else {
         rgb(view.palette().chrome)
@@ -296,7 +296,7 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
         .flex()
         .items_center()
         .text_size(px(12.0))
-        .bg(chrome_fill(view))
+        .bg(chrome_fill(view, window.is_fullscreen()))
         .when(playback, |bar| bar.block_mouse_except_scroll())
         .child(
             ui_button(
@@ -791,6 +791,9 @@ fn transport(
         .items_center()
         .gap(px(8.0))
         .overflow_hidden()
+        .when(view.mini_player(full), |row| {
+            row.window_control_area(WindowControlArea::Drag)
+        })
         .pl(px(if view.now_playing {
             layout.title_inset as f32
         } else {
@@ -843,6 +846,14 @@ fn transport(
         .flex()
         .items_center()
         .justify_end()
+        .when(view.mini_player(full), |row| {
+            row.pr(px(8.0)).child(
+                ui_button("exit-mini", "Exit mini player", Command::Mini, true, cx)
+                    .size(px(32.0))
+                    .rounded_full()
+                    .child(system_glyph("\u{e923}", 14.0)),
+            )
+        })
         .when(layout.shows(TransportLayout::RIGHT_COMMANDS), |row| {
             let columns = (f32::from(side) / 44.0).floor() as usize;
             let windows = layout.shows(TransportLayout::WINDOW_BUTTONS) && columns >= 5;
@@ -916,7 +927,9 @@ fn transport(
         .flex()
         .flex_col()
         .when(view.now_playing, |panel| {
-            panel.bg(chrome_fill(view)).block_mouse_except_scroll()
+            panel
+                .bg(chrome_fill(view, full))
+                .block_mouse_except_scroll()
         })
         .when(!view.now_playing && !preview, |panel| {
             panel.bg(rgb(view.palette().chrome))
@@ -1035,9 +1048,11 @@ fn library(
     view: &MediaApp,
     layout: &TransportLayout,
     width: f32,
+    height: f32,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let palette = view.palette();
+    let short = height - TITLE_HEIGHT - (layout.footer_height as f32) < 352.0;
     let wide = width >= 1100.0;
     let expanded = wide || view.sidebar_open;
     let sidebar = if wide {
@@ -1072,6 +1087,7 @@ fn library(
         ui_button(page.title(), page.title(), Command::Page(page), true, cx)
             .relative()
             .h(px(36.0))
+            .flex_none()
             .w_full()
             .justify_start()
             .pl(px(12.0))
@@ -1102,7 +1118,7 @@ fn library(
     }
     entries.truncate(30);
     let sidebar_toggle = || {
-        ui_button(
+        let button = ui_button(
             "sidebar-toggle",
             "Navigation",
             Command::ToggleSidebar,
@@ -1112,7 +1128,22 @@ fn library(
         .w(px(40.0))
         .flex_none()
         .aria_expanded(view.sidebar_open)
-        .child(system_glyph("\u{e700}", 16.0))
+        .child(system_glyph("\u{e700}", 16.0));
+        [true, false].into_iter().fold(button, |button, open| {
+            let action = if open {
+                AccessibleAction::Expand
+            } else {
+                AccessibleAction::Collapse
+            };
+            let entity = cx.weak_entity();
+            button.on_a11y_action(action, move |_, window, cx| {
+                let _ = entity.update(cx, |view, cx| {
+                    if view.sidebar_open != open {
+                        view.command(Command::ToggleSidebar, window, cx);
+                    }
+                });
+            })
+        })
     };
     let search_button = || {
         if expanded {
@@ -1125,6 +1156,7 @@ fn library(
     let navigation_panel = || {
         div()
             .id("navigation")
+            .overflow_y_scroll()
             .relative()
             .w(px(if expanded {
                 320.0_f32.min(width - 8.0)
@@ -1140,7 +1172,7 @@ fn library(
             .flex()
             .flex_col()
             .when(!wide, |panel| panel.child(sidebar_toggle()))
-            .child(search_button().mb(px(10.0)))
+            .child(search_button().flex_none().mb(px(10.0)))
             .bg(gpui::linear_gradient(
                 150.0,
                 gpui::linear_color_stop(rgb(palette.pane_start), 0.0),
@@ -1158,7 +1190,7 @@ fn library(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .top(px(32.0))
+        .top(px(TITLE_HEIGHT))
         .bottom(px(layout.footer_height as f32))
         .flex()
         .bg(rgb(palette.content_end));
@@ -1171,14 +1203,15 @@ fn library(
         })
         .child(
             div()
-                .id("library-content")
+                .id(("library-content", view.page as usize))
                 .relative()
                 .min_w(px(0.0))
                 .flex_1()
                 .h_full()
                 .px(px(margin))
-                .pt(px(12.0))
-                .pb(px(24.0))
+                .pt(px(if short { 4.0 } else { 12.0 }))
+                .pb(px(if short { 4.0 } else { 24.0 }))
+                .when(short, |page| page.overflow_y_scroll())
                 .bg(gpui::linear_gradient(
                     125.0,
                     gpui::linear_color_stop(rgb(palette.content_start), 0.0),
@@ -1190,6 +1223,7 @@ fn library(
                     div()
                         .w_full()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_between()
                         .gap(px(12.0))
@@ -1206,7 +1240,7 @@ fn library(
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(40.0))
+                                        .text_size(px(if short { 20.0 } else { 40.0 }))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(view.page.heading()),
                                 ),
@@ -1217,7 +1251,8 @@ fn library(
                                 .child(div().flex_1())
                         })
                         .when(
-                            view.page == Page::Home && !welcome || view.page == Page::Queue,
+                            (view.page == Page::Home && (!welcome || short))
+                                || view.page == Page::Queue,
                             |header| header.child(open_controls(view, cx)),
                         )
                         .when(
@@ -1240,19 +1275,31 @@ fn library(
                     content.child(library_ui::video_tabs(view, cx))
                 })
                 .when(view.page != Page::Home, |content| {
-                    content.child(library_ui::body(view, available, cx))
+                    // Keep a usable viewport for virtual lists under their
+                    // toolbars. The outer page scrolls in a short window.
+                    let body = library_ui::body(view, available, cx)
+                        .when(short, |body| body.min_h(px(260.0)));
+                    content.child(body)
                 })
                 .when(view.page == Page::Home && !welcome, |content| {
                     content.child(
                         div()
-                            .mt(px(28.0))
-                            .mb(px(26.0))
-                            .text_size(px(20.0))
+                            .mt(px(if short { 4.0 } else { 28.0 }))
+                            .mb(px(if short { 4.0 } else { 26.0 }))
+                            .text_size(px(if short { 14.0 } else { 20.0 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Recent media"),
                     )
                 })
-                .when(welcome, |content| {
+                .when(welcome && short, |content| {
+                    content.child(
+                        div()
+                            .mt(px(12.0))
+                            .text_color(rgb(palette.muted))
+                            .child("Open a file or drop music and videos here."),
+                    )
+                })
+                .when(welcome && !short, |content| {
                     content.child(home_welcome(view, available, cx))
                 })
                 .when(!welcome && view.page == Page::Home, |content| {
@@ -1734,7 +1781,7 @@ pub(crate) fn menu_rows(
             row("Play queue", "", C::Page(Page::Queue), true),
             row("Now playing", "", C::ShowPlaying, has_media),
             row(
-                if view.compact {
+                if view.mini_player(full) {
                     "Exit mini player"
                 } else {
                     "Mini player"
@@ -2590,7 +2637,12 @@ fn volume_popup(
     )
 }
 
-fn entry_dialog(view: &MediaApp, entry: &Entry, cx: &Context<MediaApp>) -> Stateful<Div> {
+fn entry_dialog(
+    view: &MediaApp,
+    entry: &Entry,
+    height: f32,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
     let palette = view.palette();
     let (title, instruction, label, error) = match entry.kind {
         EntryKind::Delay(target) => (
@@ -2656,13 +2708,15 @@ fn entry_dialog(view: &MediaApp, entry: &Entry, cx: &Context<MediaApp>) -> State
                 .aria_label(title)
                 .w(px(410.0))
                 .max_w_full()
+                .max_h(px((height - 24.0).max(0.0)))
+                .overflow_y_scroll()
                 .m(px(12.0))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(rgba(palette.border))
                 .bg(rgb(palette.popup))
                 .shadow_lg()
-                .p(px(24.0))
+                .p(px(if height < 400.0 { 12.0 } else { 24.0 }))
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -3236,7 +3290,7 @@ pub(crate) fn player(
                             view.sync_menu_focus(window, cx);
                             cx.notify();
                         } else if event.click_count() == 2 {
-                            let command = if view.compact {
+                            let command = if view.mini_player(window.is_fullscreen()) {
                                 Command::Mini
                             } else {
                                 Command::Fullscreen
@@ -3247,7 +3301,7 @@ pub(crate) fn player(
             )
         })
         .when(!view.now_playing, |root| {
-            root.child(library(view, layout, width, cx))
+            root.child(library(view, layout, width, height, cx))
         })
         .when_some(
             view.bitmap_subtitle.as_ref().zip(picture),
@@ -3337,7 +3391,7 @@ pub(crate) fn player(
         .children(menu_popups(view, layout, width, height, window, cx))
         .when_some(view.entry.as_ref(), |root, entry| {
             root.child(fade_in(
-                entry_dialog(view, entry, cx),
+                entry_dialog(view, entry, height, cx),
                 ("entry-animation", entry.generation),
             ))
         })

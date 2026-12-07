@@ -214,7 +214,7 @@ try {
     $initial=Wait-Stage 'Initial' {param($s) !$s.Zoomed -and $s.NonRude}
     $area=$initial.Work
     $minW=[int][math]::Floor(390*$initial.Dpi/96)
-    $minH=[int][math]::Floor(116*$initial.Dpi/96)
+    $minH=[int][math]::Floor(300*$initial.Dpi/96)
     $w=[math]::Max($minW+16,[int]($area.Width*0.61))
     $h=[math]::Max($minH+16,[int]($area.Height*0.64))
     if ($area.Width -le $w -or $area.Height -le $h) { throw 'Insufficient work area.' }

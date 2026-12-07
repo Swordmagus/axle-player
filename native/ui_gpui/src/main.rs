@@ -188,7 +188,9 @@ fn run() -> Result<()> {
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_background: WindowBackgroundAppearance::Transparent,
-                    window_min_size: Some(size(px(390.0), px(116.0))),
+                    // Leave room for a page between the title and transport.
+                    // Mini player starts at 450 by 300 logical pixels.
+                    window_min_size: Some(size(px(390.0), px(300.0))),
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| MediaApp::new(options.clone(), window, cx)),
@@ -514,7 +516,6 @@ struct MediaApp {
     next_navigation: Instant,
     page: Page,
     now_playing: bool,
-    compact: bool,
     compact_restore: Option<gpui::Size<Pixels>>,
     repeat: Repeat,
     sidebar_open: bool,
@@ -640,7 +641,6 @@ impl MediaApp {
             next_navigation: Instant::now(),
             page: Page::Home,
             now_playing: false,
-            compact: false,
             compact_restore: None,
             repeat: Repeat::Off,
             sidebar_open: false,
@@ -1707,6 +1707,7 @@ impl MediaApp {
                 }
             }
             Command::Page(page) => {
+                self.restore_mini(window);
                 if self.now_playing || self.sidebar_open {
                     window.focus(&self.focus, cx);
                 }
@@ -1902,10 +1903,16 @@ impl MediaApp {
             Command::TogglePlaying | Command::ShowPlaying => {
                 if self.current.is_some() {
                     self.now_playing = matches!(command, Command::ShowPlaying) || !self.now_playing;
+                    if !self.now_playing {
+                        self.restore_mini(window);
+                    }
                     window.focus(&self.focus, cx);
                 }
             }
             Command::Fullscreen => {
+                // Focus the persistent root before the initiating button
+                // disappears. F11 and Escape must work in the new mode.
+                window.focus(&self.focus, cx);
                 if !window.is_fullscreen() && self.current.is_some() {
                     self.now_playing = true;
                 }
@@ -1916,12 +1923,11 @@ impl MediaApp {
             }
             Command::Mini => {
                 if !window.is_fullscreen() {
-                    if let Some(restore) = self.compact_restore.take() {
-                        window.resize(restore);
-                        self.compact = false;
+                    window.focus(&self.focus, cx);
+                    if self.compact_restore.is_some() {
+                        self.restore_mini(window);
                     } else {
                         self.compact_restore = Some(window.viewport_size());
-                        self.compact = true;
                         self.now_playing = true;
                         window.resize(size(px(450.0), px(300.0)));
                     }
@@ -2272,10 +2278,14 @@ impl MediaApp {
                 Command::Fullscreen
             }
             "escape" if window.is_fullscreen() && !event.is_held => Command::Fullscreen,
-            "escape" if self.compact => Command::Mini,
+            "escape" if self.mini_player(window.is_fullscreen()) => Command::Mini,
             "space" if !event.is_held => Command::PlayPause,
             "o" if event.keystroke.modifiers.control => Command::OpenFiles,
-            "f" if event.keystroke.modifiers.control && !self.compact => Command::Search,
+            "f" if event.keystroke.modifiers.control
+                && !self.mini_player(window.is_fullscreen()) =>
+            {
+                Command::Search
+            }
             "u" if event.keystroke.modifiers.control => Command::OpenNetwork,
             "g" if event.keystroke.modifiers.control => Command::GoTo,
             "left" if self.state.can_seek() => Command::Native(Action::Back10, 0.0),
@@ -2292,6 +2302,20 @@ impl MediaApp {
         self.command(command, window, cx);
     }
 
+    // Preserve the Mini window across F11, but use the normal fullscreen
+    // viewport, controls and input while it occupies the monitor.
+    fn mini_player(&self, fullscreen: bool) -> bool {
+        self.compact_restore.is_some() && self.now_playing && !fullscreen
+    }
+
+    fn restore_mini(&mut self, window: &mut Window) {
+        if !window.is_fullscreen()
+            && let Some(restore) = self.compact_restore.take()
+        {
+            window.resize(restore);
+        }
+    }
+
     fn transport_layout(&self, window: &Window) -> TransportLayout {
         let viewport = window.viewport_size();
         let has_video = self.state.extent != 0
@@ -2304,7 +2328,7 @@ impl MediaApp {
             self.now_playing,
             has_video,
             window.is_fullscreen(),
-            self.compact,
+            self.mini_player(window.is_fullscreen()),
             window.is_maximized(),
             f32::from(viewport.width).into(),
             f32::from(viewport.height).into(),
@@ -2359,7 +2383,7 @@ impl MediaApp {
             || keyboard
             || self.error.is_some();
         let eligible = self.now_playing
-            && !self.compact
+            && !self.mini_player(window.is_fullscreen())
             && !self.closing
             && self.state.playing()
             && self.state.extent != 0
@@ -2382,7 +2406,7 @@ impl MediaApp {
     }
 
     fn playback_viewport(&self, window: &Window, layout: &TransportLayout) -> VideoViewport {
-        if !self.compact {
+        if !self.mini_player(window.is_fullscreen()) {
             return VideoViewport::FULL_CLIENT;
         }
         let scale = window.scale_factor();

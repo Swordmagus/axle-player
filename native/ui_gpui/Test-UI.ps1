@@ -7,11 +7,13 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$Compact,
     [switch]$Subtitled,
     [switch]$ComponentOnly,
     [string]$FrameTool
 )
 $ErrorActionPreference='Stop'
+if($Library -and $Compact){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -21,6 +23,7 @@ public static class GpuiWindowKeys {
     delegate bool WindowVisitor(IntPtr hwnd, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
@@ -191,6 +194,117 @@ function Read-ProfileText([string]$Path) {
 
 function Test-ProfileRecord([string]$Record) {
     return ((Read-ProfileText $libraryFile) -split '\r?\n') -contains $Record
+}
+
+function Test-Compact {
+    $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+    $button=[System.Windows.Automation.ControlType]::Button
+    $proof.rectangles=[ordered]@{}
+    $proof.dpi=[GpuiWindowKeys]::GetDpiForWindow($handle)
+    if(!$proof.dpi){throw 'Cannot determine player DPI.'}
+    $scale=$proof.dpi/96.0
+    function Record-Bounds([string]$Label) {
+        $r=$root.Current.BoundingRectangle
+        $proof.rectangles[$Label]=@($r.X,$r.Y,$r.Width,$r.Height)
+        return $r
+    }
+    function Wait-Size([int]$Width,[int]$Height) {
+        $null=Wait-For {
+            $r=$root.Current.BoundingRectangle
+            [math]::Abs($r.Width-$Width*$scale) -lt 1 -and
+                [math]::Abs($r.Height-$Height*$scale) -lt 1
+        } "$Width x $Height logical player bounds"
+    }
+    function Check-Inside([string]$Name,[System.Windows.Automation.ControlType]$Type) {
+        $null=Wait-For {
+            $item=Find-Control $Name -Enabled -Type $Type
+            if(!$item){return $false}
+            $frame=$root.Current.BoundingRectangle
+            $r=$item.Current.BoundingRectangle
+            $proof.rectangles[$Name]=@($r.X,$r.Y,$r.Width,$r.Height)
+            $r.Width -gt 0 -and $r.Height -gt 0 -and $frame.Contains($r)
+        } "$Name within the owned window"
+    }
+    function Wait-Mini {
+        Wait-Size 450 300
+        $null=Wait-For {
+            (Find-Control 'Play' -Enabled -Type $button) -and
+                !(Find-Control 'Playback position') -and !(Find-Control 'More options') -and
+                !(Find-Control 'Menus') -and !(Find-Control 'View')
+        } 'paused Mini player without the full transport'
+    }
+    $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+    $null=Wait-For { Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } 'video readiness' 19000
+    Send-OwnedKey 0x24
+    $root=Wait-AccessiblePlayer 'More options'
+    $null=Invoke-Control 'Pause' $button
+    $null=Wait-For { Find-Control 'Play' -Enabled -Type $button } 'paused video'
+    Set-Client ([int](920*$scale)) ([int](560*$scale))
+    Wait-Size 920 560
+    $original=Record-Bounds 'original'
+    $null=Invoke-Control 'View' $button
+    $null=Invoke-Control 'Mini player' $menuItem
+    Wait-Mini
+    $mini=Record-Bounds 'mini'
+    Check-Inside 'Exit mini player' $button
+    $proof.checks.Add('View enters Mini player with paused video')
+
+    Send-OwnedKey 0x7a
+    Check-Inside 'Exit fullscreen' $button
+    Check-Inside 'More options' $button
+    Check-Inside 'Playback position'
+    Check-Inside 'Play' $button
+    $full=Record-Bounds 'fullscreen'
+    if($full.Width -le $mini.Width -or $full.Height -le $mini.Height){throw 'Fullscreen did not enlarge the window.'}
+    $proof.checks.Add('F11 from Mini displays the regular fullscreen seek bar and commands while paused')
+    Send-OwnedKey 0x7a
+    Wait-Mini
+    $returned=Record-Bounds 'miniReturn'
+    if(!$mini.Equals($returned)){throw 'F11 changed the Mini player size or position.'}
+    Send-OwnedKey 0x1b
+    Wait-Size 920 560
+    Check-Inside 'View' $button
+    Check-Inside 'Playback position'
+    Check-Inside 'Play' $button
+    $restored=Record-Bounds 'restored'
+    if(!$original.Equals($restored)){throw 'Leaving Mini changed the original size or position.'}
+    $proof.checks.Add('F11 and Escape restore both window rectangles exactly')
+
+    $null=Invoke-Control 'View' $button
+    $null=Invoke-Control 'Mini player' $menuItem
+    Wait-Mini
+    $null=Invoke-Control 'Exit mini player' $button
+    Wait-Size 920 560
+    if(!$original.Equals((Record-Bounds 'buttonReturn'))){throw 'Exit mini player changed the original rectangle.'}
+    $proof.checks.Add('The visible Exit mini player control restores the original rectangle')
+
+    Set-Client ([int][math]::Floor(390*$scale)) ([int][math]::Floor(300*$scale))
+    Wait-Size 390 300
+    $null=Record-Bounds 'minimum'
+    Check-Inside 'Menus' $button
+    Check-Inside 'More options' $button
+    Check-Inside 'Playback position'
+    $null=Invoke-Control 'Menus' $button
+    Check-Inside 'View' $menuItem
+    $null=Invoke-Control 'View' $menuItem
+    Check-Inside 'Now playing' $menuItem
+    $null=Invoke-Control 'Now playing' $menuItem
+    $null=Wait-For { !(Find-Control 'Now playing' -Type $menuItem) } 'narrow menu dismissal'
+    $proof.checks.Add('390 x 300 playback retains its transport and nested title menus')
+
+    $null=Invoke-Control 'Back' $button
+    Check-Inside 'Navigation' $button
+    Check-Inside 'Open file(s)' $button
+    Check-Inside 'Open options' $button
+    $null=Invoke-Control 'Open options' $button
+    Check-Inside 'Open file(s)…' $menuItem
+    Send-OwnedKey 0x1b
+    $null=Wait-For { !(Find-Control 'Open file(s)…' -Type $menuItem) } 'Home menu dismissal'
+    $null=Invoke-Control 'Navigation' $button
+    Check-Inside 'Home' $button
+    $null=Invoke-Control 'Home' $button
+    Check-Inside 'Open options' $button
+    $proof.checks.Add('Minimum-size Home exposes file opening, its flyout and navigation')
 }
 
 function Test-Library {
@@ -445,7 +559,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($Library){Test-Library}
+        if($Compact){Test-Compact}
+        elseif($Library){Test-Library}
         else {
         $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
         $null=Wait-For { if(Test-Path -LiteralPath $trace){ Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } } 'the real video surface' 19000
@@ -657,7 +772,7 @@ $results=@(foreach($backend in $Engine) {
     $proof
     if($null -eq $proof.exit){break}
 })
-$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;
+$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;
     shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
