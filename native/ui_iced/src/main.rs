@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod caption;
 mod compositor;
 mod rail;
 mod renderer;
@@ -158,6 +159,7 @@ struct Probe {
     window: Option<window::Id>,
     session: Option<Rc<Session>>,
     playback: PlaybackState,
+    caption: caption::Caption,
     size: Size,
     pointer: Option<Point>,
     held: bool,
@@ -176,6 +178,7 @@ impl Probe {
                 window: None,
                 session: None,
                 playback: PlaybackState::default(),
+                caption: caption::Caption::default(),
                 size: INITIAL_SIZE,
                 pointer: None,
                 held: false,
@@ -205,6 +208,14 @@ impl Probe {
             ));
         }
         self.playback = state;
+        if self.options.engine == Engine::MpcNative {
+            self.caption
+                .update(if self.playback.video_source().is_some() {
+                    session.player.subtitle()
+                } else {
+                    String::new()
+                });
+        }
         if let Some(e) = session.error.get() {
             return Err(e.clone());
         }
@@ -366,23 +377,42 @@ impl Probe {
     }
 
     fn view(&self) -> Element<'_> {
+        let source = self.playback.video_source();
+        let caption_revision = self.caption.revision();
         let background = Element::new(renderer::Frame {
             session: self.session.clone(),
-            source: self.playback.video_source(),
+            source,
+            caption_revision,
             chrome: self.chrome,
             playing: self.playback.playing(),
             position: self.playback.position,
             volume: self.playback.volume,
             muted: self.playback.muted(),
         });
-        if self.chrome.opacity == 0. {
+        if self.chrome.opacity == 0. && caption_revision.is_none() {
             return background;
         }
-        stack![
-            background,
-            responsive(|size| { transport::render(self, &self.layout(size)) })
-        ]
-        .into()
+        let mut layers = stack![background];
+        if self.chrome.opacity > 0. {
+            layers = layers.push(responsive(|size| {
+                transport::render(self, &self.layout(size))
+            }));
+        }
+        // Keep the rail in the same widget-tree slot across cue changes.
+        if let Some(source) = source
+            && caption_revision.is_some()
+        {
+            layers = layers.push(responsive(move |size| {
+                let placement = caption::Placement::new(
+                    size.width,
+                    size.height,
+                    (source.width, source.height),
+                    self.layout(size).footer_height as f32,
+                );
+                transport::caption(self.caption.text(), placement)
+            }));
+        }
+        layers.into()
     }
 }
 

@@ -223,9 +223,11 @@ impl graphics::Compositor for Compositor {
             height: viewport.physical_height(),
             source: frame.source,
             opacity: frame.chrome.opacity,
+            caption_revision: frame.caption_revision,
         };
         // The decoder continues to update its visual directly. Once the UI
-        // is hidden, a progress poll alone needs no GPU work.
+        // is hidden, a progress poll alone needs no GPU work. Cue changes
+        // (including clears) still need to present a new transparent UI frame.
         if !self.reconfigured && self.layer.hidden_unchanged(scene) {
             return Ok(());
         }

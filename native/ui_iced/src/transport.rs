@@ -1,4 +1,4 @@
-use crate::{Element, Message, Probe, rail::Rail};
+use crate::{Element, Message, Probe, caption::Placement, rail::Rail};
 use iced::{
     Color, Fill, Font, Point, Size, Theme, Vector, border, gradient,
     widget::{Space, button, column, container, float, row, slider, text},
@@ -35,7 +35,7 @@ fn clock(value: f64) -> String {
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
-fn play_style(_: &Theme, status: button::Status) -> button::Style {
+fn play_style(status: button::Status, alpha: f32) -> button::Style {
     static RINGS: OnceLock<[RingPalette; 3]> = OnceLock::new();
     let state = match status {
         button::Status::Hovered => 1,
@@ -48,34 +48,77 @@ fn play_style(_: &Theme, status: button::Status) -> button::Style {
     for index in 0..palette.count as usize {
         let argb = palette.colors[index];
         let rgb = Color::from_rgb8((argb >> 16) as u8, (argb >> 8) as u8, argb as u8);
-        gradient = gradient.add_stop(palette.offsets[index], rgb);
+        gradient = gradient.add_stop(palette.offsets[index], rgb.scale_alpha(alpha));
     }
     button::Style {
         background: Some(iced::Gradient::from(gradient).into()),
         border: border::rounded(50),
-        text_color: Color::WHITE,
+        text_color: Color::WHITE.scale_alpha(alpha),
         ..Default::default()
     }
 }
 
-fn slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
+fn slider_style(theme: &Theme, status: slider::Status, alpha: f32) -> slider::Style {
     let mut style = slider::default(theme, status).with_circular_handle(6.);
     style.rail.width = 4.;
-    style.rail.backgrounds = (ACCENT.into(), Color::from_rgb8(152, 152, 152).into());
-    style.handle.background = ACCENT.into();
+    let accent = ACCENT.scale_alpha(alpha);
+    style.rail.backgrounds = (
+        accent.into(),
+        Color::from_rgb8(152, 152, 152).scale_alpha(alpha).into(),
+    );
+    style.rail.border.color = style.rail.border.color.scale_alpha(alpha);
+    style.handle.background = accent.into();
+    style.handle.border_color = style.handle.border_color.scale_alpha(alpha);
     style
+}
+
+pub fn caption(cue: &str, placement: Placement) -> Element<'_> {
+    let label = text(cue)
+        .color(Color::WHITE)
+        .font(Font::with_name("Segoe UI Variable Text"))
+        .size(placement.font_size)
+        .align_x(iced::Center)
+        .shaping(text::Shaping::Advanced)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    let backdrop = container(label)
+        .padding([3., 10.])
+        .clip(true)
+        .style(|_: &Theme| {
+            container::Style::default()
+                .background(Color::BLACK.scale_alpha(207. / 255.))
+                .border(border::rounded(3))
+        });
+    container(backdrop)
+        .center_x(Fill)
+        .align_bottom(Fill)
+        .padding(iced::Padding {
+            left: placement.side,
+            right: placement.side,
+            bottom: placement.bottom,
+            top: TITLE,
+        })
+        .into()
 }
 
 pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
     let state = &probe.playback;
     let interactive = probe.chrome.interactive();
     let (top, bottom) = offsets(layout, probe.chrome.opacity);
+    let alpha = if probe.caption.revision().is_some() {
+        probe.chrome.opacity
+    } else {
+        1. // DirectComposition fades the UI visual when it has no cue.
+    };
     let brush = if state.video_source().is_some() {
         OVERLAY
     } else {
         PANEL
     };
-    let panel = move |_: &Theme| container::Style::default().background(brush);
+    let panel = move |theme: &Theme| {
+        container::Style::default()
+            .background(brush.scale_alpha(alpha))
+            .color(theme.palette().text.scale_alpha(alpha))
+    };
     let command = |glyph: &'static str, action: Option<Message>| {
         let enabled = action.is_some();
         button(container(text(glyph).font(ICON).size(16)).center(Fill))
@@ -88,8 +131,8 @@ pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
                     _ => (0, 255),
                 };
                 button::Style {
-                    background: Some(Color::WHITE.scale_alpha(fill as f32 / 255.).into()),
-                    text_color: Color::WHITE.scale_alpha(ink as f32 / 255.),
+                    background: Some(Color::WHITE.scale_alpha(fill as f32 / 255. * alpha).into()),
+                    text_color: Color::WHITE.scale_alpha(ink as f32 / 255. * alpha),
                     border: border::rounded(18),
                     ..Default::default()
                 }
@@ -131,6 +174,7 @@ pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
                 duration,
                 enabled: state.can_seek() && interactive,
                 generation: state.generation,
+                alpha,
             }),
             text(clock(duration - position))
                 .size(12)
@@ -152,16 +196,16 @@ pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
         let play = button(
             container(text(symbol).font(ICON).size(22))
                 .center(Fill)
-                .style(|_: &Theme| {
+                .style(move |_: &Theme| {
                     container::Style::default()
                         .border(border::rounded(50))
-                        .background(PANEL)
+                        .background(PANEL.scale_alpha(alpha))
                 }),
         )
         .width(size)
         .height(size)
         .padding(if size <= 36. { 2 } else { 4 })
-        .style(play_style)
+        .style(move |_, status| play_style(status, alpha))
         .on_press_maybe(interactive.then_some(Message::PlayPause));
         let mut center = row![].spacing(8).align_y(iced::Center);
         if layout.shows(TransportLayout::SKIP) {
@@ -188,7 +232,7 @@ pub fn render(probe: &Probe, layout: &TransportLayout) -> Element<'static> {
                         Message::Activity
                     }
                 })
-                .style(slider_style)
+                .style(move |theme, status| slider_style(theme, status, alpha))
                 .width(90),
             );
         }

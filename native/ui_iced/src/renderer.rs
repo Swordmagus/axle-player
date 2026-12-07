@@ -37,6 +37,7 @@ pub struct Frame {
     pub session: Option<Rc<Session>>,
     pub source: Option<Surface>,
     pub chrome: ChromeFrame,
+    pub caption_revision: Option<u64>,
     pub playing: bool,
     pub position: f64,
     pub volume: i32,

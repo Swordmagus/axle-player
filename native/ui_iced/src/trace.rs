@@ -28,7 +28,7 @@ impl Present {
         let mut output = BufWriter::new(File::create(path)?);
         writeln!(
             output,
-            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels,source_generation,source_width,source_height,picture_x,picture_y,picture_width,picture_height,opacity,interactive,playing,position,volume,muted"
+            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels,source_generation,source_width,source_height,picture_x,picture_y,picture_width,picture_height,opacity,interactive,playing,position,volume,muted,caption_visible,caption_revision"
         )?;
         Ok(Some(Self(output)))
     }
@@ -77,13 +77,17 @@ fn row(
     }
     write!(out, ",{},{}", scene.opacity, frame.chrome.interactive())?;
     if frame.session.is_some() {
-        writeln!(
+        write!(
             out,
             ",{},{},{},{}",
             frame.playing, frame.position, frame.volume, frame.muted
-        )
+        )?;
     } else {
-        writeln!(out, ",,,,")
+        write!(out, ",,,,")?;
+    }
+    match scene.caption_revision {
+        Some(id) => writeln!(out, ",true,{id}"),
+        None => writeln!(out, ",false,"),
     }
 }
 
@@ -97,6 +101,7 @@ fn unavailable_measurements_stay_empty() {
             height: 9,
             opacity: 1.,
             source: None,
+            caption_revision: None,
         },
         &Frame::default(),
         [Some(71), None, Some(83), Some(91)],
@@ -104,12 +109,13 @@ fn unavailable_measurements_stay_empty() {
     .unwrap();
     let text = String::from_utf8(output).unwrap();
     let fields: Vec<_> = text.trim().split(',').collect();
-    assert_eq!(fields.len(), 20);
+    assert_eq!(fields.len(), 22);
+    assert_eq!(&fields[20..], &["false", ""]);
     assert_eq!(&fields[..7], &["16", "9", "71", "", "83", "91", "0"]);
     assert!(
         fields[7..14]
             .iter()
-            .chain(&fields[16..])
+            .chain(&fields[16..20])
             .all(|s| s.is_empty())
     );
 }

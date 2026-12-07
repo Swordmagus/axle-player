@@ -15,6 +15,7 @@ pub struct Rail {
     pub duration: f64,
     pub enabled: bool,
     pub generation: u64,
+    pub alpha: f32,
 }
 
 #[derive(Default)]
@@ -199,7 +200,7 @@ impl Widget<Message, Theme, Renderer> for Rail {
                     border: border::rounded(h / 2.),
                     ..Default::default()
                 },
-                color,
+                color.scale_alpha(self.alpha),
             );
         };
         fill(0., 14., width, 4., Color::from_rgb8(152, 152, 152));
@@ -222,6 +223,7 @@ fn release_outside_commits_once_and_replacement_cancels() {
         duration: 60.,
         enabled: true,
         generation: 17,
+        alpha: 1.,
     };
     let mut input = Input::default();
     assert_eq!(

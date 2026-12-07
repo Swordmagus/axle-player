@@ -48,9 +48,20 @@ pub struct Scene {
     pub height: u32,
     pub source: Option<Surface>,
     pub opacity: f32,
+    pub caption_revision: Option<u64>,
 }
 
 impl Scene {
+    // With a cue, transport brushes handle the fade. Keep the caption visible
+    // on the same UI surface, with transparent pixels around it.
+    fn ui_opacity(self) -> f32 {
+        if self.caption_revision.is_some() {
+            1.
+        } else {
+            self.opacity
+        }
+    }
+
     pub fn picture(self) -> Option<PictureRect> {
         let source = self.source?;
         VideoViewport::FULL_CLIENT.fit(
@@ -142,8 +153,8 @@ impl Layer {
                     M32: rect.y,
                 })?;
             }
-            if previous.is_none_or(|p| p.opacity != next.opacity) {
-                self.fade.SetOpacity2(next.opacity)?;
+            if previous.is_none_or(|p| p.ui_opacity() != next.ui_opacity()) {
+                self.fade.SetOpacity2(next.ui_opacity())?;
             }
         }
         Ok(())
@@ -183,6 +194,7 @@ mod tests {
             width: 1280,
             height: 720,
             opacity: 1.,
+            caption_revision: None,
             source: None,
         };
         let ready = Scene {
@@ -225,8 +237,24 @@ mod tests {
                     width,
                     height,
                     opacity,
+                    caption_revision: None,
                     source: Some(SOURCE),
                 };
+                let captioned = Scene {
+                    caption_revision: Some(8),
+                    ..scene
+                };
+                assert_eq!(scene.ui_opacity(), opacity);
+                assert_eq!(captioned.ui_opacity(), 1.);
+                assert_eq!(captioned.picture(), scene.picture());
+                assert_ne!(captioned, scene);
+                assert_ne!(
+                    captioned,
+                    Scene {
+                        caption_revision: Some(9),
+                        ..scene
+                    }
+                );
                 assert_eq!(
                     scene.picture().unwrap(),
                     PictureRect {
