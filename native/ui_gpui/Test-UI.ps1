@@ -105,6 +105,18 @@ function Find-Control([string]$Name, [switch]$Enabled, [System.Windows.Automatio
     return $null
 }
 
+function Wait-AccessiblePlayer([string]$Control) {
+    # GPUI initially exposes just a Window. Reacquire the provider until a
+    # player control appears, then keep that root for the rest of the run.
+    $proof.uiaAttempts=0
+    Wait-For {
+        $proof.uiaAttempts++
+        $root=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        if($root.Current.ProcessId -ne $player.Id){throw 'Unexpected accessibility owner.'}
+        if(Find-Control $Control){return $root}
+    } "the player accessibility tree ($Control) on $($proof.window)"
+}
+
 function Invoke-Control([string]$Name, [System.Windows.Automation.ControlType]$Type) {
     $item=Wait-For {Find-Control $Name -Enabled -Type $Type} "enabled $Name"
     $method=$null
@@ -183,6 +195,7 @@ function Test-ProfileRecord([string]$Record) {
 
 function Test-Library {
     Set-Client 1440 980
+    $root=Wait-AccessiblePlayer 'Music library'
     Mark-LibraryCapture 'music-empty'
     $null=Invoke-Control 'Music library'
     $null=Wait-For {Find-Control 'Add folder' -Enabled} 'empty Music action'
@@ -417,8 +430,12 @@ $results=@(foreach($backend in $Engine) {
     try {
         $handle=Wait-For { $player.Refresh(); if($player.MainWindowHandle -ne [IntPtr]::Zero) { $player.MainWindowHandle } } 'the owned window' 16000
         if($player.MainModule.FileName -ne $shell){throw 'Unexpected owner.'}
-        $root=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
-        if($root.Current.ProcessId -ne $player.Id){throw 'Unexpected accessibility owner.'}
+        $proof.window='window {0} hwnd {1:x}' -f $player.Id,$handle.ToInt64()
+        $null=Wait-For {
+            if(Test-Path -LiteralPath $trace){
+                Select-String -LiteralPath $trace -Pattern "^$($proof.window)$" -Quiet
+            }
+        } "the app's $($proof.window) record"
         if($FrameTool){
             'label,qpc'|Set-Content -LiteralPath "$folder/capture-marks.csv"
             $frame=[Diagnostics.ProcessStartInfo]::new($FrameTool)
@@ -435,6 +452,7 @@ $results=@(foreach($backend in $Engine) {
         # Playback can reach the idle timeout during graph startup. Reveal
         # the controls without changing playback or moving the pointer.
         Send-OwnedKey 0x24
+        $root=Wait-AccessiblePlayer 'More options'
         $null=Invoke-Control 'Pause'
         $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
         $proof.checks.Add('Pause reflects the backend state')
