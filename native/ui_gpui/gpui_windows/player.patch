@@ -44,7 +44,7 @@ index 4b5c3d6..cca572b 100644
          #[cfg(not(debug_assertions))]
          compile_shaders();
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..c022384 100644
+index ad733bd..9932041 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ index ad733bd..c022384 100644
 +#[cfg(feature = "test-support")]
 +use crate::display_color::read_rgba16;
 +use crate::display_color::{ColorMonitor, hdr_format, set_linear_composition};
-+use crate::video_plane::{PlaybackLayer, ResizeTrace};
++use crate::video_plane::{PlaybackLayer, ResizeClockSample, ResizeTrace};
  use crate::*;
  use gpui::*;
  
@@ -263,7 +263,7 @@ index ad733bd..c022384 100644
          Ok(())
      }
  
-@@ -351,14 +440,162 @@ impl DirectXRenderer {
+@@ -351,14 +440,174 @@ impl DirectXRenderer {
          &mut self,
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
@@ -349,6 +349,18 @@ index ad733bd..c022384 100644
 +        self.direct_composition.is_some()
 +    }
 +
++    pub(crate) fn prepared_resize_device(&self, size: (u32, u32)) -> Option<IDCompositionDevice> {
++        let composition = self.direct_composition.as_ref()?;
++        (!self.skip_draws && composition.needs_commit && size == (self.width, self.height))
++            .then(|| composition.comp_device.clone())
++    }
++
++    pub(crate) fn trace_resize_clock(&mut self, size: (u32, u32), timing: ResizeClockSample) {
++        if let Some(trace) = &mut self.resize_trace {
++            trace.set_clock(size, timing);
++        }
++    }
++
 +    pub(crate) fn output_changed(&mut self) {
 +        self.color_monitor.invalidate();
 +    }
@@ -427,7 +439,7 @@ index ad733bd..c022384 100644
      }
  
      /// Clear the render target for `background_appearance` and encode every
-@@ -374,7 +611,11 @@ impl DirectXRenderer {
+@@ -374,7 +623,11 @@ impl DirectXRenderer {
          let depth_scale = quad_depth_scale(scene.quads.len());
          self.pre_draw(
              &match background_appearance {
@@ -440,7 +452,7 @@ index ad733bd..c022384 100644
                  _ => [0.0f32; 4],
              },
              depth_scale,
-@@ -492,9 +733,11 @@ impl DirectXRenderer {
+@@ -492,9 +745,11 @@ impl DirectXRenderer {
          // A CPU-readable copy of the render target.
          let mut desc = D3D11_TEXTURE2D_DESC::default();
          unsafe { render_target.GetDesc(&mut desc) };
@@ -454,7 +466,7 @@ index ad733bd..c022384 100644
              Usage: D3D11_USAGE_STAGING,
              BindFlags: 0,
              CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-@@ -510,7 +753,17 @@ impl DirectXRenderer {
+@@ -510,7 +765,17 @@ impl DirectXRenderer {
          let mut staging: Option<ID3D11Texture2D> = None;
          unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
          let staging = staging.context("creating staging texture")?;
@@ -473,7 +485,7 @@ index ad733bd..c022384 100644
  
          let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
          unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-@@ -526,13 +779,23 @@ impl DirectXRenderer {
+@@ -526,13 +791,23 @@ impl DirectXRenderer {
              for row in 0..height as usize {
                  let s = src.add(row * mapped.RowPitch as usize);
                  let d = pixels.as_mut_ptr().add(row * row_bytes);
@@ -500,7 +512,7 @@ index ad733bd..c022384 100644
          }
          image::RgbaImage::from_raw(width, height, pixels)
              .context("Failed to build RgbaImage from staging readback")
-@@ -574,13 +837,27 @@ impl DirectXRenderer {
+@@ -574,13 +849,27 @@ impl DirectXRenderer {
          if self.width == width && self.height == height {
              return Ok(());
          }
@@ -530,7 +542,7 @@ index ad733bd..c022384 100644
          resources.render_target.take();
          resources.render_target_view.take();
  
-@@ -588,20 +865,22 @@ impl DirectXRenderer {
+@@ -588,20 +877,22 @@ impl DirectXRenderer {
          // The app might have moved to a monitor that's attached to a different graphics device.
          // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
          // But here we just return the error, because we are handling device lost scenarios elsewhere.
@@ -565,7 +577,7 @@ index ad733bd..c022384 100644
  
          unsafe {
              devices.device_context.OMSetRenderTargets(
-@@ -911,16 +1190,14 @@ impl DirectXResources {
+@@ -911,16 +1202,14 @@ impl DirectXResources {
          hwnd: HWND,
          disable_direct_composition: bool,
      ) -> Result<Self> {
@@ -588,7 +600,7 @@ index ad733bd..c022384 100644
  
          let (
              render_target,
-@@ -928,17 +1205,28 @@ impl DirectXResources {
+@@ -928,17 +1217,28 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -620,7 +632,7 @@ index ad733bd..c022384 100644
      }
  
      #[inline]
-@@ -954,14 +1242,35 @@ impl DirectXResources {
+@@ -954,14 +1254,35 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -657,7 +669,7 @@ index ad733bd..c022384 100644
  }
  
  impl DirectXRenderPipelines {
-@@ -1035,23 +1344,209 @@ impl DirectXRenderPipelines {
+@@ -1035,23 +1356,209 @@ impl DirectXRenderPipelines {
  }
  
  impl DirectComposition {
@@ -875,7 +887,7 @@ index ad733bd..c022384 100644
          }
          Ok(())
      }
-@@ -1097,7 +1592,8 @@ struct GlobalParams {
+@@ -1097,7 +1604,8 @@ struct GlobalParams {
      subpixel_enhanced_contrast: f32,
      is_bgr: u32,
      depth_scale: f32,
@@ -885,7 +897,7 @@ index ad733bd..c022384 100644
  }
  
  #[derive(Clone, Copy, Debug, Default)]
-@@ -1331,6 +1827,7 @@ impl OpaqueQuadPipeline {
+@@ -1331,6 +1839,7 @@ impl OpaqueQuadPipeline {
  
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
@@ -893,7 +905,7 @@ index ad733bd..c022384 100644
          #[cfg(debug_assertions)]
          if let Some(devices) = &self.devices {
              report_live_objects(&devices.device).ok();
-@@ -1343,32 +1840,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1343,32 +1852,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
  
@@ -926,7 +938,7 @@ index ad733bd..c022384 100644
  fn create_swap_chain(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1403,9 +1874,10 @@ fn create_swap_chain(
+@@ -1403,9 +1886,10 @@ fn create_swap_chain(
  #[inline]
  fn create_resources(
      devices: &DirectXRendererDevices,
@@ -938,7 +950,7 @@ index ad733bd..c022384 100644
  ) -> Result<(
      ID3D11Texture2D,
      Option<ID3D11RenderTargetView>,
-@@ -1414,7 +1886,7 @@ fn create_resources(
+@@ -1414,7 +1898,7 @@ fn create_resources(
      D3D11_VIEWPORT,
  )> {
      let (render_target, render_target_view) =
@@ -947,7 +959,7 @@ index ad733bd..c022384 100644
      let (depth_stencil_texture, depth_stencil_view) =
          create_depth_stencil_texture_and_view(&devices.device, width, height)?;
      let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-@@ -1429,10 +1901,33 @@ fn create_resources(
+@@ -1429,10 +1913,33 @@ fn create_resources(
  
  #[inline]
  fn create_render_target_and_its_view(
@@ -984,7 +996,7 @@ index ad733bd..c022384 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..abb2a0e 100644
+index d7511dc..9cd48c8 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1111,18 +1123,6 @@ index d7511dc..abb2a0e 100644
 +        };
 +        self.apply_client_size(handle, target, false);
 +    }
-+
-+    pub(super) fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
-+        if self.state.changing_frame_style.get() {
-+            return Some(0);
-+        }
-+        let prepared = self.state.preparing_client_resize.replace(false);
-+        let handled = self.sync_client_size(handle, force);
-+        if prepared {
-+            self.submit_prepared_resize(handle);
-+        }
-+        handled
-+    }
  
 -        let scale_factor = self.state.scale_factor.get();
 -        let mut should_resize_renderer = false;
@@ -1131,19 +1131,31 @@ index d7511dc..abb2a0e 100644
 -                .callbacks
 -                .request_frame
 -                .set(Some(restore_from_minimized));
+-        } else {
+-            should_resize_renderer = true;
++    pub(super) fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
++        if self.state.changing_frame_style.get() {
++            return Some(0);
+         }
++        let prepared = self.state.preparing_client_resize.replace(false);
++        let handled = self.sync_client_size(handle, force);
++        if prepared {
++            self.submit_prepared_resize(handle);
++        }
++        handled
++    }
+ 
+-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+-        Some(0)
 +    fn submit_prepared_resize(&self, handle: HWND) {
 +        if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
 +            let processed = self.state.moving_fullscreen_frame.get();
 +            renderer.submit_resize_composition(processed).log_err();
-         } else {
--            should_resize_renderer = true;
++        } else {
 +            self.state.preparing_client_resize.set(true);
 +            unsafe { PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(0), LPARAM(0)) }
 +                .log_err();
-         }
--
--        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
--        Some(0)
++        }
      }
  
 -    fn handle_size_change(
@@ -1211,7 +1223,7 @@ index d7511dc..abb2a0e 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -780,21 +879,81 @@ impl WindowsWindowInner {
+@@ -780,21 +879,112 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -1283,15 +1295,46 @@ index d7511dc..abb2a0e 100644
 +                .try_borrow()
 +                .is_ok_and(|renderer| renderer.supports_prepared_composition())
 +        {
++            let width = client.right - client.left;
++            let height = client.bottom - client.top;
 +            let growing = !previous.fullscreen
 +                && !self.state.is_fullscreen()
 +                && previous.maximized == self.state.is_maximized()
-+                && (client.right - client.left > previous.size.width.0
-+                    || client.bottom - client.top > previous.size.height.0);
++                && (width > previous.size.width.0 || height > previous.size.height.0);
 +            let staged = self.state.preparing_client_resize.get();
-+            let hold = self.state.in_size_move_loop.get() || growing;
++            let interactive = self.state.in_size_move_loop.get();
++            let hold = interactive || growing;
 +            self.state.preparing_client_resize.set(staged || hold);
 +            self.apply_client_size(handle, client, false);
++
++            // Keep the old extent and committed scene together until the next
++            // compositor tick. WM_WINDOWPOSCHANGED then submits the prepared
++            // scene immediately after Windows accepts the new client.
++            if growing
++                && (width < previous.size.width.0 || height < previous.size.height.0)
++                && self.is_resizable
++                && !previous.maximized
++                && previous.scale == self.state.scale_factor.get()
++                && !staged
++                && !interactive
++                && !self.state.in_size_move_loop.get()
++                && !self.state.moving_fullscreen_frame.get()
++                && self.state.preparing_client_resize.get()
++            {
++                let size = (width as u32, height as u32);
++                let device = self
++                    .state
++                    .renderer
++                    .try_borrow()
++                    .ok()
++                    .and_then(|renderer| renderer.prepared_resize_device(size));
++                if let Some(device) = device {
++                    let timing = crate::video_plane::ResizeClockSample::wait(&device);
++                    if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++                        renderer.trace_resize_clock(size, timing);
++                    }
++                }
++            }
 +            if staged && !hold {
 +                self.state.preparing_client_resize.set(false);
 +                self.submit_prepared_resize(handle);
@@ -1302,7 +1345,16 @@ index d7511dc..abb2a0e 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -883,7 +1042,9 @@ impl WindowsWindowInner {
+@@ -805,7 +995,7 @@ impl WindowsWindowInner {
+             .a11y
+             .try_borrow_mut()
+             .ok()
+-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
++            .and_then(|mut a11y| a11y.as_mut()?.update_host_focus(activated));
+         if let Some(events) = events {
+             events.raise();
+         }
+@@ -883,7 +1073,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -1313,7 +1365,7 @@ index d7511dc..abb2a0e 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1075,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1106,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -1325,7 +1377,7 @@ index d7511dc..abb2a0e 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,10 +1099,16 @@ impl WindowsWindowInner {
+@@ -943,10 +1130,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -1342,7 +1394,7 @@ index d7511dc..abb2a0e 100644
          let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
          if new_monitor.is_invalid() {
              log::error!("No monitor detected!");
-@@ -975,7 +1137,7 @@ impl WindowsWindowInner {
+@@ -975,7 +1168,7 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
@@ -1351,7 +1403,7 @@ index d7511dc..abb2a0e 100644
          }
  
          let callback = self.state.callbacks.hit_test_window_control.take();
-@@ -1008,37 +1170,37 @@ impl WindowsWindowInner {
+@@ -1008,37 +1201,37 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -1410,7 +1462,7 @@ index d7511dc..abb2a0e 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1228,7 +1390,9 @@ impl WindowsWindowInner {
+@@ -1228,7 +1421,9 @@ impl WindowsWindowInner {
      ) -> Option<isize> {
          if wparam.0 != 0 {
              self.state.click_state.system_update(wparam.0);
@@ -1421,7 +1473,7 @@ index d7511dc..abb2a0e 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1416,13 @@ impl WindowsWindowInner {
+@@ -1252,12 +1447,13 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1597,7 +1649,7 @@ index e849773..f6541c9 100644
 +    return ui_output(polychrome_sprite_paint(input));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 3418138..6f7a3cc 100644
+index 3418138..9e8e4c9 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -45,6 +45,11 @@ impl std::ops::Deref for WindowsWindow {
@@ -1689,3 +1741,86 @@ index 3418138..6f7a3cc 100644
              .log_err();
      }
  
+@@ -1079,7 +1113,7 @@ impl PlatformWindow for WindowsWindow {
+ 
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+         let action_handler = A11yActionHandler(callbacks.action);
+-        let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
++        let is_focused = self.0.accessibility_host_has_focus();
+ 
+         let adapter = accesskit_windows::Adapter::new(
+             accesskit_windows::HWND(self.0.hwnd.0),
+@@ -1094,20 +1128,42 @@ impl PlatformWindow for WindowsWindow {
+         *self.state.a11y.borrow_mut() = Some(A11yState {
+             adapter,
+             activation_handler,
++            host_focused: is_focused,
++            focus_trace: std::env::var_os("MP_GPUI_FOCUS_TRACE").map(PathBuf::from),
++            last_focus_trace: None,
+         });
+     }
+ 
+     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+-        let events = {
+-            let mut a11y = self.state.a11y.borrow_mut();
+-            a11y.as_mut()
+-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
++        let focused = self.0.accessibility_host_has_focus();
++        let (focus_events, events) = {
++            let mut state = self.state.a11y.borrow_mut();
++            let Some(state) = state.as_mut() else { return };
++            // Activation and keyboard focus can arrive in different messages.
++            // WM_GETOBJECT can also activate a provider during a nested WM_ACTIVATE.
++            if state.last_focus_trace != Some((tree_update.focus, focused))
++                && let Some(path) = state.focus_trace.as_ref()
++            {
++                use std::io::Write as _;
++                let node = tree_update.nodes.iter().find(|(id, _)| *id == tree_update.focus);
++                if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                    let _ = writeln!(out, "tree-focus {:?} role {:?} native {} recorded-host {}",
++                        tree_update.focus, node.map(|(_, value)| value.role()), focused, state.host_focused);
++                }
++                state.last_focus_trace = Some((tree_update.focus, focused));
++            }
++            let focus_events = state.update_host_focus(focused);
++            let tree_events = state.adapter.update_if_active(|| tree_update);
++            (focus_events, tree_events)
+         };
+         // The borrow must be dropped before raising events, because
+         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
+         // which may send a nested `WM_GETOBJECT` back into this window
+         // procedure, re-entering `handle_wm_getobject` which also borrows
+         // `self.state.a11y`.
++        if let Some(events) = focus_events {
++            events.raise();
++        }
+         if let Some(events) = events {
+             events.raise();
+         }
+@@ -1121,6 +1177,26 @@ impl PlatformWindow for WindowsWindow {
+ pub(crate) struct A11yState {
+     pub(crate) adapter: accesskit_windows::Adapter,
+     pub(crate) activation_handler: A11yActivationHandler,
++    host_focused: bool,
++    focus_trace: Option<PathBuf>,
++    last_focus_trace: Option<(accesskit::NodeId, bool)>,
++}
++
++impl A11yState {
++    pub(crate) fn update_host_focus(&mut self, focused: bool) -> Option<accesskit_windows::QueuedEvents> {
++        if self.host_focused == focused {
++            return None;
++        }
++        self.host_focused = focused;
++        self.adapter.update_window_focus_state(focused)
++    }
++}
++
++impl WindowsWindowInner {
++    fn accessibility_host_has_focus(&self) -> bool {
++        let focused = unsafe { GetFocus() };
++        !focused.is_invalid() && (focused == self.hwnd || unsafe { IsChild(self.hwnd, focused) }.as_bool())
++    }
+ }
+ 
+ pub(crate) struct A11yActivationHandler {

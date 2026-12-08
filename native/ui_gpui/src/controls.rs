@@ -6,9 +6,9 @@ use std::{
 };
 
 use gpui::{
-    AccessibleAction, Animation, AnimationExt, AnyElement, Context, Div, ElementId, FontWeight,
+    AccessibleAction, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, FontWeight,
     MouseButton, RenderImage, Role, SharedString, Stateful, TextAlign, Window, WindowControlArea,
-    div, img, prelude::*, px, rgb, rgba,
+    div, img, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     TITLE_HEIGHT,
     appearance::{CaptionStyle, Palette},
     library::Sort,
-    library_ui, media_extension, media_title,
+    library_ui, media_extension, media_title, menu_bar,
     playback::{
         Action, Capability, DelayTarget, DiscAction, Engine, LoopAction, Navigation,
         NavigationKind, RingPalette, TransportLayout,
@@ -29,15 +29,6 @@ const ACCENT: u32 = 0xff8232;
 const INK: u32 = 0xffffff;
 const MUTED: u32 = 0xc6c6c6;
 const TRANSPORT_HIDE_OFFSET: f32 = 104.0;
-
-const TITLE_GROUPS: [(Menu, &str, f32); 6] = [
-    (Menu::Media, "Media", 54.0),
-    (Menu::Playback, "Playback", 64.0),
-    (Menu::Audio, "Audio", 49.0),
-    (Menu::Video, "Video", 47.0),
-    (Menu::Subtitle, "Subtitle", 57.0),
-    (Menu::View, "View", 42.0),
-];
 
 pub(crate) fn track_menu_anchor(
     button: Stateful<Div>,
@@ -196,7 +187,8 @@ pub(crate) fn button(
         .cursor_pointer()
         .focus_visible(|style| style.border_1().border_color(rgb(INK)))
         .on_click(cx.listener(move |view, _, window, cx| {
-            if !view.now_playing || view.chrome.interactive() {
+            let fixed_back = matches!(command, Command::TogglePlaying) && view.expanded_menu_bar(window);
+            if !view.now_playing || view.chrome.interactive() || fixed_back || matches!(command, Command::MenuItem(..)) {
                 view.command(command, window, cx);
             }
         }))
@@ -263,7 +255,7 @@ fn caption_button(
         .child(system_glyph(icon, 10.0))
 }
 
-fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
+pub(super) fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
     if view.now_playing && !view.mini_player(fullscreen) && view.state.video_source().is_some() {
         if gpui_windows::uses_linear_composition(view.hwnd) {
             // The 183 s playback matte is 2.511 nits over black at 240-nit white.
@@ -277,9 +269,10 @@ fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
     }
 }
 
-fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
+fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
     let playback = view.now_playing;
-    let show_headings = view.show_menu_bar && width >= 700.0;
+    let expanded = view.expanded_menu_bar(window);
+    let opacity = if expanded { 1.0 } else { view.chrome.opacity };
     let back = if playback {
         Command::TogglePlaying
     } else {
@@ -294,11 +287,11 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
         .id("titlebar")
         .track_focus(&view.title_focus)
         .absolute()
-        .top(px(-TITLE_HEIGHT * (1.0 - view.chrome.opacity)))
+        .top(px(-TITLE_HEIGHT * (1.0 - opacity)))
         .left(px(0.0))
         .right(px(0.0))
         .h(px(TITLE_HEIGHT))
-        .opacity(view.chrome.opacity)
+        .opacity(opacity)
         .flex()
         .items_center()
         .text_size(px(12.0))
@@ -326,57 +319,17 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
                 .gap(px(8.0))
                 .pl(px(8.0))
                 .pr(px(10.0))
+                .when(playback, |identity| identity.flex_none().w(px(120.0)).whitespace_nowrap())
                 .window_control_area(WindowControlArea::Drag)
                 .child(img(view.options.assets.join("MediaPlayerAppList.png")).size(px(24.0)))
                 .child("Media Player"),
         )
         .when(playback && !window.is_fullscreen(), |bar| {
-            bar.child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff19)))
-                .when(show_headings, |bar| {
-                    bar.children(TITLE_GROUPS.into_iter().map(|(group, label, width)| {
-                        track_menu_anchor(
-                            menu_toggle(
-                                ui_button(label, label, Command::ToggleMenu(group), true, cx),
-                                view,
-                                group,
-                                cx,
-                            )
-                            .when(view.menu_anchor() == Some(group), |head| {
-                                head.bg(rgba(0xffffff18))
-                            })
-                            .w(px(width))
-                            .h(px(28.0))
-                            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    view.hover_title_menu(group, cx);
-                                }
-                            }))
-                            .child(label),
-                            view,
-                            group,
-                        )
-                    }))
-                })
-                .when(!show_headings, |bar| {
-                    bar.child(track_menu_anchor(
-                        menu_toggle(
-                            ui_button(
-                                "title-overflow",
-                                "Menus",
-                                Command::ToggleMenu(Menu::TitleOverflow),
-                                true,
-                                cx,
-                            )
-                            .w(px(34.0))
-                            .child(glyph("\u{e712}", 16.0)),
-                            view,
-                            Menu::TitleOverflow,
-                            cx,
-                        ),
-                        view,
-                        Menu::TitleOverflow,
-                    ))
-                })
+            let palette = view.palette();
+            bar.child(div().flex_none().w(px(1.0)).h(px(16.0)).mr(px(7.0))
+                .bg(if palette.high_contrast { rgb(palette.text) } else { rgba(palette.border) }))
+                .when(expanded, |bar| bar.child(menu_bar::render(view, window, cx)))
+                .when(!expanded, |bar| bar.child(menu_bar::compact_button(view, cx)))
         })
         .child(
             div()
@@ -455,11 +408,14 @@ fn slider_thumb(
     window: &Window, cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let palette = view.palette();
+    let volume_zest_hdr = index == 1 && enabled && !view.appearance.system_accent
+        && dark_linear_transport(view, palette);
     let motion = &view.thumb_motion[index];
     let (target, seconds) = if !enabled {
         (14.0, 0.167)
     } else if pressed {
-        (8.52, 0.250)
+        // The volume face retains its resting diameter across the recorded drag.
+        (if volume_zest_hdr { 10.32 } else { 8.52 }, 0.250)
     } else if motion.hovered {
         (14.0, 0.250)
     } else {
@@ -482,10 +438,19 @@ fn slider_thumb(
     } else {
         (palette.accent << 8) | if pressed { 0xcc } else if motion.hovered { 0xe6 } else { 0xff }
     };
+    let dot = div().size(px(diameter)).rounded_full().bg(rgba(fill));
+    let dot = if volume_zest_hdr && !pressed {
+        dot.id("volume-thumb-face")
+            // Recorded hovered knob at 180.60 s: 84.25 nits over its dark ring.
+            .group_hover("volume-slider", |style| style.bg(rgba((palette.accent << 8) | 0xec)))
+            .into_any_element()
+    } else {
+        dot.into_any_element()
+    };
     div().id("slider-thumb").absolute().top(px(6.0)).left(px(center - 10.0))
         .size(px(20.0)).rounded_full().bg(rgb(if palette.light { 0xffffff } else { 0x454545 }))
         .flex().items_center().justify_center()
-        .child(div().size(px(diameter)).rounded_full().bg(rgba(fill)))
+        .child(dot)
         .when(enabled, |thumb| thumb.on_hover(cx.listener(move |view, over: &bool, _, cx| {
             view.thumb_motion[index].hovered = *over;
             cx.notify();
@@ -903,14 +868,15 @@ fn transport(
         .items_center()
         .gap(px(8.0))
         .overflow_hidden()
-        .when(view.mini_player(full), |row| {
-            row.window_control_area(WindowControlArea::Drag)
-        })
         .pl(px(if view.now_playing {
             layout.title_inset as f32
         } else {
             5.0
         }))
+        .when(view.mini_player(full), |row| {
+            row.child(menu_bar::compact_button(view, cx))
+                .child(div().h_full().flex_1().window_control_area(WindowControlArea::Drag))
+        })
         .when(
             !view.now_playing && layout.shows(TransportLayout::ARTWORK) && view.state.extent != 0,
             |row| {
@@ -1969,6 +1935,15 @@ pub(crate) fn menu_rows(
                 row("Enter delay…", "", C::EnterDelay(target), enabled),
             ]
         }
+        Menu::Tools => vec![
+            row("Equalizer", "", C::Equalizer, ready && supports(Capability::Equalizer)),
+            row("Audio synchronization", "›", C::Submenu(Menu::AudioTiming),
+                DelayTarget::Audio.available(view.engine, &view.state)),
+            row("Subtitle synchronization", "›", C::Submenu(Menu::SubtitleTiming),
+                DelayTarget::Subtitle.available(view.engine, &view.state)),
+            row("Media properties", "", C::Properties, has_media),
+            row("Settings", "", C::Page(Page::Settings), true),
+        ],
         Menu::View => vec![
             row("Play queue", "", C::Page(Page::Queue), true),
             row("Now playing", "", C::ShowPlaying, has_media),
@@ -1989,6 +1964,7 @@ pub(crate) fn menu_rows(
                 !full,
             ),
             row("Playback engine", "›", C::Submenu(Menu::Engine), true),
+            row("Tools", "›", C::Submenu(Menu::Tools), true),
             row(
                 if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
                 "",
@@ -2175,9 +2151,9 @@ pub(crate) fn menu_rows(
             }
             rows
         }
-        Menu::TitleOverflow => TITLE_GROUPS
-            .into_iter()
-            .map(|(group, label, _)| row(label, "›", C::Submenu(group), true))
+        Menu::TitleOverflow => menu_bar::HEADINGS
+            .iter()
+            .map(|h| row(h.label, "›", C::Submenu(h.menu), true))
             .chain([row(
                 if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
                 "",
@@ -2224,7 +2200,7 @@ pub(crate) fn menu_rows(
                 C::Submenu(Menu::Languages),
                 ready,
             ),
-        ],
+        ].into_iter().chain((full && view.now_playing).then(|| row("Menus", "›", C::Submenu(Menu::TitleOverflow), true))).collect(),
         Menu::Advanced => vec![
             row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
             row("Title", "›", C::Submenu(Menu::DiscTitles), ready),
@@ -2287,6 +2263,7 @@ fn menu_separator(menu: Menu, command: Command) -> bool {
                 Command::Native(Action::Back10, _) | Command::Shuffle
             )
             | (Menu::Audio, Command::VolumeDelta(5))
+            | (Menu::Tools, Command::Properties | Command::Page(Page::Settings))
     )
 }
 
@@ -2361,7 +2338,10 @@ fn menu_popups(
     let anchor = view.menu_anchor().unwrap_or(menu);
     let title_menu = anchor.in_titlebar() || anchor == Menu::TitleOverflow;
     let palette = view.palette();
-    let prefers_below = title_menu
+    let material = menu_bar::Material::for_view(view, palette);
+    let expanded = view.expanded_menu_bar(window);
+    let bottom_anchor = title_menu && (window.is_fullscreen() || view.mini_player(false));
+    let prefers_below = (title_menu && !bottom_anchor)
         || matches!(
             anchor,
             Menu::Open
@@ -2386,13 +2366,15 @@ fn menu_popups(
     if menu_width == 0.0 || full_height == 0.0 {
         return Vec::new();
     }
-    let title_x = TITLE_GROUPS
-        .iter()
-        .take_while(|(group, _, _)| *group != anchor)
-        .fold(164.0_f32, |x, (_, _, width)| x + width);
+    let title_x = if expanded && anchor.in_titlebar() {
+        menu_bar::HEADINGS.iter().take_while(|h| h.menu != anchor).fold(menu_bar::FIRST_HEADING_X, |x, h| x + h.width)
+    } else {
+        MENU_INSET
+    };
     // Alt accelerators can open an individual title menu with the bar collapsed.
-    let trigger = if title_menu && !(view.show_menu_bar && width >= 700.0) {
-        menu_anchor_bounds(view, Menu::TitleOverflow, window)
+    let trigger = if title_menu && !expanded {
+        let visible_anchor = if window.is_fullscreen() { Menu::Overflow } else { Menu::TitleOverflow };
+        menu_anchor_bounds(view, visible_anchor, window)
     } else {
         menu_anchor_bounds(view, anchor, window)
     };
@@ -2408,9 +2390,9 @@ fn menu_popups(
     let mut stack: Vec<_> = view
         .menu_parents
         .iter()
-        .map(|parent| (parent.menu, Some(parent.row), parent.generation))
+        .map(|parent| (parent.menu, Some(parent.row), parent.generation, parent.opened_at))
         .collect();
-    stack.push((menu, view.menu_index, view.menu_generation));
+    stack.push((menu, view.menu_index, view.menu_generation, view.menu_opened_at));
     let right_edge = width - menu_width - MENU_INSET;
     let mut left = trigger
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
@@ -2429,7 +2411,7 @@ fn menu_popups(
     let mut used_right = left + menu_width;
     let mut previous_row_top = 0.0;
     let mut panels = Vec::with_capacity(stack.len());
-    for (depth, (group, selected, generation)) in stack.into_iter().enumerate() {
+    for (depth, (group, selected, generation, opened_at)) in stack.into_iter().enumerate() {
         let rows = menu_rows(view, group, window.is_fullscreen());
         let icon_column = group != Menu::Languages && rows.iter().any(|(_, keys, command, _)| {
             *keys == "✓" || menu_icon(*command, view.state.playing()).is_some()
@@ -2446,6 +2428,7 @@ fn menu_popups(
         let requested =
             rows.len().max(1) as f32 * row_height + divider_count as f32 * MENU_SEPARATOR + 10.0;
         let panel_height;
+        let below_anchor;
         let mut has_back_button = false;
         if depth == 0 {
             let available_above = (above - MENU_INSET).clamp(0.0, full_height);
@@ -2455,6 +2438,7 @@ fn menu_popups(
             } else {
                 requested > available_above && available_below > available_above
             };
+            below_anchor = show_below;
             let space = if show_below {
                 available_below
             } else {
@@ -2493,10 +2477,12 @@ fn menu_popups(
             has_back_button = panels.is_empty();
             panel_height =
                 (requested + if has_back_button { MENU_ROW } else { 0.0 }).min(full_height);
-            top = (top + previous_row_top).clamp(
+            let row_top = top + previous_row_top;
+            top = row_top.clamp(
                 MENU_INSET,
                 (height - MENU_INSET - panel_height).max(MENU_INSET),
             );
+            below_anchor = top + panel_height * 0.5 >= row_top + MENU_ROW * 0.5;
         }
         let scroll = view.menu_scroll(group);
         let selected_row = selected.unwrap_or(0);
@@ -2511,15 +2497,20 @@ fn menu_popups(
             + f32::from(scroll.offset().y)
             + if has_back_button { MENU_ROW } else { 0.0 })
         .clamp(0.0, (panel_height - row_height).max(0.0));
+        let menu_name = if depth > 0 {
+            let parent = &view.menu_parents[depth-1];
+            menu_rows(view,parent.menu,window.is_fullscreen()).get(parent.row).map(|r|r.0.clone())
+        } else {
+            menu_bar::heading(group).map(|i| menu_bar::HEADINGS[i].label.into())
+        };
         let panel = flyout_surface(
             div()
                 .id(("popup", depth))
                 .role(Role::Menu)
+                .when_some(menu_name, |panel,name| panel.aria_label(name))
                 .when(group == menu, |panel| panel.track_focus(&view.menu_focus))
                 .block_mouse_except_scroll()
                 .absolute()
-                .left(px(left))
-                .top(px(top))
                 .w(px(menu_width))
                 .h(px(panel_height))
                 .p(px(4.0))
@@ -2595,6 +2586,7 @@ fn menu_popups(
                                 };
                                 let description =
                                     (group == Menu::Open).then(|| open_menu_help(command));
+                                let highlighted = selected == Some(index) || view.menu_bar.hot_row == Some((group,index));
                                 div()
                                     .flex_none()
                                     .when(has_separator, |row| {
@@ -2603,11 +2595,11 @@ fn menu_popups(
                                                 .mx(px(6.0))
                                                 .my(px(3.0))
                                                 .h(px(1.0))
-                                                .bg(rgba(palette.border)),
+                                                .bg(material.divider),
                                         )
                                     })
                                     .child(
-                                        ui_button(
+                                        button(
                                             ("menu-command", index),
                                             label.clone(),
                                             Command::MenuItem(group, index, generation),
@@ -2615,6 +2607,7 @@ fn menu_popups(
                                             cx,
                                         )
                                         .role(Role::MenuItem)
+                                        .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
                                         .when(choice, |item| {
                                             item.role(Role::MenuItemRadio).aria_toggled(
                                                 if checked {
@@ -2631,16 +2624,22 @@ fn menu_popups(
                                         .gap(px(10.0))
                                         .justify_between()
                                         .when(enabled, |row| {
-                                            row.hover(move |style| style.bg(rgba(palette.hover)))
-                                                .active(move |style| {
-                                                    style.bg(rgba(palette.surface))
-                                                })
+                                            row.on_hover(cx.listener(move |app,over:&bool,_,cx| {
+                                                if !app.menu_instance(group,generation) { return }
+                                                if *over {
+                                                    app.menu_bar.hot_row=Some((group,index));
+                                                } else if app.menu_bar.hot_row==Some((group,index)) {
+                                                    app.menu_bar.hot_row=None;
+                                                }
+                                                cx.notify();
+                                            })).active(move |style| style.text_color(rgb(palette.muted)))
                                                 .focus_visible(move |style| {
                                                     style.border_color(rgb(palette.text))
                                                 })
                                         })
-                                        .when(selected == Some(index) || (group == Menu::Languages && checked && choice), |row| {
-                                            row.bg(rgba(palette.hover))
+                                        .when(highlighted
+                                            || (group == Menu::Languages && checked && choice), |row| {
+                                            row.child(menu_bar::highlight(palette,material,cx))
                                         })
                                         .when(group == Menu::Languages && checked && choice, |row| {
                                             row.child(div().absolute().left(px(0.0)).top(px(8.0))
@@ -2680,7 +2679,7 @@ fn menu_popups(
                                                 .flex_1()
                                                 .flex()
                                                 .flex_col()
-                                                .child(div().truncate().child(label))
+                                                .child(menu_bar::label_ink(div().truncate().child(label), highlighted, cx))
                                                 .when_some(description, |content, text| {
                                                     content.child(
                                                         div()
@@ -2710,7 +2709,14 @@ fn menu_popups(
                 ),
             palette,
         );
-        panels.push(fade_in(panel, ("menu-animation", generation)));
+        panels.push(menu_bar::reveal(
+            panel.bg(material.panel).border_color(material.outline),
+            Bounds::new(point(px(left), px(top)), size(px(menu_width), px(panel_height))),
+            below_anchor,
+            opened_at,
+            window,
+            cx,
+        ));
     }
     panels
 }
@@ -2743,19 +2749,38 @@ fn volume_popup(
         f32::from(bounds.top())
     });
     let top = (above - 62.0).clamp(MENU_INSET, (height - 60.0 - MENU_INSET).max(MENU_INSET));
-    let at =
-        move |x| (slider_fraction(rail, f32::from(x) - left - 61.0) * 100.0).round() as i32;
+    let zest_hdr = !view.appearance.system_accent && dark_linear_transport(view, palette);
+    // In the 96 DPI reference, the rail starts one pixel later and the knob travels
+    // 162 pixels across a 180-pixel slider between the recorded 0 and 100 positions.
+    let offset = if zest_hdr { 1.0 } else { 0.0 };
+    let inset = 10.0 - offset;
+    let travel = rail - 2.0 * inset;
+    let slider_left = left + 61.0 + offset;
+    let at = move |x| {
+        let fraction = ((f32::from(x) - slider_left - inset) / travel).clamp(0.0, 1.0);
+        (fraction * 100.0).round() as i32
+    };
     let volume = view.state.volume.clamp(0, 100);
-    let played = thumb_center(rail, volume as f32 / 100.0);
+    let played = inset + volume as f32 / 100.0 * travel;
     let muted = view.state.muted();
+    // The recorded four-pixel rail has a slightly higher blue code than the solid Zest knob.
+    // Pointer-over and pressed reveal the neutral track beneath the accent.
+    let fill = if zest_hdr {
+        if view.volume_drag { rgba((palette.accent << 8) | 0xcc) } else { rgb(0xff8236) }
+    } else {
+        rgb(palette.accent)
+    };
     let slider = div()
         .id("volume-slider")
+        .group("volume-slider")
         .role(Role::Slider)
         .aria_label("Volume")
         .aria_min_numeric_value(0.0)
         .aria_max_numeric_value(100.0)
         .aria_numeric_value(f64::from(volume))
         .relative()
+        .left(px(offset))
+        .top(px(offset))
         .w(px(rail))
         .h(px(32.0))
         .focusable()
@@ -2773,12 +2798,16 @@ fn volume_popup(
         )
         .child(
             div()
+                .id("volume-active-rail")
                 .absolute()
                 .top(px(14.0))
                 .w(px(if volume > 0 { played } else { 0.0 }))
                 .h(px(4.0))
                 .rounded_full()
-                .bg(rgb(palette.accent)),
+                .bg(fill)
+                .when(zest_hdr && !view.volume_drag, |track| {
+                    track.group_hover("volume-slider", |style| style.bg(rgba((palette.accent << 8) | 0xe6)))
+                }),
         )
         .child(slider_thumb(view, 1, played, true, view.volume_drag, window, cx))
         .on_mouse_down(
@@ -3488,8 +3517,22 @@ pub(crate) fn player(
             MouseButton::Left,
             cx.listener(|view, _, _, _| {
                 view.chrome_keyboard = false;
+                view.menu_bar.alt_pending = false;
             }),
         )
+        .on_modifiers_changed(cx.listener(|view, event: &gpui::ModifiersChangedEvent, window, cx| {
+            let mods = event.modifiers;
+            if !view.now_playing || view.entry.is_some() || view.equalizer.is_some() || view.picker_open || !window.is_window_active() {
+                view.menu_bar.alt_pending = false;
+            } else if mods.alt {
+                view.menu_bar.alt_pending = !mods.control && !mods.shift && !mods.platform;
+            } else if std::mem::take(&mut view.menu_bar.alt_pending) {
+                view.chrome_keyboard = true;
+                view.chrome_activity = true;
+                view.focus_menu_start(window,cx);
+            }
+            cx.notify();
+        }))
         .on_key_down(cx.listener(|view, event, window, cx| view.key(event, window, cx)))
         .when(view.now_playing, |root| {
             root.child(
@@ -3538,9 +3581,10 @@ pub(crate) fn player(
             },
         )
         .when(
-            layout.shows(TransportLayout::TITLE) && view.chrome.opacity > 0.0,
-            |root| root.child(titlebar(view, width, window, cx)),
+            layout.shows(TransportLayout::TITLE) && (view.chrome.opacity > 0.0 || view.expanded_menu_bar(window)),
+            |root| root.child(titlebar(view, window, cx)),
         )
+        .when(menu_bar::showing_key_tips(view, window), |root| root.child(menu_bar::key_tips(view)))
         .when(
             view.now_playing && !view.rendered_subtitle.is_empty(),
             |root| {
@@ -3575,7 +3619,7 @@ pub(crate) fn player(
             root.child(
                 div()
                     .absolute()
-                    .top(px(52.0))
+                    .top(px(if view.expanded_menu_bar(window) { TITLE_HEIGHT + 8.0 } else { 52.0 }))
                     .left(px(16.0))
                     .right(px(16.0))
                     .p(px(12.0))

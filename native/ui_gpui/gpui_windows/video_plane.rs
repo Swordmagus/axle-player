@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{BufWriter, Write},
+    sync::OnceLock,
 };
 
 use anyhow::Result;
@@ -20,7 +21,10 @@ use windows::Win32::{
             DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
         },
     },
-    System::Performance::QueryPerformanceCounter,
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        Performance::QueryPerformanceCounter,
+    },
 };
 use windows_numerics::Matrix3x2;
 
@@ -38,6 +42,9 @@ pub struct VideoPlane {
 #[path = "player_viewport.rs"]
 mod viewport;
 pub use viewport::{PictureRect, VideoViewport};
+#[path = "window_corners.rs"]
+mod window_corners;
+use window_corners::WindowCorners;
 
 pub const LIBRARY_MATTE_RGB: u32 = 0x24_2528;
 const LIGHT_LIBRARY_MATTE_RGB: u32 = 0xf6_f6f7;
@@ -54,6 +61,7 @@ enum WindowMatte {
 pub struct VideoScene {
     pub plane: Option<VideoPlane>,
     matte: WindowMatte,
+    corner_radius: f32,
 }
 
 impl VideoScene {
@@ -61,18 +69,25 @@ impl VideoScene {
         Self {
             plane,
             matte: WindowMatte::Playback,
+            corner_radius: 0.0,
         }
     }
 
     pub fn library(plane: Option<VideoPlane>, light: bool) -> Self {
         Self {
             plane,
+            corner_radius: 0.0,
             matte: if light {
                 WindowMatte::LightLibrary
             } else {
                 WindowMatte::DarkLibrary
             },
         }
+    }
+
+    pub fn with_corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = radius;
+        self
     }
 }
 
@@ -93,10 +108,71 @@ pub fn set_video_scene(hwnd: usize, scene: Option<VideoScene>) {
     });
 }
 
+type WaitForClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+
+// Older Windows releases still support the original DirectComposition path.
+fn compositor_clock() -> Option<WaitForClock> {
+    static CLOCK: OnceLock<Option<WaitForClock>> = OnceLock::new();
+    *CLOCK.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(windows::core::w!("dcomp.dll")).ok()?;
+        let address = GetProcAddress(
+            module,
+            windows::core::s!("DCompositionWaitForCompositorClock"),
+        )?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            WaitForClock,
+        >(address))
+    })
+}
+
+pub(crate) struct ResizeClockSample {
+    begin: i64,
+    end: i64,
+    timeout_ms: Option<u32>,
+    status: Option<u32>,
+}
+
+impl ResizeClockSample {
+    pub(crate) fn wait(device: &IDCompositionDevice) -> Self {
+        let begin = ResizeTrace::stamp();
+        let rate = unsafe { device.GetFrameStatistics() }
+            .ok()
+            .map(|s| s.currentCompositionRate);
+        let timeout_ms = rate.and_then(|r| {
+            if r.Numerator == 0 || r.Denominator == 0 {
+                return None;
+            }
+            // One measured interval, with an upper bound for a stalled display.
+            Some(
+                (1000 * u64::from(r.Denominator))
+                    .div_ceil(u64::from(r.Numerator))
+                    .min(50) as u32,
+            )
+        });
+        let status = timeout_ms
+            .zip(compositor_clock())
+            .map(|(timeout, wait)| unsafe { wait(0, std::ptr::null(), timeout) });
+        Self {
+            begin,
+            end: ResizeTrace::stamp(),
+            timeout_ms,
+            status,
+        }
+    }
+
+    fn csv(&self) -> String {
+        let timeout = self.timeout_ms.map(|v| v.to_string()).unwrap_or_default();
+        let status = self.status.map(|v| v.to_string()).unwrap_or_default();
+        format!("{},{},{timeout},{status}", self.begin, self.end)
+    }
+}
+
 pub(crate) struct ResizeTrace {
     log: BufWriter<File>,
     size: (u32, u32),
     remaining: u8,
+    clock: Option<ResizeClockSample>,
 }
 
 impl ResizeTrace {
@@ -105,13 +181,14 @@ impl ResizeTrace {
         let mut log = BufWriter::new(File::create(path).ok()?);
         writeln!(
             log,
-            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels"
+            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels,clock_begin_qpc,clock_end_qpc,clock_timeout_ms,clock_status"
         )
         .ok()?;
         Some(Self {
             log,
             size: (0, 0),
             remaining: 0,
+            clock: None,
         })
     }
 
@@ -119,6 +196,7 @@ impl ResizeTrace {
         if self.size != size {
             self.size = size;
             self.remaining = 8;
+            self.clock = None;
         }
         if self.remaining == 0 {
             return None;
@@ -133,6 +211,12 @@ impl ResizeTrace {
         counter
     }
 
+    pub(crate) fn set_clock(&mut self, size: (u32, u32), timing: ResizeClockSample) {
+        if self.size == size {
+            self.clock = Some(timing);
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         begin: i64,
@@ -142,15 +226,18 @@ impl ResizeTrace {
         copied: u64,
     ) {
         let (width, height) = self.size;
+        let clock = self.clock.take().map(|timing| timing.csv());
+        let clock = clock.as_deref().unwrap_or(",,,");
         let _ = writeln!(
             self.log,
-            "{width},{height},{begin},{render},{present},{commit},{copied}"
+            "{width},{height},{begin},{render},{present},{commit},{copied},{clock}"
         );
         let _ = self.log.flush();
     }
 }
 
 pub(crate) struct PlaybackLayer {
+    corners: WindowCorners,
     visual: IDCompositionVisual,
     clip: IDCompositionRectangleClip,
     matte: IDCompositionVisual,
@@ -238,6 +325,8 @@ impl PlaybackLayer {
         // The matte covers newly exposed client pixels while a resized frame
         // is being rendered, including videos with letterbox bars.
         unsafe {
+            let corners = WindowCorners::new(device, root, chrome)?;
+            let root = &corners.content;
             let matte = device.CreateVisual()?;
             let mattes = [
                 solid_matte(device, context, 0, 0.0)?,
@@ -254,6 +343,7 @@ impl PlaybackLayer {
             root.AddVisual(&matte, false, chrome)?;
             root.AddVisual(&container, true, &matte)?;
             Ok(Self {
+                corners,
                 visual,
                 clip,
                 matte,
@@ -281,6 +371,7 @@ impl PlaybackLayer {
         if scene == self.current && size == self.window_size {
             return Ok(false);
         }
+        self.corners.update(width, height, scene.corner_radius)?;
         unsafe {
             if scene.matte != self.current.matte {
                 self.matte.SetContent(&self.mattes[scene.matte as usize])?;

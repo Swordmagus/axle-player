@@ -8,12 +8,13 @@ param(
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
     [switch]$Compact,
+    [switch]$Menus,
     [switch]$Subtitled,
     [switch]$ComponentOnly,
     [string]$FrameTool
 )
 $ErrorActionPreference='Stop'
-if($Library -and $Compact){throw 'Choose only one UI workflow.'}
+if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus) -gt 1){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -24,9 +25,27 @@ public static class GpuiWindowKeys {
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW")] static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
+    public static bool ClientAnimations() {
+        if (!SystemParametersInfo(0x1042,0,out int enabled,0)) throw new InvalidOperationException("Cannot read client animation preference.");
+        return enabled != 0;
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    public static bool IsOwnedForeground(IntPtr hwnd, uint owner) {
+        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out uint actual) != 0 &&
+            actual == owner && GetForegroundWindow() == hwnd;
+    }
+    public static bool ActivateOwned(IntPtr hwnd, uint owner) {
+        if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out uint actual) == 0 ||
+            actual != owner) throw new InvalidOperationException("Player HWND ownership changed.");
+        return GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd);
+    }
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
     [DllImport("user32.dll", EntryPoint="PostMessageW")] static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr key, IntPtr data);
     public static bool Press(IntPtr hwnd, uint owner, uint key) {
         GetWindowThreadProcessId(hwnd, out uint actual);
@@ -34,6 +53,12 @@ public static class GpuiWindowKeys {
         var down = 1L | ((long)MapVirtualKey(key, 0) << 16);
         return PostMessage(hwnd, 0x100, (IntPtr)key, (IntPtr)down) &&
             PostMessage(hwnd, 0x101, (IntPtr)key, (IntPtr)(down | (3L << 30)));
+    }
+    public static bool Hover(IntPtr hwnd, uint owner, int screenX, int screenY) {
+        GetWindowThreadProcessId(hwnd, out uint actual);
+        var point = new Point { X = screenX, Y = screenY };
+        if (actual == 0 || actual != owner || !ScreenToClient(hwnd, ref point)) return false;
+        return PostMessage(hwnd, 0x200, IntPtr.Zero, (IntPtr)((point.Y << 16) | (point.X & 65535)));
     }
     public static IntPtr FindDialog(uint owner) {
         IntPtr dialog = IntPtr.Zero;
@@ -73,7 +98,7 @@ if($ComponentOnly){
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
 if($FrameTool){
-    if(!$Library){throw 'The optional UI capture requires the library workflow.'}
+    if(!$Library -and !$Menus){throw 'The optional UI capture requires the library or menu workflow.'}
     $FrameTool=(Resolve-Path -LiteralPath $FrameTool).Path
 }
 $shell=(Resolve-Path -LiteralPath $build.shell).Path
@@ -81,6 +106,14 @@ $bridge=Join-Path (Split-Path $shell) 'MediaPlayer.PlaybackBridge.dll'
 if ((Get-FileHash -LiteralPath $shell).Hash -ne $build.shellSha256 -or
     (Get-FileHash -LiteralPath $bridge).Hash -ne $build.bridgeSha256) {
     throw 'The candidate does not match its build receipt.'
+}
+if($Menus){
+    foreach($leaf in 'controls.rs','main.rs','menu_bar.rs'){
+        $inputs=@($build.inputHashes|Where-Object { $_.Path.Replace('\','/').EndsWith("/ui_gpui/src/$leaf") })
+        if($inputs.Count -ne 1 -or (Get-FileHash -LiteralPath $inputs[0].Path).Hash -ne $inputs[0].Hash){
+            throw "The linked menu source changed for $leaf."
+        }
+    }
 }
 if(Test-Path -LiteralPath $OutputDirectory){throw 'Choose a fresh output directory.'}
 $out=[IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($OutputDirectory)).FullName
@@ -135,16 +168,32 @@ function Invoke-Control([string]$Name, [System.Windows.Automation.ControlType]$T
     return $item
 }
 
-function Enable-MenuBar {
+function Assert-MenuBar {
     $button=[System.Windows.Automation.ControlType]::Button
     $menuItem=[System.Windows.Automation.ControlType]::MenuItem
-    $null=Invoke-Control 'Menus' $button
-    foreach($heading in 'Media','Playback','Audio','Video','Subtitle','View'){
-        $null=Wait-For { Find-Control $heading -Enabled -Type $menuItem } "the $heading group in Menus"
+    $bar=Wait-For { Find-Control 'Playback menu bar' -Type ([System.Windows.Automation.ControlType]::MenuBar) } 'the default playback menu bar'
+    $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$menuItem)
+    $items=$bar.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    $names=@('Media','Playback','Audio','Video','Subtitle','View')
+    if($items.Count -ne $names.Count){throw "The playback menu bar exposes $($items.Count) items."}
+    $back=(Find-Control 'Back' -Type $button).Current.BoundingRectangle
+    $scale=[GpuiWindowKeys]::GetDpiForWindow($handle)/96.0
+    $frame=$root.Current.BoundingRectangle
+    $lefts=@(176,230,298,350,403,466); $widths=@(54,68,52,53,63,44)
+    $last=$bar.Current.BoundingRectangle.Left
+    for($i=0;$i -lt $items.Count;$i++){
+        $c=$items[$i].Current
+        $r=$c.BoundingRectangle
+        if($c.Name -ne $names[$i] -or !$c.IsEnabled -or $r.Left -lt $last-1 -or
+            [Math]::Abs(($r.Left-$frame.Left)/$scale-$lefts[$i]) -gt 1.5 -or
+            [Math]::Abs($r.Width/$scale-$widths[$i]) -gt 1.5 -or
+            [Math]::Abs(($r.Top+$r.Height/2)-($back.Top+$back.Height/2)) -gt $scale -or
+            $r.Bottom -gt $frame.Top+33*$scale -or !$bar.Current.BoundingRectangle.Contains($r)){
+            throw "Invalid heading or bounds at menu index $i."
+        }
+        $last=$r.Right
     }
-    $null=Invoke-Control 'Show menu bar' $menuItem
-    $null=Wait-For { Find-Control 'View' -Enabled -Type $button } 'the optional expanded menu bar'
-    $proof.checks.Add('Menus exposes all six groups and Show menu bar restores the headings')
+    $proof.checks.Add('Six accessible menus share the 32-DIP row with Back at the source positions')
 }
 
 function Read-Position {
@@ -160,6 +209,119 @@ function Set-Client([int]$Width,[int]$Height) {
 
 function Send-OwnedKey([uint32]$Code) {
     if(![GpuiWindowKeys]::Press($handle,$player.Id,$Code)){throw 'Could not send a key to the owned player.'}
+}
+
+function Test-Menus {
+    $button=[System.Windows.Automation.ControlType]::Button
+    $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+    $scale=[GpuiWindowKeys]::GetDpiForWindow($handle)/96.0
+    $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+    $null=Wait-For { Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } 'video readiness' 19000
+    Send-OwnedKey 0x24
+    $root=Wait-AccessiblePlayer 'More options'
+    Set-Client ([int](920*$scale)) ([int](560*$scale))
+    $windowBounds=$root.Current.BoundingRectangle
+    if(![GpuiWindowKeys]::Hover($handle,$player.Id,[int]($windowBounds.X+$windowBounds.Width/2),[int]($windowBounds.Y+$windowBounds.Height/2))){throw 'Owned picture hover failed.'}
+    $null=Wait-For { !(Find-Control 'Playback position') } 'the playing transport to finish hiding' 14000
+    Assert-MenuBar
+    $proof.checks.Add('Wide playback menu stays visible when the transport is fully hidden')
+    Send-OwnedKey 0x24
+    $null=Invoke-Control 'Pause' $button
+    $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} 'paused transport for clean menu frames'
+    function Focused([string]$Name) {
+        if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+            throw 'The owned player lost foreground during the keyboard focus check.'
+        }
+        $element=Find-Control $Name -Enabled -Type $menuItem
+        $element -and $element.Current.HasKeyboardFocus
+    }
+    function Hover-Heading([string]$Name) {
+        $r=(Find-Control $Name -Type $menuItem).Current.BoundingRectangle
+        if(![GpuiWindowKeys]::Hover($handle,$player.Id,[int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2))){throw "Owned hover failed for $Name."}
+    }
+    # AccessKit reports keyboard focus only while its host has focus. Acquire
+    # the exact HWND before F10, then query properties under its UIA root.
+    $proof.menuForegroundBefore=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)
+    if(!$proof.menuForegroundBefore){
+        $null=[GpuiWindowKeys]::ActivateOwned($handle,$player.Id)
+        if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+            try {$root.SetFocus()} catch [System.InvalidOperationException] {}
+        }
+        $null=Wait-For { [GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id) } 'owned HWND foreground for the keyboard focus check' 2000
+    }
+    Send-OwnedKey 0x79 # F10
+    $null=Wait-For { Focused 'Media' } 'F10 focuses the first menu heading'
+    $tipNames=@('M','P','A','V','S','W'); $tipWidths=@(19,15,16,16,15,20)
+    $names=@('Media','Playback','Audio','Video','Subtitle','View')
+    $frame=$root.Current.BoundingRectangle
+    $proof.menuKeyTips=@(for($i=0;$i -lt $tipNames.Count;$i++){
+        $tip=Wait-For { Find-Control "Access key $($tipNames[$i])" -Type ([System.Windows.Automation.ControlType]::ToolTip) } "key tip $($tipNames[$i])"
+        $r=$tip.Current.BoundingRectangle
+        $label=(Find-Control $names[$i] -Type $menuItem).Current.BoundingRectangle
+        if([Math]::Abs(($r.Left+$r.Width/2)-($label.Left+$label.Width/2)) -gt 1.5*$scale -or
+           [Math]::Abs(($r.Top-$frame.Top)/$scale-32) -gt 1.5 -or
+           [Math]::Abs($r.Width/$scale-$tipWidths[$i]) -gt 1.5 -or [Math]::Abs($r.Height/$scale-24) -gt 1.5){
+            throw "Incorrect key tip bounds for $($tipNames[$i])."
+        }
+        [ordered]@{letter=$tipNames[$i];clientXYWH=@([int]($r.X-$frame.X),[int]($r.Y-$frame.Y),[int]$r.Width,[int]$r.Height)}
+    })
+    $proof.checks.Add('Six keyboard key tips are centered below their title menus')
+    Send-OwnedKey 0x25 # Left wraps
+    $null=Wait-For { Focused 'View' } 'Left wraps to View'
+    Mark-LibraryCapture 'view-baseline'
+    Send-OwnedKey 0x27
+    $null=Wait-For { Focused 'Media' } 'Right wraps to Media'
+    $proof.checks.Add('F10 and left/right wrap within the menu bar')
+    if($FrameTool){Start-Sleep -Milliseconds 120}
+    Mark-LibraryCapture 'view-open'
+    Send-OwnedKey 0x57 # W mnemonic in the active menu bar
+    $null=Wait-For {Find-Control 'Tools' -Type $menuItem} 'Tools under the View menu'
+    $null=Wait-For {!(Find-Control 'Access key W' -Type ([System.Windows.Automation.ControlType]::ToolTip))} 'key tips to close when View opens'
+    Wait-LibraryCapture
+    if($FrameTool){
+        $popup=(Find-Control 'View' -Type ([System.Windows.Automation.ControlType]::Menu)).Current.BoundingRectangle
+        $frame=$root.Current.BoundingRectangle
+        $proof.viewPopup=@([int]($popup.Left-$frame.Left),[int]($popup.Top-$frame.Top),[int]$popup.Width,[int]$popup.Height)
+        $proof.menuClient=@([int]$frame.Width,[int]$frame.Height)
+        $proof.menuDpiScale=$scale
+        $proof.clientAnimations=[GpuiWindowKeys]::ClientAnimations()
+        Mark-LibraryCapture 'view-settled'
+    }
+    Hover-Heading 'Audio'
+    $null=Wait-For {Find-Control 'Increase volume' -Type $menuItem} 'hover switching from View to Audio'
+    Hover-Heading 'Playback'
+    $null=Wait-For {Find-Control 'Go to time…' -Type $menuItem} 'hover switching from Audio to Playback'
+    Send-OwnedKey 0x24 # Home selects the first enabled Playback command
+    Send-OwnedKey 0x27 # Right from a leaf opens the adjacent Audio menu
+    $null=Wait-For {Find-Control 'Audio track' -Type $menuItem} 'keyboard switching to Audio'
+    Send-OwnedKey 0x27 # Right opens its highlighted Audio track submenu
+    $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch 'menu Some(AudioTracks)' -Quiet} 'Audio track submenu'
+    Send-OwnedKey 0x25
+    $null=Wait-For {Find-Control 'Increase volume' -Type $menuItem} 'Left returns to Audio'
+    Send-OwnedKey 0x1b
+    $null=Wait-For {!(Find-Control 'Increase volume' -Type $menuItem)} 'Escape dismisses the popup'
+    $proof.checks.Add('Hover switches headings and keyboard traversal enters and exits a real submenu')
+    $null=Invoke-Control 'View' $menuItem
+    $null=Invoke-Control 'Tools' $menuItem
+    $null=Invoke-Control 'Settings' $menuItem
+    $engineLabel=if($backend -eq 'vlc'){'VLC'}else{'MPC (LAV + MPC Video Renderer)'}
+    $null=Wait-For {Find-Control $engineLabel -Enabled} 'the current engine on the Settings page'
+    $null=Invoke-Control 'Now playing' $button
+    Assert-MenuBar
+    $proof.checks.Add('View > Tools opens the working Settings page and playback can be reopened')
+    Set-Client ([int](390*$scale)) ([int](300*$scale))
+    $null=Wait-For {Find-Control 'Menus' -Enabled -Type $button} 'collapsed headings in the minimum window'
+    $null=Invoke-Control 'Menus' $button
+    foreach($name in 'Media','Playback','Audio','Video','Subtitle','View'){
+        $null=Wait-For {Find-Control $name -Type $menuItem} "the compact $name group"
+    }
+    $null=Invoke-Control 'View' $menuItem
+    $null=Invoke-Control 'Tools' $menuItem
+    $item=Wait-For {Find-Control 'Media properties' -Type $menuItem} 'compact Tools panel'
+    if(!$root.Current.BoundingRectangle.Contains($item.Current.BoundingRectangle)){throw 'The nested Tools panel is clipped.'}
+    Send-OwnedKey 0x1b
+    Send-OwnedKey 0x1b
+    $proof.checks.Add('The minimum-width menu exposes six groups and keeps nested commands in bounds')
 }
 
 function Mark-LibraryCapture([string]$Label) {
@@ -242,7 +404,7 @@ function Test-Compact {
         $null=Wait-For {
             (Find-Control 'Play' -Enabled -Type $button) -and
                 !(Find-Control 'Playback position') -and !(Find-Control 'More options') -and
-                !(Find-Control 'Menus') -and !(Find-Control 'View')
+                (Find-Control 'Menus' -Enabled -Type $button) -and !(Find-Control 'Playback menu bar')
         } 'paused Mini player without the full transport'
     }
     $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
@@ -254,8 +416,8 @@ function Test-Compact {
     Set-Client ([int](920*$scale)) ([int](560*$scale))
     Wait-Size 920 560
     $original=Record-Bounds 'original'
-    Enable-MenuBar
-    $null=Invoke-Control 'View' $button
+    Assert-MenuBar
+    $null=Invoke-Control 'View' $menuItem
     $null=Invoke-Control 'Mini player' $menuItem
     Wait-Mini
     $mini=Record-Bounds 'mini'
@@ -276,14 +438,14 @@ function Test-Compact {
     if(!$mini.Equals($returned)){throw 'F11 changed the Mini player size or position.'}
     Send-OwnedKey 0x1b
     Wait-Size 920 560
-    Check-Inside 'View' $button
+    Check-Inside 'View' $menuItem
     Check-Inside 'Playback position'
     Check-Inside 'Play' $button
     $restored=Record-Bounds 'restored'
     if(!$original.Equals($restored)){throw 'Leaving Mini changed the original size or position.'}
     $proof.checks.Add('F11 and Escape restore both window rectangles exactly')
 
-    $null=Invoke-Control 'View' $button
+    $null=Invoke-Control 'View' $menuItem
     $null=Invoke-Control 'Mini player' $menuItem
     Wait-Mini
     $null=Invoke-Control 'Exit mini player' $button
@@ -572,7 +734,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($Compact){Test-Compact}
+        if($Menus){Test-Menus}
+        elseif($Compact){Test-Compact}
         elseif($Library){Test-Library}
         else {
         $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
@@ -584,7 +747,7 @@ $results=@(foreach($backend in $Engine) {
         $null=Invoke-Control 'Pause'
         $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
         $proof.checks.Add('Pause reflects the backend state')
-        Enable-MenuBar
+        Assert-MenuBar
 
         $null=Invoke-Control 'Languages and subtitles'
         $null=Wait-For { Find-Control 'Choose subtitle file' -Enabled } 'the subtitle file choice'
@@ -790,11 +953,12 @@ $results=@(foreach($backend in $Engine) {
     $proof
     if($null -eq $proof.exit){break}
 })
-$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;
+$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;
     shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
+    frameToolSha256=$(if($FrameTool){(Get-FileHash -LiteralPath $FrameTool).Hash});
     fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
 $report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

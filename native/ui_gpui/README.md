@@ -18,7 +18,7 @@ Run **Test-UI.ps1** with the release build receipt, a local video fixture longer
 
 ## Trying the player
 
-- During playback, open **Menus** for the six command groups. **Show menu bar** keeps the headings visible in a wide window. The existing Alt shortcuts also open their groups.
+- Wide playback windows show **Media**, **Playback**, **Audio**, **Video**, **Subtitle** and **View** beside the player name. Open **View → Tools** for the tools commands. In a narrow window, Mini or fullscreen, open **Menus**. Alt shows key tips. F10 focuses the menu bar, Left and Right move between headings, Down enters a menu, and Escape returns focus. The direct shortcuts are Alt+M, P, A, V, S and W respectively.
 - Double-click the shell for Home. Open files with Ctrl+O or drop local media into the window. The first item plays and the remaining files form the queue. The executable accepts multiple positional paths or repeated `--open` options. Use `--` before paths beginning with a hyphen. Open a DVD folder by itself with `--dvd`.
 - Use **Languages and subtitles** in playback or **More options** to choose tracks and subtitle files. Drop one SRT, SSA, ASS or VTT file to attach it to a ready engine that accepts external subtitles. Text styles apply to GPUI's native MPC text cues. Bitmap images and engine-rendered captions keep their own appearance.
 - Use the playlist's **More options**, right-click or Shift+F10 for Play, Add to play queue and Add files. Search clears a selection when it becomes hidden. Saving or extending a queue preserves repeated items.

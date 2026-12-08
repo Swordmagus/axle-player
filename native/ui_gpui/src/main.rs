@@ -4,6 +4,7 @@ mod appearance;
 mod browser;
 mod controls;
 mod library_ui;
+mod menu_bar;
 mod playback;
 mod search;
 
@@ -259,6 +260,7 @@ enum Menu {
     Audio,
     Video,
     Subtitle,
+    Tools,
     View,
     Open,
     Overflow,
@@ -289,10 +291,7 @@ enum Menu {
 
 impl Menu {
     fn in_titlebar(self) -> bool {
-        matches!(
-            self,
-            Self::Media | Self::Playback | Self::Audio | Self::Video | Self::Subtitle | Self::View
-        )
+        menu_bar::heading(self).is_some()
     }
 }
 
@@ -301,6 +300,7 @@ struct MenuParent {
     menu: Menu,
     row: usize,
     generation: u64,
+    opened_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -516,9 +516,11 @@ struct MediaApp {
     transport_focus: FocusHandle,
     menu: Option<Menu>,
     show_menu_bar: bool,
+    menu_bar: menu_bar::BarState,
     menu_parents: Vec<MenuParent>,
     menu_index: Option<usize>,
     menu_generation: u64,
+    menu_opened_at: Instant,
     menu_session: u64,
     menu_focus: FocusHandle,
     menu_return_focus: Option<FocusHandle>,
@@ -643,10 +645,12 @@ impl MediaApp {
             title_focus: cx.focus_handle(),
             transport_focus: cx.focus_handle(),
             menu: None,
-            show_menu_bar: false,
+            show_menu_bar: true,
+            menu_bar: menu_bar::BarState::new(cx),
             menu_parents: Vec::new(),
             menu_index: None,
             menu_generation: 0,
+            menu_opened_at: Instant::now(),
             menu_session: 0,
             menu_focus: cx.focus_handle(),
             menu_return_focus: None,
@@ -1443,8 +1447,10 @@ impl MediaApp {
 
     fn prepare_menu(&mut self, menu: Menu) {
         self.menu = Some(menu);
+        self.menu_bar.hot_row = None;
         self.menu_index = None;
         self.menu_generation = self.menu_generation.wrapping_add(1);
+        self.menu_opened_at = Instant::now();
         self.menu_session = self.state.generation;
         self.menu_scrolls.borrow_mut().remove(&menu);
         self.options.record(&format!("menu {:?}", self.menu));
@@ -1538,8 +1544,10 @@ impl MediaApp {
             let Some(ancestor) = self.menu_parents.iter().position(|item| item.menu == menu) else {
                 return;
             };
+            let opened_at = self.menu_parents[ancestor].opened_at;
             self.menu_parents.truncate(ancestor);
             self.prepare_menu(menu);
+            self.menu_opened_at = opened_at;
         }
         self.menu_index = Some(index);
         self.command(action, window, cx);
@@ -1547,6 +1555,7 @@ impl MediaApp {
 
     fn dismiss_menu(&mut self) {
         self.menu = None;
+        self.menu_bar.hot_row = None;
         self.menu_parents.clear();
         self.menu_index = None;
         self.menu_scrolls.borrow_mut().clear();
@@ -1561,6 +1570,7 @@ impl MediaApp {
         if let Some(parent) = self.menu_parents.pop() {
             let scroll = self.menu_scroll(parent.menu);
             self.prepare_menu(parent.menu);
+            self.menu_opened_at = parent.opened_at;
             self.menu_scrolls
                 .borrow_mut()
                 .insert(parent.menu, scroll.clone());
@@ -1655,6 +1665,7 @@ impl MediaApp {
                         menu: parent,
                         row: self.menu_index.unwrap_or(0),
                         generation: self.menu_generation,
+                        opened_at: self.menu_opened_at,
                     });
                 }
                 self.prepare_menu(menu);
@@ -2119,6 +2130,9 @@ impl MediaApp {
             .menu_index
             .and_then(|selected| active.iter().position(|i| *i == selected));
         match key {
+            "left" if self.menu_parents.is_empty() && menu.in_titlebar() => {
+                self.switch_heading(menu, false, window, cx);
+            }
             "escape" | "left" => {
                 self.back_menu();
                 self.sync_menu_focus(window, cx);
@@ -2140,7 +2154,22 @@ impl MediaApp {
                     let action = rows[row].2;
                     if key != "right" || matches!(action, Command::Submenu(_)) {
                         self.activate_menu_item(menu, row, window, cx);
+                        if matches!(action, Command::Submenu(_)) {
+                            self.select_menu_edge(false, window);
+                        }
+                    } else if self.menu_parents.is_empty() {
+                        self.switch_heading(menu, true, window, cx);
                     }
+                }
+            }
+            _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric()
+                && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
+                // Search from the next enabled item and wrap, like a native menu.
+                let next = active.iter().cycle().skip(index.map_or(0, |i| i + 1))
+                    .take(active.len()).find(|&&i| rows[i].0.get(..1).is_some_and(|c| c.eq_ignore_ascii_case(key)));
+                if let Some(&i) = next {
+                    self.menu_index = Some(i);
+                    self.menu_scroll(menu).scroll_to_item(i);
                 }
             }
             _ => return false,
@@ -2240,6 +2269,7 @@ impl MediaApp {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        self.menu_bar.alt_pending = false;
         self.chrome_keyboard = true;
         self.chrome_activity = true;
         if self.entry_key(event, window, cx) {
@@ -2255,28 +2285,29 @@ impl MediaApp {
             cx.stop_propagation();
             return;
         }
+        if self.now_playing && self.entry.is_none() && key == "f10" && !event.is_held
+            && !event.keystroke.modifiers.shift
+        {
+            self.focus_menu_start(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.entry.is_none()
             && self.now_playing
             && event.keystroke.modifiers.alt
-            && !window.is_fullscreen()
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.platform
         {
-            let menu = match key {
-                "m" => Some(Menu::Media),
-                "p" => Some(Menu::Playback),
-                "a" => Some(Menu::Audio),
-                "v" => Some(Menu::Video),
-                "s" => Some(Menu::Subtitle),
-                "w" => Some(Menu::View),
-                "r" => Some(Menu::TitleOverflow),
-                _ => None,
-            };
+            let menu = menu_bar::shortcut(key).or_else(|| (key == "r").then_some(Menu::TitleOverflow));
             if let Some(menu) = menu {
-                self.command(Command::ToggleMenu(menu), window, cx);
+                if !event.is_held {
+                    self.open_keyboard_heading(menu, window, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
         }
-        if self.menu_key(event, window, cx) {
+        if self.heading_key(event, window, cx) || self.menu_key(event, window, cx) {
             return;
         }
         if key == "tab" {
@@ -2498,14 +2529,17 @@ impl MediaApp {
                     viewport,
                 }
             });
-        set_video_scene(
-            self.hwnd,
-            Some(if self.now_playing {
-                VideoScene::playback(plane)
-            } else {
-                VideoScene::library(plane, self.palette().light)
-            }),
-        );
+        let scene = if self.now_playing {
+            VideoScene::playback(plane)
+        } else {
+            VideoScene::library(plane, self.palette().light)
+        };
+        let radius = if window.is_fullscreen() || window.is_maximized() {
+            0.0
+        } else {
+            24.0 * window.scale_factor()
+        };
+        set_video_scene(self.hwnd, Some(scene.with_corner_radius(radius)));
     }
 }
 

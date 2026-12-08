@@ -9,7 +9,8 @@ param(
     [string]$ControllerSource,
     [ValidateSet('Debug','Release')][string]$Configuration='Release',
     [string]$LlvmMinGw='C:/Langs/C++/LLVM-MinGW/bin',
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$SkipComponentPackage
 )
 
 $ErrorActionPreference='Stop'
@@ -53,7 +54,7 @@ if (Test-Path -LiteralPath $patch) {
     }
 }
 Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/video_plane.rs" -Destination "$zed/crates/gpui_windows/src/video_plane.rs"
-foreach ($file in 'display_color.rs','display_color.cpp') {
+foreach ($file in 'display_color.rs','display_color.cpp','window_corners.rs') {
     Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/$file" -Destination "$zed/crates/gpui_windows/src/$file"
 }
 Copy-Item -LiteralPath "$PSScriptRoot/../playback_client/src/viewport.rs" -Destination "$zed/crates/gpui_windows/src/player_viewport.rs"
@@ -110,7 +111,8 @@ $sourceFiles=$inputs+$nativeInputs+$rustInputs+@(
     "$PSScriptRoot/bridge.h","$PSScriptRoot/Compile-GpuiShader.cpp",
     "$PSScriptRoot/Build.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
     "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs",
-    "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp")
+    "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp",
+    "$PSScriptRoot/gpui_windows/window_corners.rs")
 $inputHashes=@(Get-FileHash -LiteralPath $sourceFiles | Select-Object Path,Hash)
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
@@ -177,7 +179,9 @@ $imports=@(& $readobj --coff-imports $shell | ForEach-Object {
 if ($LASTEXITCODE -or !$imports -or $imports -match '(?i)(microsoft\.ui\.|windowsappruntime)') {
     throw 'The executable import check failed'
 }
-$componentPackage = & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components')
+$componentPackage = if (!$SkipComponentPackage) {
+    & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components')
+}
 foreach ($record in $inputHashes) {
     if ((Get-FileHash -LiteralPath $record.Path).Hash -ne $record.Hash) {
         throw "Source changed during the build. Rebuild from a fixed revision of $($record.Path)"
