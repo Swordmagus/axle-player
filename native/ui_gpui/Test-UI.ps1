@@ -1079,6 +1079,17 @@ function Test-TransportFlyouts {
     Close-TransportMenu
     $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} 'still-paused transport'
     $proof.checks.Add("Restored [$savedName], closed every flyout and preserved paused playback")
+
+    # The ordinary cleanup below posts Close to the primary window and requires
+    # a natural exit. Exercise it while a second HWND is painting the same view.
+    $null=Invoke-Control 'More options' -Type $button
+    $null=Wait-For {Find-Control 'Properties' -Enabled -Type $menuItem} 'More before owner close'
+    $popup=Wait-For {
+        $owned=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
+        if($owned.Count -eq 1){$owned[0]}
+    } 'one visible owned popup before owner close'
+    $proof.closeWithMenuWindow=Read-OwnedWindow $popup
+    $proof.checks.Add('More was open in its own window when closing the player')
 }
 
 function Test-Menus {

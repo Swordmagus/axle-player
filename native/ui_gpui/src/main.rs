@@ -619,8 +619,13 @@ impl MediaApp {
         });
         cx.spawn_in(window, async move |view, cx| {
             loop {
-                let delay = view.update_in(cx, |view, window, cx| view.tick(window, cx));
-                let Ok(delay) = delay else { break };
+                // A native menu also renders this entity. Poll through the
+                // original player window even after the menu has been closed.
+                let delay = {
+                    let Some(player) = view.upgrade() else { break };
+                    cx.update(|window, cx| player.update(cx, |view, cx| view.tick(window, cx)))
+                        .unwrap_or(Duration::from_millis(33))
+                };
                 cx.background_executor().timer(delay).await;
             }
         })
@@ -1188,7 +1193,7 @@ impl MediaApp {
                     })
                     .await;
             }
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update(cx, |view, cx| {
                 if request != view.open_request {
                     return;
                 }
@@ -1268,7 +1273,7 @@ impl MediaApp {
         let generation = self.state.generation;
         cx.spawn_in(window, async move |view, cx| {
             if let Ok(Ok(Some(path))) = path.await {
-                let _ = view.update_in(cx, |view, _, cx| {
+                let _ = view.update(cx, |view, cx| {
                     if generation == view.state.generation {
                         view.file_command(Action::Snapshot, &path, cx);
                     }
@@ -1305,7 +1310,7 @@ impl MediaApp {
                 })
                 .await;
             if let Err(error) = result {
-                let _ = view.update_in(cx, |view, _, cx| {
+                let _ = view.update(cx, |view, cx| {
                     view.error = Some(format!("Could not save the playlist. {error}").into());
                     cx.notify();
                 });
