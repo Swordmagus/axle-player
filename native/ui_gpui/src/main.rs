@@ -442,6 +442,7 @@ enum Command {
     SelectAllVisible,
     ClearSelection,
     PlayLibrary(bool),
+    LibraryProperties,
     QueueSelection(bool),
     AddSelectionToPlaylist(PlaylistRow),
     ClearQueue,
@@ -463,6 +464,34 @@ enum Command {
     Close,
 }
 
+#[derive(Default)]
+struct ThumbnailRequests {
+    visible: Vec<PathBuf>,
+    active: Vec<(u64, PathBuf)>,
+    epoch: u64,
+    deferred: bool,
+}
+
+impl ThumbnailRequests {
+    const MAX_VISIBLE: usize = 96;
+    const MAX_CACHED: usize = 128;
+
+    fn next<'a, V>(&'a self, cache: &HashMap<PathBuf, V>) -> Option<&'a PathBuf> {
+        if self.active.len() >= 2 {
+            return None;
+        }
+        self.visible.iter().find(|path| {
+            !cache.contains_key(*path) && !self.active.iter().any(|(_, active)| active == *path)
+        })
+    }
+
+    fn complete(&mut self, epoch: u64, path: &Path) -> bool {
+        self.active
+            .retain(|(generation, active)| *generation != epoch || active != path);
+        self.epoch == epoch && self.visible.iter().any(|wanted| wanted == path)
+    }
+}
+
 struct MediaApp {
     options: Arc<Options>,
     player: Option<Player>,
@@ -479,7 +508,7 @@ struct MediaApp {
     page_animation: u64,
     navigation_origin: Option<(Page, Instant)>,
     thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
-    active_thumbnails: usize,
+    thumbnail_requests: ThumbnailRequests,
     queue: PlayQueue,
     end_of_item: EndOfItem,
     focus: FocusHandle,
@@ -607,7 +636,7 @@ impl MediaApp {
             page_animation: 0,
             navigation_origin: None,
             thumbnails: HashMap::new(),
-            active_thumbnails: 0,
+            thumbnail_requests: ThumbnailRequests::default(),
             queue: PlayQueue::new(queue),
             end_of_item: EndOfItem::default(),
             focus,
@@ -673,7 +702,6 @@ impl MediaApp {
                 view.open(paths, cx);
             }
         }
-        view.queue_thumbnails(cx);
         view
     }
 
@@ -923,50 +951,75 @@ impl MediaApp {
         self.appearance.palette(self.now_playing)
     }
 
+    // Called after the browser publishes a new scan. In-flight Windows thumbnail
+    // calls cannot be interrupted, so retain their slots until they finish.
     fn queue_thumbnails(&mut self, cx: &mut Context<Self>) {
-        while self.active_thumbnails < 2 {
-            let Some(path) = self
-                .recent
-                .iter()
-                .take(30)
-                .chain(
-                    self.browser
-                        .data
-                        .videos
-                        .iter()
-                        .take(64)
-                        .map(|item| &item.path),
-                )
-                .chain(
-                    self.browser
-                        .data
-                        .music
-                        .iter()
-                        .take(32)
-                        .map(|item| &item.path),
-                )
-                .find(|item| !self.thumbnails.contains_key(*item))
-                .cloned()
-            else {
+        self.thumbnail_requests.epoch = self.thumbnail_requests.epoch.wrapping_add(1);
+        self.thumbnail_requests.visible.clear();
+        for image in self.thumbnails.drain().filter_map(|(_, image)| image) {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn request_thumbnails(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.closing || self.now_playing {
+            return;
+        }
+        let requests = &mut self.thumbnail_requests;
+        requests.visible = paths;
+        requests.visible.truncate(ThumbnailRequests::MAX_VISIBLE);
+        if requests.deferred || requests.next(&self.thumbnails).is_none() {
+            return;
+        }
+        requests.deferred = true;
+        let weak = cx.weak_entity();
+        // uniform_list may first measure an offscreen row. Start work after
+        // painting, once the actual visible range has replaced that request.
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.thumbnail_requests.deferred = false;
+                view.load_visible_thumbnails(cx);
+            });
+        });
+    }
+
+    fn load_visible_thumbnails(&mut self, cx: &mut Context<Self>) {
+        while !self.closing && !self.now_playing {
+            let Some(path) = self.thumbnail_requests.next(&self.thumbnails).cloned() else {
                 break;
             };
-            self.thumbnails.insert(path.clone(), None);
-            self.active_thumbnails += 1;
+            let epoch = self.thumbnail_requests.epoch;
+            self.thumbnail_requests.active.push((epoch, path.clone()));
             cx.spawn(async move |view, cx| {
-                let input = path.clone();
-                let image = cx
+                let (path, image) = cx
                     .background_executor()
-                    .spawn(async move { playback::thumbnail(&input) })
+                    .spawn(async move {
+                        let image = playback::thumbnail(&path);
+                        (path, image)
+                    })
                     .await;
                 let _ = view.update(cx, |view, cx| {
-                    view.active_thumbnails -= 1;
-                    if let Some(entry) = view.thumbnails.get_mut(&path) {
-                        *entry = image;
-                        cx.notify();
+                    let wanted = view.thumbnail_requests.complete(epoch, &path);
+                    if wanted && !view.closing && !view.now_playing {
+                        if view.thumbnails.len() >= ThumbnailRequests::MAX_CACHED {
+                            let old = view
+                                .thumbnails
+                                .keys()
+                                .find(|key| !view.thumbnail_requests.visible.contains(key))
+                                .cloned();
+                            if let Some(old) = old
+                                && let Some(Some(image)) = view.thumbnails.remove(&old)
+                            {
+                                cx.drop_image(image, None);
+                            }
+                        }
+                        let ready = image.is_some();
+                        view.thumbnails.insert(path, image);
+                        if ready {
+                            cx.notify();
+                        }
                     }
-                    if !view.closing {
-                        view.queue_thumbnails(cx);
-                    }
+                    view.load_visible_thumbnails(cx);
                 });
             })
             .detach();
@@ -999,24 +1052,6 @@ impl MediaApp {
                 self.recent.insert(0, path.clone());
                 self.recent.truncate(30);
             }
-            self.thumbnails.retain(|path, _| {
-                self.recent.contains(path)
-                    || self
-                        .browser
-                        .data
-                        .videos
-                        .iter()
-                        .take(64)
-                        .any(|item| &item.path == path)
-                    || self
-                        .browser
-                        .data
-                        .music
-                        .iter()
-                        .take(32)
-                        .any(|item| &item.path == path)
-            });
-            self.queue_thumbnails(cx);
             self.current = Some(path);
             self.rendered_subtitle = "".into();
             self.bitmap_subtitle = None;
@@ -1808,6 +1843,7 @@ impl MediaApp {
             }
             Command::SelectAllVisible => self.select_all_visible(),
             Command::ClearSelection => self.browser.selected.clear(),
+            Command::LibraryProperties => library_ui::show_properties(self, window, cx),
             Command::PlayLibrary(only_selected) => {
                 let items = self.library_selection(only_selected);
                 if !items.is_empty() {
@@ -2481,6 +2517,24 @@ impl Render for MediaApp {
         let layout = self.transport_layout(window);
         self.update_chrome(window, &layout, cx);
         self.publish_picture(window, &layout);
+        // Gallery and queue rows publish their actual visible requests during
+        // prepaint. Other pages, playback and empty searches retire old demand.
+        self.thumbnail_requests.visible.clear();
+        if !self.now_playing && self.page == Page::Home && !self.recent.is_empty() {
+            let paths = self
+                .recent
+                .iter()
+                .filter(|path| {
+                    self.library_query.is_empty()
+                        || media_title(path)
+                            .to_lowercase()
+                            .contains(&self.library_query)
+                })
+                .take(30)
+                .cloned()
+                .collect();
+            self.request_thumbnails(paths, cx);
+        }
         controls::player(self, &layout, width, height, window, cx)
     }
 }
@@ -2504,5 +2558,45 @@ fn media_extension(path: &Path) -> Option<bool> {
             Some(false)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_request_tests {
+    use super::*;
+
+    #[test]
+    fn scrolled_rows_replace_pending_requests_and_reject_old_completions() {
+        let old = PathBuf::from("old");
+        let new = PathBuf::from("new");
+        let mut requests = ThumbnailRequests::default();
+        let mut cache = HashMap::new();
+        cache.insert(PathBuf::from("known-missing"), None::<()>);
+        requests.visible = vec![old.clone(), PathBuf::from("known-missing")];
+        assert_eq!(requests.next(&cache), Some(&old));
+        requests.active.push((0, old.clone()));
+        assert_eq!(requests.next(&cache), None);
+        requests.visible = vec![new.clone()];
+        assert_eq!(requests.next(&cache), Some(&new));
+        requests.active.push((0, new.clone()));
+        assert_eq!(requests.next(&cache), None);
+        assert!(!requests.complete(0, &old));
+        assert!(requests.complete(0, &new));
+        assert!(requests.active.is_empty());
+    }
+
+    #[test]
+    fn rescan_blocks_duplicate_calls_and_rejects_results_for_the_same_path() {
+        let path = PathBuf::from("same.mp4");
+        let cache = HashMap::<PathBuf, ()>::new();
+        let mut requests = ThumbnailRequests {
+            visible: vec![path.clone(), path.clone()],
+            active: vec![(0, path.clone())],
+            epoch: 1,
+            ..Default::default()
+        };
+        assert_eq!(requests.next(&cache), None);
+        assert!(!requests.complete(0, &path));
+        assert_eq!(requests.next(&cache), Some(&path));
     }
 }
