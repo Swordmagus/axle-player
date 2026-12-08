@@ -57,6 +57,19 @@ enum WindowMatte {
     Playback,
     DarkLibrary,
     LightLibrary,
+    Transparent,
+}
+
+impl WindowMatte {
+    fn apply(self, visual: &IDCompositionVisual, mattes: &[IDCompositionSurface; 3]) -> Result<()> {
+        unsafe {
+            match self {
+                Self::Transparent => visual.SetContent(None)?,
+                _ => visual.SetContent(&mattes[self as usize])?,
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -67,6 +80,10 @@ pub struct VideoScene {
 }
 
 impl VideoScene {
+    pub fn transparent_popup() -> Self {
+        Self { matte: WindowMatte::Transparent, ..Default::default() }
+    }
+
     pub fn playback(plane: Option<VideoPlane>) -> Self {
         Self {
             plane,
@@ -438,10 +455,7 @@ impl PlaybackLayer {
             solid_matte(device, context, LIBRARY_MATTE_RGB, white)?,
             solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB, white)?,
         ];
-        unsafe {
-            self.matte
-                .SetContent(&mattes[self.current.matte as usize])?;
-        }
+        self.current.matte.apply(&self.matte, &mattes)?;
         self.mattes = mattes;
         Ok(())
     }
@@ -504,7 +518,7 @@ impl PlaybackLayer {
         self.corners.update(width, height, scene.corner_radius)?;
         unsafe {
             if scene.matte != self.current.matte {
-                self.matte.SetContent(&self.mattes[scene.matte as usize])?;
+                scene.matte.apply(&self.matte, &self.mattes)?;
             }
             if scene.plane.map(|p| (p.handle, p.generation))
                 != self.current.plane.map(|p| (p.handle, p.generation))

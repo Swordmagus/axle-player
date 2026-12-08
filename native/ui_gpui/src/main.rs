@@ -3,6 +3,7 @@
 mod appearance;
 mod browser;
 mod controls;
+mod dialogs;
 mod library_ui;
 mod menu_bar;
 mod playback;
@@ -27,7 +28,7 @@ use appearance::{Appearance, CaptionStyle, Palette, Theme};
 use browser::{Browser, LibraryCard, PlaylistAction, PlaylistRow, SettingsSection};
 use gpui::{
     Application, Bounds, Context, FocusHandle, KeyDownEvent, PathPromptOptions, Pixels,
-    PromptLevel, Render, RenderImage, ScrollHandle, SharedString, TitlebarOptions, Window,
+    Render, RenderImage, ScrollHandle, SharedString, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 use gpui_windows::{VideoPlane, VideoScene, VideoViewport, WindowsPlatform, set_video_scene};
@@ -408,6 +409,7 @@ enum Command {
     SubtitleFile,
     SaveSnapshot,
     Properties,
+    CloseProperties,
     PlayPause,
     Native(Action, f64),
     VolumeDelta(i32),
@@ -549,6 +551,8 @@ struct MediaApp {
     entry_focus: FocusHandle,
     equalizer: Option<EqualizerPanel>,
     equalizer_focus: FocusHandle,
+    properties: Option<dialogs::Properties>,
+    properties_focus: FocusHandle,
     confirmed_equalizer: Option<(u64, EqualizerConfig)>,
     library_query: String,
     search_edit: search::SearchEdit,
@@ -681,6 +685,8 @@ impl MediaApp {
             entry_focus: cx.focus_handle(),
             equalizer: None,
             equalizer_focus: cx.focus_handle(),
+            properties: None,
+            properties_focus: cx.focus_handle().tab_stop(true),
             confirmed_equalizer: None,
             library_query: String::new(),
             search_edit: search::SearchEdit::default(),
@@ -1373,7 +1379,7 @@ impl MediaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.picker_open || self.entry.is_some() || self.equalizer.is_some() {
+        if self.closing || self.picker_open || self.entry.is_some() || self.equalizer.is_some() || self.properties.is_some() {
             return;
         }
         let files = paths.paths();
@@ -1646,6 +1652,9 @@ impl MediaApp {
         if self.closing {
             return;
         }
+        if self.properties.is_some() && !matches!(command, Command::CloseProperties) {
+            return;
+        }
         self.chrome_activity = true;
         if let Command::MenuItem(menu, index, generation) = command {
             if self.menu_instance(menu, generation) {
@@ -1753,23 +1762,15 @@ impl MediaApp {
             Command::SaveSnapshot => self.save_snapshot(window, cx),
             Command::Properties => {
                 if let Some(path) = &self.current {
-                    let details = format!(
-                        "{}\nDuration {}\n{} × {}",
-                        path.display(),
-                        controls::clock(self.state.duration),
-                        self.state.extent >> 16,
-                        self.state.extent & 0xffff
-                    );
-                    let dismissed = window.prompt(
-                        PromptLevel::Info,
-                        "Media properties",
-                        Some(&details),
-                        &["OK"],
-                        cx,
-                    );
-                    cx.spawn(async move |_, _| { let _ = dismissed.await; }).detach();
+                    let mut fields = vec![("Location", path.display().to_string()),
+                        ("Duration", controls::clock(self.state.duration))];
+                    if self.state.extent != 0 {
+                        fields.push(("Resolution", format!("{} × {}", self.state.extent >> 16, self.state.extent & 0xffff)));
+                    }
+                    self.show_properties("Media properties", fields, window, cx);
                 }
             }
+            Command::CloseProperties => self.close_properties(window, cx),
             Command::VolumeDelta(delta) => self.set_volume(self.state.volume + delta, cx),
             Command::PlayPause if self.current.is_none() => {
                 self.select_adjacent(Step::Next, cx);
@@ -2311,6 +2312,15 @@ impl MediaApp {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.properties.is_some() {
+            match key {
+                "enter" | "escape" | "space" if !event.is_held => self.close_properties(window, cx),
+                "tab" => window.focus(&self.properties_focus, cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.menu_bar.alt_pending = false;
         self.chrome_keyboard = true;
         self.chrome_activity = true;
@@ -2496,6 +2506,7 @@ impl MediaApp {
                 || self.transport_focus.contains_focused(window, cx));
         let protect = now < self.chrome_protected_until
             || self.menu.is_some()
+            || self.properties.is_some()
             || self.entry.is_some()
             || self.equalizer.is_some()
             || self.picker_open

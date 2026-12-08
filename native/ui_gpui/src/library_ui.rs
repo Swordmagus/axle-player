@@ -694,7 +694,7 @@ fn gallery_tile(
 }
 
 pub(crate) fn show_properties(
-    view: &MediaApp,
+    view: &mut MediaApp,
     window: &mut gpui::Window,
     cx: &mut Context<MediaApp>,
 ) {
@@ -716,29 +716,19 @@ pub(crate) fn show_properties(
     let Some(path) = view.browser.card_path(view.page, card) else {
         return;
     };
-    let mut detail = path.display().to_string();
+    let mut fields = vec![("Location", path.display().to_string())];
     match card {
         LibraryCard::Folder(index) => {
             let count = view.browser.data.video_folders[index].count;
-            detail.push_str(&format!(
-                "\n{count} {}",
-                if count == 1 { "item" } else { "items" }
-            ));
+            fields.push(("Items", count.to_string()));
         }
         LibraryCard::Media(_) => {
             if let Some(Some(ms)) = view.browser.durations.get(path) {
-                detail.push_str(&format!("\nDuration {}", duration_caption(*ms)));
+                fields.push(("Duration", duration_caption(*ms)));
             }
         }
     }
-    let dismissed = window.prompt(
-        gpui::PromptLevel::Info,
-        "Properties",
-        Some(&detail),
-        &["OK"],
-        cx,
-    );
-    cx.spawn(async move |_, _| { let _ = dismissed.await; }).detach();
+    view.show_properties("Properties", fields, window, cx);
 }
 
 fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {

@@ -431,6 +431,7 @@ struct Pane {
     view: WeakEntity<MediaApp>,
     spec: Panel,
     ready: bool,
+    backdrop: bool,
     extent: gpui::Size<gpui::Pixels>,
     reported_viewport: Option<gpui::Size<gpui::Pixels>>,
 }
@@ -446,6 +447,7 @@ impl Render for Pane {
         };
         let spec = self.spec;
         let extent = self.extent;
+        let backdrop = self.backdrop;
         let viewport = window.viewport_size();
         let report = self.reported_viewport.replace(viewport) != Some(viewport);
         owner.update(cx, |view, cx| {
@@ -470,7 +472,7 @@ impl Render for Pane {
                 .font_family("Segoe UI")
                 .text_color(gpui::rgb(palette.text))
                 .child(crate::controls::paint_flyout_panel(
-                    view, &spec, rect, window, cx,
+                    view, &spec, rect, backdrop, window, cx,
                 ))
                 .into_any_element()
         })
@@ -566,6 +568,19 @@ fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
     }
     rect.place(pane, true)
 }
+
+fn enable_menu_backdrop(pane: isize) -> bool {
+    use windows::UI::ViewManagement::UISettings;
+    if !UISettings::new().and_then(|settings| settings.AdvancedEffectsEnabled()).unwrap_or(false) {
+        return false;
+    }
+    // Windows 11 supplies the blur behind the popup from the live desktop.
+    // Older compositors reject this attribute and use the opaque panel brush.
+    unsafe {
+        let _ = DwmSetWindowAttribute(pane, 20, &1, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        DwmSetWindowAttribute(pane, 38, &3, 4) >= 0 // DWMSBT_TRANSIENTWINDOW
+    }
+}
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, data: *const u32, len: u32) -> i32;
@@ -597,6 +612,7 @@ impl Windows {
     }
     fn truncate(&mut self, count: usize, cx: &mut App) {
         for pane in self.panes.drain(count..).rev() {
+            gpui_windows::set_video_scene(pane.hwnd as usize, None);
             unsafe {
                 ShowWindow(pane.hwnd, 0);
             }
@@ -813,6 +829,7 @@ impl MediaApp {
                         view: app,
                         spec,
                         ready: false,
+                        backdrop: false,
                         extent,
                         reported_viewport: None,
                     })
@@ -822,6 +839,15 @@ impl MediaApp {
                         let id = hwnd(popup)?;
                         if !attach_popup(id, self.hwnd as isize, rect) {
                             return None;
+                        }
+                        let palette = self.palette();
+                        pane.backdrop = !palette.light && !palette.high_contrast &&
+                            gpui_windows::uses_linear_composition(self.hwnd) && enable_menu_backdrop(id);
+                        if pane.backdrop {
+                            gpui_windows::set_video_scene(id as usize, Some(gpui_windows::VideoScene::transparent_popup()));
+                        }
+                        if self.options.trace.is_some() {
+                            self.options.record(&format!("transport-backdrop {id:x} acrylic {}", pane.backdrop));
                         }
                         // Placement sends WM_SIZE while the popup root is being
                         // updated. Synchronize its GPUI viewport after Win32 returns.

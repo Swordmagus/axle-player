@@ -2180,7 +2180,8 @@ pub(super) fn menu_separator(menu: Menu, command: Command) -> bool {
     )
 }
 
-fn fade_in(panel: Stateful<Div>, id: impl Into<ElementId>) -> AnyElement {
+fn fade_in(panel: Stateful<Div>, id: impl Into<ElementId>, cx: &Context<MediaApp>) -> AnyElement {
+    if cx.reduce_motion() { return panel.into_any_element(); }
     panel
         .with_animation(
             id,
@@ -2249,6 +2250,7 @@ fn menu_popups(
         return vec![fade_in(
             volume_popup(view, layout, width, height, window, cx),
             ("volume-animation", view.menu_generation),
+            cx,
         )];
     }
     let anchor = view.menu_anchor().unwrap_or(menu);
@@ -2416,13 +2418,13 @@ fn menu_popups(
         let rect = Bounds::new(point(px(left), px(top)), size(px(menu_width), px(panel_height)));
         let spec = crate::transport_flyout::Panel { group, depth, generation, selected, opened_at,
             below: below_anchor, back: has_back_button, full: window.is_fullscreen() };
-        panels.push(paint_flyout_panel(view, &spec, rect, window, cx));
+        panels.push(paint_flyout_panel(view, &spec, rect, false, window, cx));
     }
     panels
 }
 
 pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout::Panel,
-    rect: Bounds<gpui::Pixels>, window: &Window, cx: &Context<MediaApp>) -> AnyElement {
+    rect: Bounds<gpui::Pixels>, backdrop: bool, window: &Window, cx: &Context<MediaApp>) -> AnyElement {
     let group = spec.group;
     let transport = view.menu_anchor().is_some_and(crate::transport_flyout::is_root);
     let depth = spec.depth;
@@ -2432,6 +2434,8 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
     let menu = view.menu.unwrap_or(group);
     let palette = view.palette();
     let material = menu_bar::Material::for_view(view, palette);
+    let dark_transport = transport && dark_linear_transport(view, palette);
+    let panel_brush = if backdrop && dark_transport { rgba(0x2b2b2baf) } else { material.panel };
     let rows = menu_rows(view, group, spec.full);
     let icon_for = |command| match (group, command) {
         // Media Player icon font bindings from the original native More flyout.
@@ -2495,7 +2499,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .when(matches!(group, Menu::AudioTracks|Menu::SubtitleTracks), |list| {
-                        list.on_scroll_wheel(cx.listener(move |view,_,_,_| view.track_menu_navigated(group)))
+                        list.on_scroll(cx.listener(move |view,_,_,_| view.track_menu_navigated(group)))
                     })
                     .flex()
                     .flex_col()
@@ -2560,6 +2564,9 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                         cx,
                                     )
                                     .role(Role::MenuItem)
+                                    .when(!enabled && dark_transport, |item| {
+                                        item.opacity(1.0).text_color(rgb(0x7b7b7b))
+                                    })
                                     .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
                                     .when(choice, |item| {
                                         item.role(Role::MenuItemRadio).aria_toggled(
@@ -2663,7 +2670,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
             ),
         palette,
     );
-    menu_bar::reveal(panel.bg(material.panel).border_color(material.outline), rect, spec.below,
+    menu_bar::reveal(panel.bg(panel_brush).border_color(material.outline), rect, spec.below,
         spec.opened_at, window, cx)
 }
 
@@ -2883,30 +2890,10 @@ fn entry_dialog(
         .char_indices()
         .nth(12)
         .map_or(tail.len(), |(offset, _)| offset);
-    div()
-        .id("entry-modal")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x00000066))
-        .block_mouse_except_scroll()
+    crate::dialogs::layer("entry-modal")
         .child(
-            div()
-                .id("entry-dialog")
-                .role(Role::Dialog)
-                .aria_label(title)
-                .w(px(410.0))
-                .max_w_full()
-                .max_h(px((height - 24.0).max(0.0)))
+            crate::dialogs::surface("entry-dialog", title, 410.0, height, palette)
                 .overflow_y_scroll()
-                .m(px(12.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgba(palette.border))
-                .bg(rgb(palette.popup))
-                .shadow_lg()
                 .p(px(if height < 400.0 { 12.0 } else { 24.0 }))
                 .flex()
                 .flex_col()
@@ -2940,7 +2927,7 @@ fn entry_dialog(
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
-                                .when(entry.selected, |line| line.bg(rgba(0xff823355)))
+                                .when(entry.selected, |line| line.bg(rgba((palette.accent << 8) | 0x55)))
                                 .child(head[start..].to_owned())
                                 .when(!entry.selected, |line| {
                                     line.child(div().w(px(1.0)).h(px(16.0)).bg(rgb(palette.text)))
@@ -2993,6 +2980,7 @@ fn equalizer_slider(
     value: i32,
     limit: i32,
     editable: bool,
+    palette: Palette,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let preamp = lane == 0;
@@ -3014,17 +3002,17 @@ fn equalizer_slider(
     let move_gain = gain.clone();
     let finish = finish_equalizer_drag(lane, gain.clone(), cx);
     let finish_outside = finish_equalizer_drag(lane, gain.clone(), cx);
-    let rail = || div().absolute().rounded_full().bg(rgb(0x969696));
+    let rail = || div().absolute().rounded_full().bg(rgb(palette.muted));
     let knob = || {
         div()
             .absolute()
             .size(px(16.0))
             .rounded_full()
-            .bg(rgb(0x444444))
+            .bg(rgb(palette.chrome))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(9.0)).rounded_full().bg(rgb(ACCENT)))
+            .child(div().size(px(9.0)).rounded_full().bg(rgb(palette.accent)))
     };
     div()
         .id(("eq-band", lane))
@@ -3069,7 +3057,7 @@ fn equalizer_slider(
                         .left_0()
                         .right_0()
                         .h(px(1.0))
-                        .bg(rgba(0xffffff18))
+                        .bg(rgba(palette.hover))
                 }))
                 .child(
                     rail()
@@ -3087,7 +3075,7 @@ fn equalizer_slider(
                 .focusable()
                 .tab_stop(true)
                 .cursor_pointer()
-                .focus_visible(|style| style.bg(rgba(0xffffff18)))
+                .focus_visible(|style| style.bg(rgba(palette.hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
@@ -3156,6 +3144,7 @@ fn equalizer_dialog(
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let enabled = editor.settings.enabled != 0;
+    let palette = view.palette();
     let editable = !editor.pending;
     let flat = editor.settings.preamp == 0 && editor.settings.bands.iter().all(|gain| *gain == 0);
     let limit = editor.band_limit();
@@ -3172,7 +3161,7 @@ fn equalizer_dialog(
                     + (EQ_PLOT_HEIGHT - 2.0 * EQ_THUMB_INSET) * tick as f32
                         / 4.0))
                 .text_size(px(10.0))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette.muted))
                 .child(format!("{db:+} dB"))
         }));
     let chart = div()
@@ -3203,6 +3192,7 @@ fn equalizer_dialog(
                                     editor.settings.bands[index],
                                     limit,
                                     editable,
+                                    palette,
                                     cx,
                                 ))
                                 .child(div().text_size(px(11.0)).whitespace_nowrap().child(label))
@@ -3237,15 +3227,15 @@ fn equalizer_dialog(
                     .h(px(20.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(if enabled { rgb(ACCENT) } else { rgb(0x9b9b9b) })
-                    .when(enabled, |track| track.bg(rgb(ACCENT)).justify_end())
+                    .border_color(if enabled { rgb(palette.accent) } else { rgb(palette.muted) })
+                    .when(enabled, |track| track.bg(rgb(palette.accent)).justify_end())
                     .flex()
                     .items_center()
                     .px(px(3.0))
                     .child(div().size(px(12.0)).rounded_full().bg(if enabled {
-                        rgb(0x242424)
+                        rgb(palette.accent_ink)
                     } else {
-                        rgb(MUTED)
+                        rgb(palette.muted)
                     })),
             ),
         );
@@ -3262,14 +3252,14 @@ fn equalizer_dialog(
                 .gap(px(2.0))
                 .child(
                     ui_button("eq-preset", "Preset", Command::EqPreset, editable, cx)
-                        .bg(rgb(0x363636))
+                        .bg(rgba(palette.surface))
                         .px(px(9.0))
                         .justify_between()
                         .child(if flat { "Flat" } else { "Custom" })
                         .child("⌄"),
                 )
                 .when(editor.preset_open, |menu| {
-                    menu.bg(rgb(0x303030))
+                    menu.bg(rgb(palette.popup))
                         .rounded(px(4.0))
                         .child(
                             ui_button("eq-flat", "Flat", Command::EqReset, editable, cx)
@@ -3296,9 +3286,9 @@ fn equalizer_dialog(
             .size(px(18.0))
             .rounded(px(3.0))
             .border_1()
-            .border_color(rgb(0x999999))
+            .border_color(rgb(palette.muted))
             .when(editor.linked, |check| {
-                check.bg(rgb(ACCENT)).text_color(rgb(0x242424)).child("✓")
+                check.bg(rgb(palette.accent)).text_color(rgb(palette.accent_ink)).child("✓")
             })
             .flex()
             .items_center()
@@ -3309,7 +3299,7 @@ fn equalizer_dialog(
         .flex()
         .flex_col()
         .rounded(px(5.0))
-        .bg(rgb(0x343434))
+        .bg(rgba(palette.surface))
         .child(
             ui_button("eq-advanced", "Advanced", Command::EqAdvanced, editable, cx)
                 .justify_between()
@@ -3335,37 +3325,16 @@ fn equalizer_dialog(
                         editor.settings.preamp,
                         20,
                         editable,
+                        palette,
                         cx,
                     )),
             )
         });
-    div()
-        .id("equalizer-modal")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x00000066))
-        .block_mouse_except_scroll()
+    crate::dialogs::layer("equalizer-modal")
         .child(
-            div()
-                .id("equalizer-dialog")
-                .role(Role::Dialog)
-                .aria_label("Equalizer")
+            crate::dialogs::surface("equalizer-dialog", "Equalizer", 580.0, height, palette)
                 .tab_group()
                 .track_focus(&view.equalizer_focus)
-                .w(px(580.0))
-                .max_w_full()
-                .max_h(px((height - 24.0).max(0.0)))
-                .m(px(12.0))
-                .flex()
-                .flex_col()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgba(0xffffff24))
-                .bg(rgb(0x282828))
-                .shadow_lg()
                 .child(
                     div()
                         .id("equalizer-body")
@@ -3385,7 +3354,7 @@ fn equalizer_dialog(
                         .when(editor.error, |body| {
                             body.child(
                                 div()
-                                    .text_color(rgb(0xffa99b))
+                                    .text_color(rgb(if palette.high_contrast { palette.text } else if palette.light { 0x99230c } else { 0xffa99b }))
                                     .child("Couldn’t apply the equalizer."),
                             )
                         }),
@@ -3399,12 +3368,12 @@ fn equalizer_dialog(
                         .px(px(24.0))
                         .py(px(12.0))
                         .border_t_1()
-                        .border_color(rgba(0xffffff1a))
+                        .border_color(rgba(palette.border))
                         .child(
                             ui_button("eq-apply", "Apply", Command::EqApply, editable, cx)
                                 .w(px(92.0))
-                                .bg(rgb(ACCENT))
-                                .text_color(rgb(0x181411))
+                                .bg(rgb(palette.accent))
+                                .text_color(rgb(palette.accent_ink))
                                 .child(if editor.pending {
                                     "Applying…"
                                 } else {
@@ -3414,7 +3383,7 @@ fn equalizer_dialog(
                         .child(
                             ui_button("eq-cancel", "Cancel", Command::EqClose, editable, cx)
                                 .w(px(92.0))
-                                .bg(rgb(0x343434))
+                                .bg(rgba(palette.surface))
                                 .child("Cancel"),
                         ),
                 ),
@@ -3468,7 +3437,7 @@ pub(crate) fn player(
         )
         .on_modifiers_changed(cx.listener(|view, event: &gpui::ModifiersChangedEvent, window, cx| {
             let mods = event.modifiers;
-            if !view.now_playing || view.entry.is_some() || view.equalizer.is_some() || view.picker_open || !window.is_window_active() {
+            if !view.now_playing || view.entry.is_some() || view.equalizer.is_some() || view.properties.is_some() || view.picker_open || !window.is_window_active() {
                 view.menu_bar.alt_pending = false;
             } else if mods.alt {
                 view.menu_bar.alt_pending = !mods.control && !mods.shift && !mods.platform;
@@ -3599,12 +3568,17 @@ pub(crate) fn player(
             root.child(fade_in(
                 entry_dialog(view, entry, height, cx),
                 ("entry-animation", entry.generation),
+                cx,
             ))
         })
         .when_some(view.equalizer.as_ref(), |root, equalizer| {
             root.child(fade_in(
                 equalizer_dialog(view, equalizer, height, cx),
                 "equalizer-animation",
+                cx,
             ))
+        })
+        .when_some(view.properties.as_ref(), |root, info| {
+            root.child(fade_in(crate::dialogs::properties(view, info, height, cx), "properties-animation", cx))
         })
 }

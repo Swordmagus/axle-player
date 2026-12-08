@@ -10,12 +10,16 @@ param(
     [switch]$Compact,
     [switch]$Menus,
     [switch]$Flyouts,
+    [switch]$Properties,
     [switch]$Subtitled,
     [switch]$ComponentOnly,
-    [string]$FrameTool
+    [string]$FrameTool,
+    [string]$DialogSampler,
+    [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
-if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts) -gt 1){throw 'Choose only one UI workflow.'}
+if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
+if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties) -gt 1){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -333,6 +337,32 @@ function Set-Client([int]$Width,[int]$Height) {
 
 function Send-OwnedKey([uint32]$Code) {
     if(![GpuiWindowKeys]::Press($handle,$player.Id,$Code)){throw 'Could not send a key to the owned player.'}
+}
+
+function Test-Properties([string]$Title,[string]$Location,[switch]$Escape) {
+    $ok=Wait-For {Find-Control 'OK' -Type ([System.Windows.Automation.ControlType]::Button) -Enabled} 'the themed Properties confirmation'
+    $box=$ok.Current.BoundingRectangle
+    if(!$root.Current.BoundingRectangle.Contains($box) -or $box.IsEmpty -or
+       [GpuiWindowKeys]::FindDialog($handle,$player.Id) -ne [IntPtr]::Zero){throw 'Properties escaped the themed player surface.'}
+    if($DialogSampler){
+        Start-Sleep -Milliseconds 230
+        $client=[GpuiWindowKeys]::ClientBox($handle)
+        $caption=([System.Diagnostics.Process]::GetProcessById($player.Id)).MainWindowTitle
+        $sample=Join-Path $folder 'properties.json';$image=Join-Path $folder 'properties.png'
+        & $DialogSampler sample $player.Id $handle.ToInt64() $build.shell $caption ($client[2]-$client[0]) ($client[3]-$client[1]) $sample $image | Out-Null
+        if($LASTEXITCODE -or !(Test-Path -LiteralPath $image)){throw 'Properties capture failed.'}
+        $proof.propertiesImageSha256=(Get-FileHash -LiteralPath $image).Hash
+    }
+    $dialog=Wait-For {Find-Control $Title} 'the themed Properties title'
+    $proof.propertiesFields=@($dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)|ForEach-Object {$_.Current.Name})
+    $null=Wait-For {Find-Control $Location} 'the original path exposed by Properties'
+    $null=Wait-For {Find-Control 'Location'} 'the themed Location field'
+    Send-OwnedKey 0x09
+    $null=Wait-For {(Find-Control 'OK' -Type ([System.Windows.Automation.ControlType]::Button)).Current.HasKeyboardFocus} 'keyboard focus inside Properties'
+    if($Escape){Send-OwnedKey 0x1b}else{$null=Invoke-Control 'OK' -Type ([System.Windows.Automation.ControlType]::Button)}
+    $null=Wait-For {!(Find-Control 'OK' -Type ([System.Windows.Automation.ControlType]::Button))} 'Properties dismissal'
+    $proof.checks.Add("The themed $Title dialog shows the original path, holds keyboard focus and dismisses inside the player")
 }
 
 function Test-TransportFlyouts {
@@ -923,6 +953,8 @@ function Test-Library {
     } 'the cleared selection'
     $null=Invoke-Control 'Select Alpha'
     $null=Wait-For { Test-Selected 'Select Alpha' $true } 'the selected Alpha checkbox'
+    $null=Invoke-Control 'Properties'
+    Test-Properties 'Properties' "$video\Alpha.mp4" -Escape
     $null=Invoke-Control 'Play next'
     $null=Wait-For { Test-ProfileRecord "Q`t$video\Alpha.mp4" } 'queue write'
     $null=Invoke-Control 'Select Zulu'
@@ -1100,6 +1132,10 @@ $results=@(foreach($backend in $Engine) {
         $secondVideo=[IO.Directory]::CreateDirectory((Join-Path $folder 'Videos B')).FullName
         $userdata=[IO.Directory]::CreateDirectory((Join-Path $profile 'userdata')).FullName
         $libraryFile=Join-Path $userdata 'library.txt'
+        if($LibraryTheme){
+            $themeValue=if($LibraryTheme -eq 'Light'){'1'}else{'0'}
+            [IO.File]::WriteAllText((Join-Path $userdata 'theme.txt'),$themeValue)
+        }
         foreach($leaf in 'Alpha.mp4','Zulu.mp4'){Copy-Item -LiteralPath $Fixture -Destination (Join-Path $video $leaf)}
         Copy-Item -LiteralPath $Fixture -Destination (Join-Path $secondVideo 'Bravo.mp4')
         @("D`t$video","D`t$secondVideo","R`t$Fixture","H`t1")|Set-Content -LiteralPath $libraryFile -Encoding utf8
@@ -1132,6 +1168,16 @@ $results=@(foreach($backend in $Engine) {
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
         if($Flyouts){Test-TransportFlyouts}
+        elseif($Properties){
+            $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+            $null=Wait-For { if(Test-Path -LiteralPath $trace){Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet} } 'the playback picture' 19000
+            Send-OwnedKey 0x24
+            $root=Wait-AccessiblePlayer 'More options'
+            $null=Invoke-Control 'Pause'
+            $null=Invoke-Control 'More options'
+            $null=Invoke-Control 'Properties' -Type ([System.Windows.Automation.ControlType]::MenuItem)
+            Test-Properties 'Media properties' $Fixture
+        }
         elseif($Menus){Test-Menus}
         elseif($Compact){Test-Compact}
         elseif($Library){Test-Library}
@@ -1220,25 +1266,7 @@ $results=@(foreach($backend in $Engine) {
         $proof.transportEqualizerEnabled=$equalizer.Current.IsEnabled
         if($backend -eq 'vlc' -and !$proof.transportEqualizerEnabled){throw 'VLC did not expose its working equalizer.'}
         $null=Invoke-Control 'Properties' -Type $menuItem
-        $info=Wait-For {
-            $hwnd=[GpuiWindowKeys]::FindDialog($handle,$player.Id)
-            if($hwnd -ne [IntPtr]::Zero){$hwnd}
-        } 'the owned media properties dialog'
-        $proof.propertiesDialog=Read-OwnedWindow $info
-        $dialogTree=[System.Windows.Automation.AutomationElement]::FromHandle($info)
-        $mediaCaption=[System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::NameProperty,'Media properties')
-        $null=Wait-For { $dialogTree.FindFirst([System.Windows.Automation.TreeScope]::Subtree,$mediaCaption) } 'media properties dialog content'
-        $confirm=[System.Windows.Automation.AndCondition]::new(
-            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$button),
-            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'OK'))
-        $ok=Wait-For {
-            $control=$dialogTree.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$confirm)
-            if($control -and $control.Current.ProcessId -eq $player.Id -and $control.Current.IsEnabled){$control}
-        } 'the actual OK button in the owned properties dialog'
-        $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $null=Wait-For { [GpuiWindowKeys]::FindDialog($handle,$player.Id) -eq [IntPtr]::Zero } 'the dismissed properties dialog'
-        $proof.checks.Add('More options opens the verified media properties dialog')
+        Test-Properties 'Media properties' $Fixture
 
         foreach($menu in @(
             @('Media','Open file(s)…'),
