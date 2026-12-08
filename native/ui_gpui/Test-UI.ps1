@@ -7,11 +7,14 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$LibraryMenus,
     [switch]$LibraryCheckbox,
     [ValidateSet('Physical','OwnedMessages')][string]$CheckboxInput='Physical',
     [switch]$Compact,
     [switch]$Menus,
+    [switch]$TitleMotion,
     [switch]$Flyouts,
+    [ValidateSet('Physical','UIA')][string]$FlyoutInput='Physical',
     [switch]$Properties,
     [ValidateSet('Volume','Submenus')][string]$PointerCheck,
     [switch]$PostedPointer,
@@ -22,13 +25,21 @@ param(
     [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
+if($TitleMotion -and (!$Menus -or !$FrameTool)){throw '-TitleMotion requires -Menus and its window-only -FrameTool.'}
 if($PostedPointer -and $PointerCheck -ne 'Submenus'){throw '-PostedPointer applies to the Submenus pointer check.'}
+if(!$Flyouts -and $FlyoutInput -ne 'Physical'){throw '-FlyoutInput applies only to -Flyouts.'}
 if(!$LibraryCheckbox -and $CheckboxInput -ne 'Physical'){throw '-CheckboxInput applies only to -LibraryCheckbox.'}
 if($LibraryCheckbox){
     $Library=$true
     if(!$DialogSampler){throw '-LibraryCheckbox requires the owned FP16 window sampler in -DialogSampler.'}
     $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
     Add-Type -AssemblyName System.Drawing.Common
+}
+if($LibraryMenus){
+    if($LibraryCheckbox){throw 'Choose one of -LibraryMenus or -LibraryCheckbox.'}
+    if(!$DialogSampler -or !$LibraryTheme){throw '-LibraryMenus requires -DialogSampler and -LibraryTheme Dark|Light.'}
+    $Library=$true
+    $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
 }
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
 if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties+[int][bool]$PointerCheck) -gt 1){throw 'Choose only one UI workflow.'}
@@ -285,6 +296,7 @@ public static class GpuiWindowKeys {
 }
 '@
 $build=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
+if($LibraryMenus -and (Get-FileHash -LiteralPath $build.worker).Hash -ne $build.workerSha256){throw 'Worker does not match the build receipt.'}
 if($ComponentOnly){
     $Engine=@('mpc-native')
     $build.shell=$build.componentPackage.shell
@@ -794,6 +806,8 @@ function Test-TransportFlyouts {
     $proof.flyouts=[Collections.Generic.List[object]]::new()
     $proof.snapshots=[Collections.Generic.List[object]]::new()
     $proof.confirmedSelections=[Collections.Generic.List[object]]::new()
+    $proof.flyoutInput=$FlyoutInput
+    $proof.branchInputs=[Collections.Generic.List[object]]::new()
     $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet} 'video readiness' 19000
     Send-OwnedKey 0x24
     $root=Wait-AccessiblePlayer 'More options'
@@ -860,7 +874,18 @@ function Test-TransportFlyouts {
             $proc=[Diagnostics.Process]::Start($start)
             try{
                 $image=Wait-For {
-                    if($proc.HasExited -and $proc.ExitCode){throw "WGC sampler exited $($proc.ExitCode)."}
+                    if($proc.HasExited -and $proc.ExitCode){
+                        $detail=Join-Path $temp 'wgc-frames/error.txt'
+                        $message=if(Test-Path -LiteralPath $detail){[IO.File]::ReadAllText($detail).Trim()}
+                        $current=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
+                        $visible=$current -contains $paneHandle
+                        $proof.captureFailure=[ordered]@{state=$state;depth=$depth;expectedHwnd=$paneHandle.ToInt64();
+                            playerPid=$player.Id;visibleOwned=$visible;ownedHwnd=@($current|ForEach-Object {$_.ToInt64()});
+                            expectedClient=$box;actualClient=if($visible){[GpuiWindowKeys]::ClientBox($paneHandle)};
+                            foregroundOwned=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id);
+                            exitCode=$proc.ExitCode;samplerError=$message}
+                        throw "WGC sampler exited $($proc.ExitCode) for $state depth $depth (visible owned HWND=$visible): $message"
+                    }
                     $files=@(Get-ChildItem -LiteralPath (Join-Path $temp 'wgc-frames') -File -Filter 'f*.bgra' -ErrorAction SilentlyContinue|
                          Where-Object {$_.Length -eq [int64]$w*$h*4}|Sort-Object Name)
                     if($files.Count){return $files[0]}
@@ -891,7 +916,7 @@ function Test-TransportFlyouts {
         $proof.snapshots.Add([ordered]@{state=$state;panels=$observed})
     }
 
-    function Invoke-BranchHover([string]$Name,[scriptblock]$Check) {
+    function Open-TransportBranch([string]$Name,[string]$Parent,[scriptblock]$Ready) {
         # The UIA tree can expose menu names while Fluent reveal still clips a
         # row away. Require two stable, finite bounds from the same verified HWND.
         $condition=[System.Windows.Automation.AndCondition]::new(
@@ -915,7 +940,7 @@ function Test-TransportFlyouts {
                             if($id -ne $panel){continue}
                             $key="$id/$x/$y/$r"
                             $probe.rows=$seen
-                            if($probe.previous -eq $key){return [pscustomobject]@{x=$x;y=$y;panel=$panel}}
+                            if($probe.previous -eq $key){return [pscustomobject]@{x=$x;y=$y;panel=$panel;bounds=$r;item=$item}}
                             $probe.previous=$key
                         }
                     }catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -927,9 +952,37 @@ function Test-TransportFlyouts {
             throw
         }
         $x=$target.x;$y=$target.y;$panel=$target.panel
-        $old=[GpuiWindowKeys]::Pointer()
-        if(![GpuiWindowKeys]::HoverPhysical($panel,$player.Id,$x,$y)){throw "The verified '$Name' row is not on top at $x,$y."}
-        try {& $Check} finally {[GpuiWindowKeys]::RestorePointer($x,$y,$old[0],$old[1])}
+        $event=[ordered]@{row=$Name;window=(Read-OwnedWindow $panel);rowScreen=$target.bounds.ToString();action=$FlyoutInput}
+        $proof.branchInputs.Add($event)
+        if($FlyoutInput -eq 'UIA'){
+            $action=$null
+            if($target.item.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$action)){
+                $event.pattern='ExpandCollapse'
+                $event.before=$action.Current.ExpandCollapseState.ToString()
+                if($event.before -eq 'Collapsed'){$action.Expand()}
+                elseif($event.before -ne 'Expanded'){throw "Cannot expand the owned '$Name' row from $($event.before)."}
+            }elseif($target.item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$action)){
+                $event.pattern='Invoke'
+                $action.Invoke()
+            }else{throw "Owned '$Name' row has no public UIA expansion or invocation action."}
+            $null=Wait-For $Ready "child after owned $Name $($event.pattern)"
+            Check-Pair $Parent $Name
+            return
+        }
+        $old=[GpuiWindowKeys]::PhysicalPointer()
+        if([GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$x,$y) -ne $panel){throw "The verified '$Name' row is not on top at $x,$y."}
+        try {
+            $null=Wait-For {
+                if(& $Ready){return $true}
+                $actual=[GpuiWindowKeys]::PhysicalPointer()
+                $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$actual[0],$actual[1])
+                if(!$target.bounds.Contains([double]$actual[0],[double]$actual[1]) -or $hit[0] -ne $panel.ToInt64()){
+                    $event.dwellInterrupted=@{actual=$actual;hitWindow=$hit[0];hitPid=$hit[1]}
+                    throw "The physical cursor at [$($actual -join ',')] left '$Name' ($($target.bounds)) and hit HWND $($hit[0]) PID $($hit[1]) during dwell."
+                }
+            } "child after uninterrupted physical hover on $Name"
+            Check-Pair $Parent $Name
+        } finally {[GpuiWindowKeys]::RestorePhysicalPointer($x,$y,$old[0],$old[1])}
     }
     function Open-Subtitles{
         $null=Invoke-Control 'Languages and subtitles' -Type $button
@@ -982,9 +1035,8 @@ function Test-TransportFlyouts {
     $cast=Find-Control 'Cast to device' -Type $menuItem
     $invoke=$null
     if($cast.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){throw 'Unavailable cast advertises Invoke.'}
-    Invoke-BranchHover 'Advanced controls' {
-        $null=Wait-For {Find-Control 'Original player tools (separate window)' -Type $menuItem} 'hover on Advanced controls'
-        Check-Pair 'More options' 'Advanced controls'
+    Open-TransportBranch 'Advanced controls' 'More options' {
+        Find-Control 'Original player tools (separate window)' -Type $menuItem
     }
     $null=Invoke-Control 'Original player tools (separate window)' -Type $menuItem
     foreach($name in 'VLC tools','MPC-HC tools') {$null=Wait-For {Find-Control $name -Type $menuItem} $name}
@@ -994,13 +1046,10 @@ function Test-TransportFlyouts {
     $proof.checks.Add('More exposes actual commands, disabled cast and both nested original-tool choices')
     $null=Invoke-Control 'Languages and subtitles' -Type $button
     $null=Wait-For {Find-Control 'Open subtitle file…' -Enabled -Type $menuItem} 'subtitle file choice'
-    Invoke-BranchHover 'Audio track' {
-        $null=Wait-For {@(Read-Choices).Count -ge 3} 'three audio tracks on hover'
-        Check-Pair 'Languages and subtitles' 'Audio track'
-    }
+    Open-TransportBranch 'Audio track' 'Languages and subtitles' { @(Read-Choices).Count -ge 3 }
     $audio=@(Read-Choices|ForEach-Object {$_.Current.Name})
     foreach($label in 'English','French','Commentary'){if(!($audio -match $label)){throw "Missing $label audio track: $audio"}}
-    $proof.checks.Add('Hover opens Audio track with all three fixture stream names')
+    $proof.checks.Add("$FlyoutInput input opened Audio track with all three fixture stream names")
     Send-OwnedKey 0x25
     Send-OwnedKey 0x24
     Send-OwnedKey 0x28
@@ -1056,9 +1105,36 @@ function Test-Menus {
         $element=Find-Control $Name -Enabled -Type $menuItem
         $element -and $element.Current.HasKeyboardFocus
     }
-    function Hover-Heading([string]$Name) {
-        $r=(Find-Control $Name -Type $menuItem).Current.BoundingRectangle
-        if(![GpuiWindowKeys]::Hover($handle,$player.Id,[int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2))){throw "Owned hover failed for $Name."}
+    if($TitleMotion){$proof.titleSwitches=@()}
+    function Switch-TestHeading([string]$Name,[string]$Case,[switch]$Keyboard) {
+        if(!$Keyboard){
+            $r=(Find-Control $Name -Type $menuItem).Current.BoundingRectangle
+            $x=[int]($r.X+$r.Width/2)
+            $y=[int]($r.Y+$r.Height/2)
+        }
+        if($TitleMotion){
+            Mark-LibraryCapture "$Case-before"
+            $before=[Diagnostics.Stopwatch]::GetTimestamp()
+        }
+        if($Keyboard){
+            Send-OwnedKey 0x27
+        }elseif(![GpuiWindowKeys]::Hover($handle,$player.Id,$x,$y)){
+            throw "Owned hover failed for $Name."
+        }
+        if(!$TitleMotion){return}
+        $after=[Diagnostics.Stopwatch]::GetTimestamp()
+        $menuType=[System.Windows.Automation.ControlType]::Menu
+        $null=Wait-For {Find-Control $Name -Type $menuType} "visible $Name root"
+        Wait-LibraryCapture
+        $popup=(Find-Control $Name -Type $menuType).Current.BoundingRectangle
+        $client=$root.Current.BoundingRectangle
+        $proof.titleSwitches += [ordered]@{
+            case=$Case; target=$Name; before=$before; after=$after
+            input=if($Keyboard){'owned WM_KEYDOWN/UP'}else{'owned WM_MOUSEMOVE'}
+            popup=@([int]($popup.Left-$client.Left),[int]($popup.Top-$client.Top),
+                    [int]$popup.Width,[int]$popup.Height)
+        }
+        Mark-LibraryCapture "$Case-settled"
     }
     # AccessKit reports keyboard focus only while its host has focus. Acquire
     # the exact HWND before F10, then query properties under its UIA root.
@@ -1108,12 +1184,12 @@ function Test-Menus {
         $proof.clientAnimations=[GpuiWindowKeys]::ClientAnimations()
         Mark-LibraryCapture 'view-settled'
     }
-    Hover-Heading 'Audio'
+    Switch-TestHeading 'Audio' 'audio-hover'
     $null=Wait-For {Find-Control 'Increase volume' -Type $menuItem} 'hover switching from View to Audio'
-    Hover-Heading 'Playback'
+    Switch-TestHeading 'Playback' 'playback-hover'
     $null=Wait-For {Find-Control 'Go to time…' -Type $menuItem} 'hover switching from Audio to Playback'
     Send-OwnedKey 0x24 # Home selects the first enabled Playback command
-    Send-OwnedKey 0x27 # Right from a leaf opens the adjacent Audio menu
+    Switch-TestHeading 'Audio' 'audio-key' -Keyboard # Right from a leaf opens the adjacent Audio menu
     $null=Wait-For {Find-Control 'Audio track' -Type $menuItem} 'keyboard switching to Audio'
     Send-OwnedKey 0x27 # Right opens its highlighted Audio track submenu
     $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch 'menu Some(AudioTracks)' -Quiet} 'Audio track submenu'
@@ -1559,6 +1635,10 @@ $results=@(foreach($backend in $Engine) {
             [IO.File]::WriteAllText((Join-Path $userdata 'theme.txt'),$themeValue)
         }
         foreach($leaf in 'Alpha.mp4','Zulu.mp4'){Copy-Item -LiteralPath $Fixture -Destination (Join-Path $video $leaf)}
+        if($LibraryMenus){
+            $playlists=[IO.Directory]::CreateDirectory((Join-Path $userdata 'playlists')).FullName
+            [IO.File]::WriteAllLines((Join-Path $playlists 'Menu sample.m3u8'),[string[]]@('#EXTM3U',(Join-Path $video 'Alpha.mp4')))
+        }
         Copy-Item -LiteralPath $Fixture -Destination (Join-Path $secondVideo 'Bravo.mp4')
         @("D`t$video","D`t$secondVideo","R`t$Fixture","H`t1")|Set-Content -LiteralPath $libraryFile -Encoding utf8
     }
@@ -1604,6 +1684,7 @@ $results=@(foreach($backend in $Engine) {
         elseif($Menus){Test-Menus}
         elseif($Compact){Test-Compact}
         elseif($LibraryCheckbox){& (Join-Path $PSScriptRoot 'Test-LibraryCheckbox.ps1')}
+        elseif($LibraryMenus){& (Join-Path $PSScriptRoot 'Test-LibraryMenus.ps1')}
         elseif($Library){Test-Library}
         else {
         $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
@@ -1860,10 +1941,12 @@ $results=@(foreach($backend in $Engine) {
 })
 $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;flyouts=[bool]$Flyouts;pointerCheck=$PointerCheck;
     shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;libraryCheckbox=[bool]$LibraryCheckbox;checkboxInput=$CheckboxInput;
+    libraryMenus=[bool]$LibraryMenus;libraryTheme=$LibraryTheme;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
     frameToolSha256=$(if($FrameTool){(Get-FileHash -LiteralPath $FrameTool).Hash});
     fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
+if($TitleMotion){$report.titleMotion=$true}
 $report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

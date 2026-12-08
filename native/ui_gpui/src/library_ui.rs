@@ -13,7 +13,7 @@ use crate::{
     Command, MediaApp, Menu, Page,
     appearance::{Palette, Theme},
     browser::{LibraryCard, PlaylistAction, SettingsSection},
-    controls::{button, glyph, menu_toggle, system_glyph, track_menu_anchor, ui_button},
+    controls::{button, glyph, menu_control, menu_toggle, system_glyph, track_menu_anchor, ui_button},
     media_title,
 };
 
@@ -103,7 +103,7 @@ fn anchored_button(
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let label = label.into();
-    let button = ui_button(id, label.clone(), Command::ToggleMenu(menu), true, cx)
+    let button = menu_control(id, label.clone(), Command::ToggleMenu(menu), view, cx)
         .px(px(10.0))
         .gap(px(8.0))
         .child(label)
@@ -485,11 +485,11 @@ fn gallery_tile(
             palette,
             cx,
         );
-        let more = ui_button(
+        let more = menu_control(
             "card-options",
             format!("More options for {title}"),
             Command::ToggleMenu(menu),
-            true,
+            view,
             cx,
         )
         .size(px(32.0))
@@ -591,25 +591,37 @@ fn gallery_tile(
             });
     }
     let floating = |button: Stateful<Div>| {
+        let (surface, ink, outline) = if palette.high_contrast {
+            (rgb(palette.popup), rgb(palette.text), rgb(palette.text))
+        } else {
+            (rgba(0x171717da), rgb(0xffffff), rgba(0xffffff6b))
+        };
         let button = button
             .size(px(32.0))
             .rounded_full()
             .border_1()
-            .border_color(rgba(0xffffff6b))
-            .text_color(rgb(0xffffff))
-            .bg(rgba(0x171717da))
-            .hover(|style| style.bg(rgb(0x333333)))
+            .border_color(outline)
+            .text_color(ink)
+            .bg(surface)
+            .hover(move |style| {
+                if palette.high_contrast { style.bg(ink).text_color(surface) }
+                else { style.bg(rgb(0x333333)) }
+            })
+            .active(move |style| {
+                if palette.high_contrast { style.bg(ink).text_color(surface) }
+                else { style.bg(rgb(0x282828)) }
+            })
             .when(!menu_open, |button| {
                 button
                     // Hidden elements publish accessibility nodes but GPUI
                     // skips registering their action listeners during paint.
                     .opacity(0.0)
                     .group_hover(CARD_HOVER, |style| style.opacity(1.0))
-                    .focus_visible(|style| style.opacity(1.0).border_color(rgb(0xffffff)))
-            });
+            })
+            .focus_visible(move |style| style.opacity(1.0).border_1().border_color(ink));
         gallery_overlay(button, 32.0).top(px(picture_height - 35.0))
     };
-    let more = ui_button(
+    let more = button(
         "card-options",
         format!("More options for {title}"),
         Command::ToggleMenu(menu),
@@ -735,7 +747,7 @@ fn gallery_tile(
         .when(!selection_mode, |tile| {
             tile.child(
                 floating(
-                    ui_button(
+                    button(
                         "play-card",
                         format!("Play {title}"),
                         Command::PlayLibraryCard(card),
@@ -929,11 +941,11 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .child({
                 let menu = Menu::LibrarySort;
                 let label = view.browser.sort.label();
-                let trigger = ui_button(
+                let trigger = menu_control(
                     "library-sort",
                     format!("Sort by {label}"),
                     Command::ToggleMenu(menu),
-                    true,
+                    view,
                     cx,
                 )
                 .px(px(10.0))
@@ -1067,16 +1079,15 @@ fn playlist_tile(
     let status = selected.map(|s| s.status());
     let menu = Menu::Playlist(row);
     let palette = view.palette();
-    let more = ui_button(
+    let more = menu_control(
         "playlist-options",
         format!("More options for {title}"),
         Command::ToggleMenu(menu),
-        true,
+        view,
         cx,
     )
     .flex_none()
     .size(px(32.0))
-    .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
     .child(glyph("\u{e712}", 14.0));
     div()
         .id(("playlist", index))
@@ -1185,12 +1196,14 @@ fn playlist_tile(
             ),
         )
         .child(
-            track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu)
+            div()
                 .absolute()
                 .right(px(10.0))
                 .top(px(layout.image_height - 34.0))
+                .rounded(px(4.0))
                 .bg(rgb(palette.popup))
-                .block_mouse_except_scroll(),
+                .child(track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu)
+                    .block_mouse_except_scroll()),
         )
 }
 

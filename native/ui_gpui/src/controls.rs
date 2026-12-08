@@ -37,9 +37,6 @@ pub(crate) fn track_menu_anchor(
 ) -> Stateful<Div> {
     let anchors = view.menu_anchors.clone();
     let active = view.menu_anchor() == Some(menu);
-    if matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)) && !active {
-        return button;
-    }
     button.relative().child(
         gpui::canvas(
             move |bounds, window, _| {
@@ -159,6 +156,23 @@ pub(crate) fn ui_button(
         item.hover(|style| style.bg(rgba(0xffffff0f)))
             .active(|style| style.bg(rgba(0xffffff0a)))
     })
+}
+
+pub(crate) fn menu_control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    command: Command,
+    view: &MediaApp,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    let material = menu_bar::Material::for_view(view, palette);
+    let expanded = matches!(command, Command::ToggleMenu(group) if view.menu_anchor() == Some(group));
+    button(id, label, command, true, cx)
+        .when(expanded, |control| control.bg(material.hover))
+        .hover(move |style| style.bg(material.hover))
+        .active(move |style| style.bg(material.divider))
+        .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
 }
 
 pub(crate) fn button(
@@ -1117,11 +1131,11 @@ fn open_controls(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     .child("Open file(s)"),
             )
             .child(menu_toggle(
-                ui_button(
+                menu_control(
                     "open-menu",
                     "Open options",
                     Command::ToggleMenu(Menu::Open),
-                    true,
+                    view,
                     cx,
                 )
                 .w(px(34.0))
@@ -2264,7 +2278,7 @@ fn menu_popups(
         return vec![volume_popup(view, layout, width, height, window, cx).into_any_element()];
     }
     let anchor = view.menu_anchor().unwrap_or(menu);
-    if crate::transport_flyout::is_root(anchor) && !view.transport_windows.is_empty() {
+    if crate::transport_flyout::is_root(anchor) && !view.transport_fallback_required() {
         // The nonactivating popups leave keyboard focus on the player. Keep its
         // focus handle in this window's dispatch tree while the rows live outside it.
         return vec![div().id("owned-flyout-focus").track_focus(&view.menu_focus)
@@ -2281,18 +2295,10 @@ fn menu_popups(
                 | Menu::LibrarySort
                 | Menu::LibraryFolders
                 | Menu::LibraryAddTo
-                | Menu::LibraryCard(_)
-                | Menu::Playlist(_)
         );
     let transport = crate::transport_flyout::is_root(anchor);
     let vertical_inset = if transport { 2.0 } else { 5.0 };
     let divider_height = if transport { 3.0 } else { MENU_SEPARATOR };
-    let preferred_width = if transport { crate::transport_flyout::width(view,anchor,window) } else { 250.0 };
-    let menu_width = preferred_width.min(width - 2.0 * MENU_INSET).max(0.0);
-    let full_height = (height - 2.0 * MENU_INSET).max(0.0);
-    if menu_width == 0.0 || full_height == 0.0 {
-        return Vec::new();
-    }
     let title_x = if expanded && anchor.in_titlebar() {
         menu_bar::HEADINGS.iter().take_while(|h| h.menu != anchor).fold(menu_bar::FIRST_HEADING_X, |x, h| x + h.width)
     } else {
@@ -2305,14 +2311,36 @@ fn menu_popups(
     } else {
         menu_anchor_bounds(view, anchor, window)
     };
-    if matches!(anchor, Menu::LibraryCard(_) | Menu::Playlist(_)) && trigger.is_none() {
+    let card = matches!(anchor, Menu::LibraryCard(_) | Menu::Playlist(_));
+    let viewport = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height)));
+    let work = if card {
+        let Some(trigger) = trigger else { return Vec::new() };
+        crate::transport_flyout::client_work_area(view.hwnd, trigger, window)
+            .map_or(viewport, |work| viewport.intersect(&work))
+    } else {
+        viewport
+    };
+    let x_min = f32::from(work.left()) + MENU_INSET;
+    let x_max = f32::from(work.right()) - MENU_INSET;
+    let y_min = f32::from(work.top()) + MENU_INSET;
+    let y_max = f32::from(work.bottom()) - MENU_INSET;
+    let full_width = (x_max - x_min).max(0.0);
+    let full_height = (y_max - y_min).max(0.0);
+    // The 19.9 s recording gives a 216-pixel face, one border pixel on each
+    // side and four clear pixels above the 32-pixel ellipsis at 96 DPI.
+    let preferred_width = if card { 218.0 } else if transport {
+        crate::transport_flyout::width(view, anchor, window)
+    } else { 250.0 };
+    let menu_width = preferred_width.min(full_width);
+    if menu_width == 0.0 || full_height == 0.0 {
         return Vec::new();
     }
+    let gap = if card { 4.0 } else { 3.0 };
     let below = trigger.map_or(if title_menu { TITLE_HEIGHT } else { 92.0 }, |bounds| {
-        f32::from(bounds.bottom()) + 3.0
+        f32::from(bounds.bottom()) + gap
     });
     let above = trigger.map_or(height - layout.footer_height as f32, |bounds| {
-        f32::from(bounds.top()) - 3.0
+        f32::from(bounds.top()) - gap
     });
     let mut stack: Vec<_> = view
         .menu_parents
@@ -2320,28 +2348,28 @@ fn menu_popups(
         .map(|parent| (parent.menu, Some(parent.row), parent.generation, parent.opened_at))
         .collect();
     stack.push((menu, view.menu_index, view.menu_generation, view.menu_opened_at));
-    let right_edge = width - menu_width - MENU_INSET;
+    let right_edge = x_max - menu_width;
     let mut left = trigger
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
-            if title_menu || matches!(anchor, Menu::LibraryCard(_)) {
+            if title_menu {
                 f32::from(bounds.left())
-            } else if transport {
+            } else if card || transport {
                 f32::from(bounds.left()) + (f32::from(bounds.size.width) - menu_width) / 2.0
             } else {
                 f32::from(bounds.right()) - menu_width
             }
         })
-        .max(MENU_INSET)
+        .max(x_min)
         .min(right_edge);
-    let mut top = MENU_INSET;
+    let mut top = y_min;
     let mut used_left = left;
     let mut used_right = left + menu_width;
     let mut previous_row_top = 0.0;
     let mut panels = Vec::with_capacity(stack.len());
     for (depth, (group, selected, generation, opened_at)) in stack.into_iter().enumerate() {
         let menu_width = if transport { crate::transport_flyout::width(view,group,window)
-            .min(width - 2.0 * MENU_INSET).max(0.0) } else { menu_width };
-        let right_edge = width - menu_width - MENU_INSET;
+            .min(full_width) } else { menu_width };
+        let right_edge = x_max - menu_width;
         let rows = menu_rows(view, group, window.is_fullscreen());
         let row_height = if group == Menu::Open {
             OPEN_MENU_ROW
@@ -2358,8 +2386,8 @@ fn menu_popups(
         let below_anchor;
         let mut has_back_button = false;
         if depth == 0 {
-            let available_above = (above - MENU_INSET).clamp(0.0, full_height);
-            let available_below = (height - MENU_INSET - below).clamp(0.0, full_height);
+            let available_above = (above - y_min).clamp(0.0, full_height);
+            let available_below = (y_max - below).clamp(0.0, full_height);
             let show_below = if prefers_below {
                 requested <= available_below || available_below >= available_above
             } else {
@@ -2382,8 +2410,8 @@ fn menu_popups(
                 above - panel_height
             };
             top = preferred_top.clamp(
-                MENU_INSET,
-                (height - MENU_INSET - panel_height).max(MENU_INSET),
+                y_min,
+                (y_max - panel_height).max(y_min),
             );
         } else {
             let next_left = used_left - menu_width - 4.0;
@@ -2391,14 +2419,14 @@ fn menu_popups(
             if next_right <= right_edge {
                 left = next_right;
                 used_right = left + menu_width;
-            } else if next_left >= MENU_INSET {
+            } else if next_left >= x_min {
                 left = next_left;
                 used_left = left;
             } else {
                 // Keep the submenu inside narrow windows and give it its own
                 // explicit return action where two panels cannot sit abreast.
                 panels.clear();
-                left = left.clamp(MENU_INSET,right_edge.max(MENU_INSET));
+                left = left.clamp(x_min, right_edge.max(x_min));
                 used_left = left;
                 used_right = left + menu_width;
             }
@@ -2407,8 +2435,8 @@ fn menu_popups(
                 (requested + if has_back_button { MENU_ROW } else { 0.0 }).min(full_height);
             let row_top = top + previous_row_top;
             top = row_top.clamp(
-                MENU_INSET,
-                (height - MENU_INSET - panel_height).max(MENU_INSET),
+                y_min,
+                (y_max - panel_height).max(y_min),
             );
             below_anchor = top + panel_height * 0.5 >= row_top + MENU_ROW * 0.5;
         }
@@ -2434,7 +2462,7 @@ fn menu_popups(
 }
 
 pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout::Panel,
-    rect: Bounds<gpui::Pixels>, backdrop: bool, window: &Window, cx: &Context<MediaApp>) -> AnyElement {
+    rect: Bounds<gpui::Pixels>, _backdrop: bool, window: &Window, cx: &Context<MediaApp>) -> AnyElement {
     let group = spec.group;
     let transport = view.menu_anchor().is_some_and(crate::transport_flyout::is_root);
     let depth = spec.depth;
@@ -2445,7 +2473,6 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
     let palette = view.palette();
     let material = menu_bar::Material::for_view(view, palette);
     let dark_transport = transport && dark_linear_transport(view, palette);
-    let panel_brush = if backdrop && dark_transport { rgba(0x2b2b2baf) } else { material.panel };
     let rows = menu_rows(view, group, spec.full);
     let icon_for = |command| match (group, command) {
         // Media Player icon font bindings from the original native More flyout.
@@ -2490,7 +2517,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
             .text_size(px(14.0))
             .when(has_back_button, |popup| {
                 popup.child(
-                    ui_button("back-menu", "Back", Command::BackMenu, true, cx)
+                    menu_control("back-menu", "Back", Command::BackMenu, view, cx)
                         .w_full()
                         .flex_none()
                         .px(px(10.0))
@@ -2609,7 +2636,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                             }
                                         })).active(move |style| style.text_color(rgb(palette.muted)))
                                             .focus_visible(move |style| {
-                                                style.border_color(rgb(palette.text))
+                                                style.border_1().border_color(rgb(palette.text))
                                             })
                                     })
                                     .when(highlighted
@@ -2684,7 +2711,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
             ),
         palette,
     );
-    menu_bar::reveal(panel.bg(panel_brush).border_color(material.outline), rect, spec.below,
+    menu_bar::reveal(panel.bg(material.panel).border_color(material.outline), rect, spec.below,
         spec.opened_at, window, cx)
 }
 
@@ -3466,6 +3493,13 @@ pub(crate) fn player(
         )
     });
     let caption_bottom = picture_bottom.max(layout.footer_height as f32) + 18.0;
+    let popups = menu_popups(view, layout, width, height, window, cx);
+    // Place from the previous prepaint, then let this frame's virtualized rows
+    // publish their anchors. Keep the open row for the geometry-change check.
+    let active = view.menu_anchor();
+    view.menu_anchors.borrow_mut().retain(|menu, _| {
+        Some(*menu) == active || !matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_))
+    });
     div()
         .id("player")
         .role(Role::Application)
@@ -3617,7 +3651,7 @@ pub(crate) fn player(
                     })),
             )
         })
-        .children(menu_popups(view, layout, width, height, window, cx))
+        .children(popups)
         .when_some(view.entry.as_ref(), |root, entry| {
             root.child(fade_in(
                 entry_dialog(view, entry, height, cx),

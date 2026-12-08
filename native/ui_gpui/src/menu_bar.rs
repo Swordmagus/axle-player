@@ -115,6 +115,28 @@ impl MediaApp {
         window.focus(&self.menu_bar.focus[index], cx);
     }
 
+    // All six headings share one menu-bar session. Replacing its root while it
+    // is open must not pull the new rows back under the title bar. A child has
+    // its own entrance, so recover the original root clock when a child is open.
+    fn sibling_entrance(&self, next: Menu) -> Option<Instant> {
+        let root = self.menu_anchor()?;
+        (root.in_titlebar() && next.in_titlebar() && root != next).then(|| {
+            self.menu_parents
+                .first()
+                .map_or(self.menu_opened_at, |parent| parent.opened_at)
+        })
+    }
+
+    fn toggle_heading(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        let entrance = self.sibling_entrance(menu);
+        self.command(Command::ToggleMenu(menu), window, cx);
+        if self.menu == Some(menu)
+            && let Some(start) = entrance
+        {
+            self.menu_opened_at = start;
+        }
+    }
+
     pub(super) fn open_keyboard_heading(
         &mut self,
         menu: Menu,
@@ -127,7 +149,7 @@ impl MediaApp {
         {
             self.focus_heading(index, window, cx);
         }
-        self.command(Command::ToggleMenu(menu), window, cx);
+        self.toggle_heading(menu, window, cx);
         if self.menu.is_some()
             && let Some(index) = visible_heading
         {
@@ -218,7 +240,7 @@ impl MediaApp {
                 );
             }
             "down" | "up" | "enter" | "space" => {
-                self.command(Command::ToggleMenu(HEADINGS[i].menu), window, cx);
+                self.toggle_heading(HEADINGS[i].menu, window, cx);
                 self.select_menu_edge(key == "up", window);
             }
             "tab" => {
@@ -253,7 +275,7 @@ pub(super) struct Material {
     pub panel: gpui::Rgba,
     pub outline: gpui::Rgba,
     pub divider: gpui::Rgba,
-    hover: gpui::Rgba,
+    pub(super) hover: gpui::Rgba,
 }
 
 impl Material {
@@ -281,20 +303,24 @@ impl Material {
     }
 }
 
-pub(super) fn highlight(
-    palette: Palette,
-    material: Material,
-    cx: &Context<MediaApp>,
-) -> AnyElement {
-    let surface = div()
+fn highlight_surface(palette: Palette, material: Material) -> Div {
+    div()
         .absolute()
         .inset_0()
         .rounded(px(4.0))
         .bg(material.hover)
         .when(palette.high_contrast, |layer| {
             layer.border_1().border_color(rgb(palette.text))
-        });
-    if cx.reduce_motion() {
+        })
+}
+
+pub(super) fn highlight(
+    palette: Palette,
+    material: Material,
+    cx: &Context<MediaApp>,
+) -> AnyElement {
+    let surface = highlight_surface(palette, material);
+    if palette.high_contrast || cx.reduce_motion() {
         return surface.into_any_element();
     }
     surface
@@ -441,6 +467,7 @@ pub(super) fn render(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -
                 .role(Role::MenuItem)
                 .aria_label(h.label)
                 .aria_keyshortcuts(h.shortcut)
+                .aria_expanded(open)
                 .track_focus(focus)
                 .tab_stop(index == 0)
                 .relative()
@@ -453,30 +480,46 @@ pub(super) fn render(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -
                 .justify_center()
                 .text_size(px(12.0))
                 .cursor_pointer()
-                .when(marked, |el| el.child(highlight(palette, material, cx)))
+                .when(open, |el| el.child(highlight_surface(palette, material)))
+                .when(marked && !open, |el| el.child(highlight(palette, material, cx)))
                 .active(move |style| style.text_color(rgb(palette.muted)))
                 .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
                 .on_hover(cx.listener(move |app, over: &bool, _, cx| {
                     if *over {
                         app.menu_bar.hot_heading = Some(group);
-                        app.hover_title_menu(group, cx);
+                        if let Some(start) = app.sibling_entrance(group) {
+                            app.hover_title_menu(group, cx);
+                            app.menu_opened_at = start;
+                            return;
+                        }
                     } else if app.menu_bar.hot_heading == Some(group) {
                         app.menu_bar.hot_heading = None;
+                    } else {
+                        return;
                     }
                     cx.notify();
                 }))
                 .on_click(cx.listener(move |app, _, window, cx| {
-                    app.command(Command::ToggleMenu(group), window, cx)
+                    app.toggle_heading(group, window, cx)
                 }))
-                .on_a11y_action(gpui::AccessibleAction::Click, {
-                    let entity = cx.weak_entity();
-                    move |_, window, cx| {
-                        let _ = entity.update(cx, |app, cx| {
-                            app.command(Command::ToggleMenu(group), window, cx)
-                        });
-                    }
+                .child(label_ink(label, marked && !open && !palette.high_contrast, cx));
+            let button = [
+                (gpui::AccessibleAction::Click, None),
+                (gpui::AccessibleAction::Expand, Some(true)),
+                (gpui::AccessibleAction::Collapse, Some(false)),
+            ]
+            .into_iter()
+            .fold(button, |button, (action, expanded)| {
+                let entity = cx.weak_entity();
+                button.on_a11y_action(action, move |_, window, cx| {
+                    let _ = entity.update(cx, |app, cx| {
+                        let open = app.menu_anchor() == Some(group);
+                        if expanded.is_none_or(|state| state != open) {
+                            app.toggle_heading(group, window, cx);
+                        }
+                    });
                 })
-                .child(label_ink(label, marked, cx));
-            controls::track_menu_anchor(controls::menu_toggle(button, view, group, cx), view, group)
+            });
+            controls::track_menu_anchor(button, view, group)
         }))
 }

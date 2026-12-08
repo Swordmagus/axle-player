@@ -1647,9 +1647,6 @@ impl MediaApp {
         self.menu_parents.clear();
         self.menu_index = None;
         self.menu_scrolls.borrow_mut().clear();
-        self.menu_anchors
-            .borrow_mut()
-            .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)));
         self.volume_grab_offset = None;
         self.thumb_motion[1] = Default::default();
     }

@@ -457,7 +457,8 @@ struct Pane {
     view: WeakEntity<MediaApp>,
     spec: Panel,
     ready: bool,
-    backdrop: bool,
+    shown: bool,
+    first_paint: Option<Instant>,
     extent: gpui::Size<gpui::Pixels>,
     reported_viewport: Option<gpui::Size<gpui::Pixels>>,
 }
@@ -471,9 +472,53 @@ impl Render for Pane {
         let Some(owner) = self.view.upgrade() else {
             return div().into_any_element();
         };
-        let spec = self.spec;
+        let mut spec = self.spec;
         let extent = self.extent;
-        let backdrop = self.backdrop;
+        let state = owner.read(cx);
+        if !state.menu_instance(spec.group, spec.generation) {
+            // Returning to a parent renews its command generation, while its
+            // opening timestamp identifies the same visibly open menu.
+            if state.menu == Some(spec.group) && state.menu_opened_at == spec.opened_at {
+                spec.generation = state.menu_generation;
+                spec.selected = state.menu_index;
+            } else if let Some(parent) = state.menu_parents.iter().find(|parent|
+                parent.menu == spec.group && parent.opened_at == spec.opened_at) {
+                spec.generation = parent.generation;
+                spec.selected = Some(parent.row);
+            } else {
+                if self.shown && let Some(id) = hwnd(window) {
+                    unsafe { ShowWindow(id, 0); }
+                    self.shown = false;
+                }
+                return div().into_any_element();
+            }
+        }
+        let key = (spec.group, spec.generation);
+        spec.opened_at = *self.first_paint.get_or_insert_with(Instant::now);
+        if !self.shown
+            && let Some(handle) = Window::window_handle(window).downcast::<Pane>()
+        {
+            // The native paint callback submits this scene before it releases
+            // the App and drains deferred effects. Never expose an empty swap chain.
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |pane, popup, cx| {
+                    let Some(id) = hwnd(popup) else { return };
+                    let Some(owner) = pane.view.upgrade() else { return };
+                    if (pane.spec.group, pane.spec.generation) != key || pane.shown
+                        || !owner.read(cx).menu_instance(key.0, key.1) {
+                        return;
+                    }
+                    pane.shown = true;
+                    unsafe { ShowWindow(id, 4); } // SW_SHOWNOACTIVATE
+                    if owner.read(cx).options.trace.is_some() {
+                        owner.read(cx).options.record(&format!(
+                            "transport-popup-show {} hwnd {id:x} generation {} request-us {}",
+                            pane.spec.depth, key.1, pane.spec.opened_at.elapsed().as_micros()
+                        ));
+                    }
+                });
+            });
+        }
         let viewport = window.viewport_size();
         let report = self.reported_viewport.replace(viewport) != Some(viewport);
         owner.update(cx, |view, cx| {
@@ -487,9 +532,6 @@ impl Render for Pane {
                     f32::from(extent.height)
                 ));
             }
-            if !view.menu_instance(spec.group, spec.generation) {
-                return div().into_any_element();
-            }
             let rect = Bounds::new(point(px(0.0), px(0.0)), extent);
             let palette = view.palette();
             div()
@@ -498,7 +540,7 @@ impl Render for Pane {
                 .font_family("Segoe UI")
                 .text_color(gpui::rgb(palette.text))
                 .child(crate::controls::paint_flyout_panel(
-                    view, &spec, rect, backdrop, window, cx,
+                    view, &spec, rect, false, window, cx,
                 ))
                 .into_any_element()
         })
@@ -531,6 +573,7 @@ struct MonitorInfo {
 unsafe extern "system" {
     fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut u32, flags: u32) -> i32;
     fn GetForegroundWindow() -> isize;
+    fn PostMessageW(hwnd: isize, message: u32, w: usize, l: isize) -> i32;
     fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
     fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
@@ -548,6 +591,42 @@ fn hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+fn client_to_monitor(
+    hwnd: usize,
+    trigger: Bounds<gpui::Pixels>,
+    scale: f32,
+) -> Option<(Point, Rect)> {
+    let mut origin = Point::default();
+    if hwnd == 0 || scale <= 0.0 || !scale.is_finite()
+        || unsafe { ClientToScreen(hwnd as isize, &mut origin) } == 0
+    {
+        return None;
+    }
+    let device = |value: gpui::Pixels| (f32::from(value) * scale).round() as i32;
+    let rect = Rect {
+        left: origin.x + device(trigger.left()),
+        top: origin.y + device(trigger.top()),
+        right: origin.x + device(trigger.right()),
+        bottom: origin.y + device(trigger.bottom()),
+    };
+    Some((origin, rect))
+}
+
+pub(super) fn client_work_area(
+    hwnd: usize,
+    trigger: Bounds<gpui::Pixels>,
+    window: &Window,
+) -> Option<Bounds<gpui::Pixels>> {
+    let scale = window.scale_factor();
+    let (origin, anchor) = client_to_monitor(hwnd, trigger, scale)?;
+    let work = anchor.work_for()?;
+    let dip = |value: i32| px(value as f32 / scale);
+    Some(Bounds::new(
+        point(dip(work.left - origin.x), dip(work.top - origin.y)),
+        size(dip(work.right - work.left), dip(work.bottom - work.top)),
+    ))
+}
+
 impl Rect {
     fn work_for(self) -> Option<Rect> {
         let mut info = MonitorInfo {
@@ -560,7 +639,7 @@ impl Rect {
         // Set the owner's z-band once. Moving an open pane must preserve focus
         // and the stacking order of all its siblings and its owner.
         let (after, flags) = if let Some(topmost) = initial_owner_topmost {
-            (if topmost { -1 } else { -2 }, 0x10 | 0x20 | 0x40 | 0x200)
+            (if topmost { -1 } else { -2 }, 0x10 | 0x20 | 0x200)
         } else {
             (0, 0x10 | 0x4 | 0x200) // NOACTIVATE | NOZORDER | NOOWNERZORDER
         };
@@ -577,6 +656,57 @@ impl Rect {
         }
     }
 }
+// Windows validates a reentrant WM_PAINT without drawing, and the normal
+// display-link invalidation cannot wake a hidden popup. Keep this single
+// outstanding presentation request alive until the first populated frame,
+// replacement, closure or explicit in-client fallback.
+fn await_first_paint(
+    handle: WindowHandle<Pane>,
+    spec: Panel,
+    owner: WindowHandle<MediaApp>,
+    cx: &mut Context<MediaApp>,
+) {
+    cx.spawn(async move |_, cx| {
+        for retry in 0..=24 {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+            let pending = handle.update(cx, |pane, popup, cx| {
+                if pane.shown || !pane.ready
+                    || (pane.spec.group, pane.spec.opened_at) != (spec.group, spec.opened_at)
+                {
+                    return None;
+                }
+                let hwnd = hwnd(popup)?;
+                if retry == 0 && let Some(view) = pane.view.upgrade()
+                    && view.read(cx).options.trace.is_some()
+                {
+                    view.read(cx).options.record(&format!(
+                        "transport-popup-prime {} hwnd {hwnd:x} generation {}", spec.depth, pane.spec.generation
+                    ));
+                }
+                popup.refresh();
+                Some(retry < 24 && unsafe { PostMessageW(hwnd, 0x000f, 0, 0) } != 0)
+            });
+            match pending {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => {
+                    let _ = owner.update(cx, |view, _, cx| {
+                        if view.transport_windows.panes.get(spec.depth).is_some_and(|p|
+                            p.handle == handle && p.spec.group == spec.group && p.spec.opened_at == spec.opened_at)
+                        {
+                            view.options.record("transport-popup native first frame unavailable; using in-client menus");
+                            view.fallback_transport_windows(cx);
+                        }
+                    });
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }).detach();
+}
+
 fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
     // The toolkit's generic PopUp is a global topmost window. Establish its
     // native owner and make it nonactivating before showing it for the first time.
@@ -598,18 +728,6 @@ fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
     rect.place(pane, Some(owner_topmost))
 }
 
-fn enable_menu_backdrop(pane: isize) -> bool {
-    use windows::UI::ViewManagement::UISettings;
-    if !UISettings::new().and_then(|settings| settings.AdvancedEffectsEnabled()).unwrap_or(false) {
-        return false;
-    }
-    // Windows 11 supplies the blur behind the popup from the live desktop.
-    // Older compositors reject this attribute and use the opaque panel brush.
-    unsafe {
-        let _ = DwmSetWindowAttribute(pane, 20, &1, 4); // DWMWA_USE_IMMERSIVE_DARK_MODE
-        DwmSetWindowAttribute(pane, 38, &3, 4) >= 0 // DWMSBT_TRANSIENTWINDOW
-    }
-}
 #[link(name = "dwmapi")]
 unsafe extern "system" {
     fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, data: *const u32, len: u32) -> i32;
@@ -668,6 +786,20 @@ impl Windows {
 }
 
 impl MediaApp {
+    fn transport_root_generation(&self) -> u64 {
+        self.menu_parents.first().map_or(self.menu_generation, |p| p.generation)
+    }
+
+    pub(super) fn transport_fallback_required(&self) -> bool {
+        self.transport_windows.failed == Some(self.transport_root_generation())
+    }
+
+    fn fallback_transport_windows(&mut self, cx: &mut Context<Self>) {
+        self.transport_windows.failed = Some(self.transport_root_generation());
+        self.transport_windows.close(cx);
+        cx.notify();
+    }
+
     pub(super) fn sync_transport_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.menu_anchor().filter(|root| is_root(*root)) else {
             self.transport_windows.close(cx);
@@ -680,36 +812,24 @@ impl MediaApp {
             self.transport_windows.close(cx);
             return;
         }
-        let root_generation = self
-            .menu_parents
-            .first()
-            .map_or(self.menu_generation, |p| p.generation);
-        if self.transport_windows.failed == Some(root_generation) {
+        if self.transport_fallback_required() {
             return;
         }
         let Some(trigger) = crate::controls::menu_anchor_bounds(self, root, window) else {
-            if !self.transport_windows.is_empty() {
-                self.transport_windows.close(cx);
-                cx.notify();
-            }
+            self.fallback_transport_windows(cx);
             return;
         };
         let Some(owner) = Window::window_handle(window).downcast::<MediaApp>() else {
             return;
         };
-        let mut origin = Point::default();
-        if unsafe { ClientToScreen(self.hwnd as isize, &mut origin) } == 0 {
-            return;
-        }
         let scale = window.scale_factor();
         let dp = |dip: f32| (dip * scale).round() as i32;
-        let anchor = Rect {
-            left: origin.x + dp(f32::from(trigger.left())),
-            top: origin.y + dp(f32::from(trigger.top())),
-            right: origin.x + dp(f32::from(trigger.right())),
-            bottom: origin.y + dp(f32::from(trigger.bottom())),
+        let Some((_, anchor)) = client_to_monitor(self.hwnd, trigger, scale) else {
+            self.fallback_transport_windows(cx);
+            return;
         };
         let Some(mut work) = anchor.work_for() else {
+            self.fallback_transport_windows(cx);
             return;
         };
         let gap = dp(4.0).max(1);
@@ -718,6 +838,7 @@ impl MediaApp {
         work.top += gap;
         work.bottom -= gap;
         if work.right <= work.left || work.bottom <= work.top {
+            self.fallback_transport_windows(cx);
             return;
         }
         let stack: Vec<_> = self
@@ -745,8 +866,15 @@ impl MediaApp {
         let mut changed = false;
         for (depth, (current, selected, generation, opened_at)) in stack.iter().copied().enumerate()
         {
-            let rows = crate::controls::menu_rows(self, current, window.is_fullscreen());
             let track = matches!(current, Menu::AudioTracks | Menu::SubtitleTracks);
+            // Layout needs only the number of tracks. Avoid formatting every
+            // label in a long list on the owner window's playback updates.
+            let rows = if track { Vec::new() } else {
+                crate::controls::menu_rows(self, current, window.is_fullscreen())
+            };
+            let row_count = if track {
+                self.menu_tracks.iter().filter(|(audio, _)| *audio == (current == Menu::AudioTracks)).count()
+            } else { rows.len() };
             let measured = self
                 .transport_windows
                 .measured
@@ -765,7 +893,7 @@ impl MediaApp {
                     .count()
             };
             let h =
-                dp(4.0 + rows.len().max(1) as f32 * 32.0 + count_dividers(rows.len()) as f32 * 3.0)
+                dp(4.0 + row_count.max(1) as f32 * 32.0 + count_dividers(rows.len()) as f32 * 3.0)
                     .clamp(1, work.bottom - work.top);
             let (x, y, below) = if depth == 0 {
                 let above = anchor.top - gap - h;
@@ -820,9 +948,13 @@ impl MediaApp {
                 + f32::from(self.menu_scroll(current).offset().y)))
             .clamp(y, (y + h - dp(32.0)).max(y));
             let extent = size(px(w as f32 / scale), px(h as f32 / scale));
-            let hot = self.menu_bar.hot_row;
+            let hot = self.menu_bar.hot_row.filter(|(menu, _)| *menu == current);
             if let Some(pane) = self.transport_windows.panes.get_mut(depth) {
                 let moved = pane.rect != rect;
+                let replacing = (pane.spec.group, pane.spec.opened_at) != (spec.group, spec.opened_at);
+                if replacing && moved {
+                    unsafe { ShowWindow(pane.hwnd, 0); }
+                }
                 if moved {
                     rect.place(pane.hwnd, None);
                     pane.rect = rect;
@@ -833,11 +965,27 @@ impl MediaApp {
                     let _ = pane.handle.update(cx, |pane, popup, cx| {
                         pane.spec = spec;
                         pane.extent = extent;
+                        if replacing {
+                            pane.first_paint = None;
+                            if moved {
+                                pane.shown = false;
+                            }
+                        }
                         if moved {
                             popup.bounds_changed(cx);
                         }
                         cx.notify();
                     });
+                    if replacing {
+                        if self.options.trace.is_some() {
+                            self.options.record(&format!(
+                                "transport-popup-reuse {depth} hwnd {:x} generation {generation}",
+                                pane.hwnd
+                            ));
+                        }
+                        unsafe { PostMessageW(pane.hwnd, 0x000f, 0, 0); } // WM_PAINT
+                        await_first_paint(pane.handle, spec, owner, cx);
+                    }
                 }
             } else {
                 let app = cx.weak_entity();
@@ -856,12 +1004,14 @@ impl MediaApp {
                     ))),
                     ..Default::default()
                 };
+                let creation = Instant::now();
                 let pane = cx.open_window(options, |_, cx| {
                     cx.new(|_| Pane {
                         view: app,
                         spec,
                         ready: false,
-                        backdrop: false,
+                        shown: false,
+                        first_paint: None,
                         extent,
                         reported_viewport: None,
                     })
@@ -872,21 +1022,19 @@ impl MediaApp {
                         if !attach_popup(id, self.hwnd as isize, rect) {
                             return None;
                         }
-                        let palette = self.palette();
-                        pane.backdrop = !palette.light && !palette.high_contrast &&
-                            gpui_windows::uses_linear_composition(self.hwnd) && enable_menu_backdrop(id);
-                        if pane.backdrop {
-                            gpui_windows::set_video_scene(id as usize, Some(gpui_windows::VideoScene::transparent_popup()));
-                        }
-                        if self.options.trace.is_some() {
-                            self.options.record(&format!("transport-backdrop {id:x} acrylic {}", pane.backdrop));
-                        }
+                        // Only the rounded exterior is transparent. The shared
+                        // palette supplies an opaque interior on SDR, HDR and HC.
+                        gpui_windows::set_video_scene(id as usize, Some(gpui_windows::VideoScene::transparent_popup()));
                         // Placement sends WM_SIZE while the popup root is being
                         // updated. Synchronize its GPUI viewport after Win32 returns.
                         popup.bounds_changed(cx);
                         pane.ready = true;
                         cx.notify();
-                        Some(id)
+                        let posted = unsafe { PostMessageW(id, 0x000f, 0, 0) }; // WM_PAINT
+                        if posted == 0 {
+                            gpui_windows::set_video_scene(id as usize, None);
+                        }
+                        (posted != 0).then_some(id)
                     });
                     if let Ok(Some(id)) = result {
                         Some((handle, id))
@@ -898,15 +1046,20 @@ impl MediaApp {
                 let Some((handle, id)) = attached else {
                     self.options
                         .record("transport-popup native attachment failed; using in-client menus");
-                    self.transport_windows.failed = Some(root_generation);
-                    self.transport_windows.close(cx);
-                    cx.notify();
+                    self.fallback_transport_windows(cx);
                     return;
                 };
                 self.options.record(&format!(
                     "transport-popup {depth} hwnd {id:x} owner {:x}",
                     self.hwnd
                 ));
+                if self.options.trace.is_some() {
+                    self.options.record(&format!(
+                        "transport-popup-create {depth} hwnd {id:x} generation {generation} create-attach-us {}",
+                        creation.elapsed().as_micros()
+                    ));
+                }
+                await_first_paint(handle, spec, owner, cx);
                 self.transport_windows.panes.push(Hosted {
                     handle,
                     hwnd: id,
