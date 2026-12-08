@@ -17,6 +17,45 @@ use crate::{
     media_title,
 };
 
+#[derive(Clone, Copy)]
+enum Fill {
+    Card,
+    Header,
+    Hover,
+}
+
+fn library_fill(palette: Palette, level: Fill) -> gpui::Rgba {
+    if palette.light || palette.high_contrast {
+        return rgba(match level {
+            Fill::Card | Fill::Header => palette.surface,
+            Fill::Hover => palette.hover,
+        });
+    }
+    // The original dark Settings details and headers have PQ Y codes 319
+    // and 322 on a page near 298. This translucent tint retains the page's
+    // horizontal gradient without blending a white brush into linear scRGB.
+    let (r, g, b, a) = match level {
+        Fill::Card => (0.2527, 0.2523, 0.2742, 0.4),
+        Fill::Header => (0.2626, 0.2624, 0.2854, 0.4),
+        Fill::Hover => (0.2626, 0.2624, 0.2854, 0.6),
+    };
+    gpui::Rgba { r, g, b, a }
+}
+
+fn settings_divider(palette: Palette) -> gpui::Rgba {
+    if palette.light || palette.high_contrast {
+        rgba(palette.border)
+    } else {
+        // Y 284 in the one-pixel divider below the recorded App theme header.
+        gpui::Rgba {
+            r: 0.1549,
+            g: 0.1585,
+            b: 0.1805,
+            a: 1.0,
+        }
+    }
+}
+
 pub fn command_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -30,12 +69,12 @@ pub fn command_button(
     let fill = if accent {
         rgb(palette.accent)
     } else {
-        rgba(palette.surface)
+        library_fill(palette, Fill::Card)
     };
     let hover = if accent {
         rgb(palette.accent).opacity(0.9)
     } else {
-        rgba(palette.hover)
+        library_fill(palette, Fill::Hover)
     };
     button(id, label.clone(), command, true, cx)
         .px(px(12.0))
@@ -47,7 +86,7 @@ pub fn command_button(
             style.bg(if accent {
                 rgb(palette.accent).opacity(0.8)
             } else {
-                rgba(palette.hover)
+                library_fill(palette, Fill::Hover)
             })
         })
         .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
@@ -405,8 +444,14 @@ fn gallery_tile(
             .px(px(6.0))
             .gap(px(6.0))
             .rounded(px(4.0))
-            .hover(move |style| style.bg(rgba(palette.hover)))
-            .when(selected, |row| row.bg(rgba(palette.surface)))
+            .hover(move |style| {
+                style.bg(if palette.light || palette.high_contrast {
+                    rgba(palette.hover)
+                } else {
+                    library_fill(palette, Fill::Header)
+                })
+            })
+            .when(selected, |row| row.bg(library_fill(palette, Fill::Header)))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |view, _, window, cx| {
@@ -444,7 +489,7 @@ fn gallery_tile(
                         .flex_none()
                         .rounded(px(4.0))
                         .overflow_hidden()
-                        .bg(rgba(palette.surface))
+                        .bg(library_fill(palette, Fill::Card))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -530,8 +575,16 @@ fn gallery_tile(
         .h(px(layout.row_height() - 4.0))
         .flex_none()
         .rounded(px(5.0))
-        .hover(move |style| style.bg(rgba(palette.hover)))
-        .when(selected, |tile| tile.bg(rgba(palette.surface)))
+        .hover(move |style| {
+            style.bg(if palette.light || palette.high_contrast {
+                rgba(palette.hover)
+            } else {
+                library_fill(palette, Fill::Header)
+            })
+        })
+        .when(selected, |tile| {
+            tile.bg(library_fill(palette, Fill::Header))
+        })
         .when(!selection_mode, |tile| {
             tile.on_mouse_down(
                 gpui::MouseButton::Right,
@@ -568,7 +621,7 @@ fn gallery_tile(
                     .w_full()
                     .rounded(px(4.0))
                     .overflow_hidden()
-                    .bg(rgba(palette.surface))
+                    .bg(library_fill(palette, Fill::Card))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -716,7 +769,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .min_h(px(48.0))
             .px(px(12.0))
             .rounded(px(6.0))
-            .bg(rgba(palette.surface))
+            .bg(library_fill(palette, Fill::Card))
             .border_1()
             .border_color(rgba(palette.border))
             .shadow_sm()
@@ -986,8 +1039,10 @@ fn playlist_tile(
         .flex_col()
         .rounded(px(4.0))
         .relative()
-        .hover(move |style| style.bg(rgba(palette.hover)))
-        .when(selected.is_some(), |row| row.bg(rgba(palette.surface)))
+        .hover(move |style| style.bg(library_fill(palette, Fill::Hover)))
+        .when(selected.is_some(), |row| {
+            row.bg(library_fill(palette, Fill::Header))
+        })
         .on_mouse_down(
             gpui::MouseButton::Right,
             cx.listener(move |view, _, window, cx| {
@@ -1031,7 +1086,7 @@ fn playlist_tile(
                     .rounded(px(4.0))
                     .relative()
                     .overflow_hidden()
-                    .bg(rgba(palette.surface))
+                    .bg(library_fill(palette, Fill::Card))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1127,7 +1182,7 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                 .aria_description("Unavailable while the play queue is empty")
                 .px(px(12.0))
                 .gap(px(8.0))
-                .bg(rgba(palette.surface))
+                .bg(library_fill(palette, Fill::Card))
                 .child(glyph(icon, 14.0))
                 .child(label)
         }
@@ -1203,9 +1258,10 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                             .focus_visible(move |style| {
                                 style.border_1().border_color(rgb(palette.text))
                             })
-                            .hover(move |style| style.bg(rgba(palette.hover)))
+                            .hover(move |style| style.bg(library_fill(palette, Fill::Hover)))
                             .when(selected, |row| {
-                                row.bg(rgba(palette.surface)).child(selection_mark(palette))
+                                row.bg(library_fill(palette, Fill::Header))
+                                    .child(selection_mark(palette))
                             })
                             .child(
                                 div()
@@ -1213,7 +1269,7 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                                     .flex_none()
                                     .rounded(px(4.0))
                                     .overflow_hidden()
-                                    .bg(rgba(palette.surface))
+                                    .bg(library_fill(palette, Fill::Card))
                                     .flex()
                                     .justify_center()
                                     .items_center()
@@ -1447,7 +1503,10 @@ fn settings_card(
         .h_full()
         .px(px(16.0))
         .justify_start()
-        .hover(move |style| style.bg(rgba(palette.hover)))
+        .when(!palette.light && !palette.high_contrast, |row| {
+            row.bg(library_fill(palette, Fill::Header))
+        })
+        .hover(move |style| style.bg(library_fill(palette, Fill::Hover)))
         .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
         .aria_expanded(expanded)
         .child(div().flex_none().w(px(42.0)).child(symbol))
@@ -1482,7 +1541,10 @@ fn settings_card(
     div()
         .flex_none()
         .rounded(px(4.0))
-        .bg(rgba(palette.surface))
+        .overflow_hidden()
+        .when(palette.light || palette.high_contrast, |card| {
+            card.bg(rgba(palette.surface))
+        })
         .flex()
         .flex_col()
         .child(
@@ -1507,8 +1569,11 @@ fn settings_card(
 fn settings_detail(palette: Palette) -> Div {
     div()
         .w_full()
+        .when(!palette.light && !palette.high_contrast, |body| {
+            body.bg(library_fill(palette, Fill::Card))
+        })
         .border_t_1()
-        .border_color(rgba(palette.border))
+        .border_color(settings_divider(palette))
         .pl(px(58.0))
         .pr(px(16.0))
         .pt(px(12.0))
@@ -1550,11 +1615,14 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                         div()
                             .w_full()
                             .min_h(px(52.0))
+                            .when(!palette.light && !palette.high_contrast, |row| {
+                                row.bg(library_fill(palette, Fill::Card))
+                            })
                             .pl(px(58.0))
                             .pr(px(44.0))
                             .py(px(8.0))
                             .border_t_1()
-                            .border_color(rgba(palette.border))
+                            .border_color(settings_divider(palette))
                             .flex()
                             .items_center()
                             .gap(px(12.0))
@@ -1624,6 +1692,11 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
             _ => label,
         };
         ui_button(id, label, command, true, cx)
+            .when(!palette.light && !palette.high_contrast, |button| {
+                button
+                    .hover(move |style| style.bg(library_fill(palette, Fill::Header)))
+                    .active(move |style| style.bg(library_fill(palette, Fill::Card)))
+            })
             .role(Role::RadioButton)
             .aria_toggled(if selected {
                 Toggled::True
@@ -1733,7 +1806,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                 div()
                     .min_h(px(68.0))
                     .rounded(px(5.0))
-                    .bg(rgba(palette.surface))
+                    .bg(library_fill(palette, Fill::Card))
                     .px(px(16.0))
                     .py(px(8.0))
                     .flex()
@@ -1802,7 +1875,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                 div()
                     .min_h(px(68.0))
                     .rounded(px(5.0))
-                    .bg(rgba(palette.surface))
+                    .bg(library_fill(palette, Fill::Card))
                     .px(px(16.0))
                     .flex()
                     .items_center()

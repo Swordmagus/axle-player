@@ -4,6 +4,10 @@ See [the shared playback client](../playback_client/README.md) for the controlle
 
 The Windows frontend uses GPUI from the Zed 1.31.0 revision pinned in **Build.ps1**. The C++ bridge shares the existing playback controller and presentation policy. Its two validated routes are the project's LibVLC worker and the in-process DirectShow graph using LAV Filters and MPC Video Renderer. The MPC-HC compatibility route is available for workflows using the original player's advanced features.
 
+On an active Windows HDR output reporting at least 10 bits per component and BT.2020/PQ, the shell paints into a 16-bit floating-point linear scRGB texture and commits a matching DirectComposition surface. Windows performs the final display conversion. The recorded dark theme uses a 240-nit white. High Contrast uses the Windows white level. Ordinary SDR uses an 8-bit BGRA surface. The video layer retains the native decoder's presentation path.
+
+Set **MEDIA_PLAYER_COLOR_TRACE** to an absolute local file path before launching to record the selected render texture, actual DirectComposition texture, output color space, bit depth and white level. The trace follows the window across outputs. The project's **docs/v18/REFERENCE-HDR-UI.md** describes the shader checks and display measurements.
+
 The build uses Rust 1.100.1 with the **x86_64-pc-windows-gnullvm** target and the installed LLVM-MinGW compiler. GPUI's Windows renderer patch lives under **gpui_windows**. The release build uses FXC if available and the local D3DCompile driver otherwise.
 
 Run **Build.ps1** from PowerShell 7 with **BuildRoot** pointing to an isolated writable cache, **NativeSource** pointing to this checkout's **native** folder, **SharedProject** pointing to the project folder containing the read-only upstream inputs, and **RuntimeReceipt** pointing to the verified Geometry Candidate build receipt. The script stages the Rust crate with its pinned GPUI dependencies, builds the bridge, and writes the runtime and hash receipt. Add **-Offline** when dependencies are cached.
@@ -14,6 +18,7 @@ Run **Test-UI.ps1** with the release build receipt, a local video fixture longer
 
 ## Trying the player
 
+- During playback, open **Menus** for the six command groups. **Show menu bar** keeps the headings visible in a wide window. The existing Alt shortcuts also open their groups.
 - Double-click the shell for Home. Open files with Ctrl+O or drop local media into the window. The first item plays and the remaining files form the queue. The executable accepts multiple positional paths or repeated `--open` options. Use `--` before paths beginning with a hyphen. Open a DVD folder by itself with `--dvd`.
 - Use **Languages and subtitles** in playback or **More options** to choose tracks and subtitle files. Drop one SRT, SSA, ASS or VTT file to attach it to a ready engine that accepts external subtitles. Text styles apply to GPUI's native MPC text cues. Bitmap images and engine-rendered captions keep their own appearance.
 - Use the playlist's **More options**, right-click or Shift+F10 for Play, Add to play queue and Add files. Search clears a selection when it becomes hidden. Saving or extending a queue preserves repeated items.

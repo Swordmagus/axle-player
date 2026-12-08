@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     io::Write,
+    sync::RwLock,
     time::{Duration, Instant},
 };
+
 use windows::Win32::{
     Foundation::HWND,
     Graphics::{
@@ -13,6 +16,30 @@ use windows::Win32::{
         Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
     },
 };
+
+// A handle is present only while its renderer owns a validated FP16 UI target.
+static LINEAR_WINDOWS: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+
+/// Whether the current UI target for this window blends colors in linear scRGB.
+/// Unknown HWNDs and windows using the SDR target return false.
+pub fn uses_linear_composition(hwnd: usize) -> bool {
+    LINEAR_WINDOWS
+        .read()
+        .unwrap_or_else(|lock| lock.into_inner())
+        .contains(&hwnd)
+}
+
+pub(crate) fn set_linear_composition(hwnd: HWND, enabled: bool) -> bool {
+    let id = hwnd.0 as usize;
+    let mut windows = LINEAR_WINDOWS
+        .write()
+        .unwrap_or_else(|lock| lock.into_inner());
+    if enabled {
+        windows.insert(id)
+    } else {
+        windows.remove(&id)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -39,7 +66,7 @@ impl OutputColor {
             .then_some(if self.high_contrast != 0 {
                 self.sdr_white as f32 / 1000.0
             } else {
-                // Original AV1 at 18 s: Y'CbCr10 limited [588,512,512] = 239.81 cd/m².
+                // Original AV1 at 18 s: Y'CbCr10 limited [588,512,512] = 239.81 cd/mÂ².
                 240.0 / 80.0
             })
     }
@@ -120,6 +147,7 @@ impl ColorMonitor {
 
 // RgbaImage is an SDR byte API. Restore its premultiplied sRGB representation
 // from the FP16 readback, using the same paper white as the render.
+#[cfg(feature = "test-support")]
 pub(crate) fn read_rgba16(src: &[u8], dest: &mut [u8], white: f32) {
     fn half(lo: u8, hi: u8) -> f32 {
         let b = u16::from_le_bytes([lo, hi]);

@@ -44,7 +44,7 @@ index 4b5c3d6..cca572b 100644
          #[cfg(not(debug_assertions))]
          compile_shaders();
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..994ba5f 100644
+index ad733bd..c022384 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -56,16 +56,18 @@ index ad733bd..994ba5f 100644
          Graphics::{
              Direct3D::*,
              Direct3D11::*,
-@@ -21,6 +21,8 @@ use windows::{
+@@ -21,6 +21,10 @@ use windows::{
  };
  
  use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
-+use crate::display_color::{ColorMonitor, hdr_format, read_rgba16};
++#[cfg(feature = "test-support")]
++use crate::display_color::read_rgba16;
++use crate::display_color::{ColorMonitor, hdr_format, set_linear_composition};
 +use crate::video_plane::{PlaybackLayer, ResizeTrace};
  use crate::*;
  use gpui::*;
  
-@@ -43,6 +45,9 @@ pub(crate) struct DirectXRenderer {
+@@ -43,6 +47,9 @@ pub(crate) struct DirectXRenderer {
      globals: DirectXGlobalElements,
      pipelines: DirectXRenderPipelines,
      direct_composition: Option<DirectComposition>,
@@ -75,7 +77,7 @@ index ad733bd..994ba5f 100644
      font_info: &'static FontInfo,
  
      width: u32,
-@@ -68,8 +73,12 @@ pub(crate) struct DirectXRendererDevices {
+@@ -68,8 +75,12 @@ pub(crate) struct DirectXRendererDevices {
  }
  
  struct DirectXResources {
@@ -90,7 +92,7 @@ index ad733bd..994ba5f 100644
      render_target: Option<ID3D11Texture2D>,
      render_target_view: Option<ID3D11RenderTargetView>,
      depth_stencil_texture: ID3D11Texture2D,
-@@ -115,8 +124,81 @@ impl Drop for Annotation<'_> {
+@@ -115,8 +126,81 @@ impl Drop for Annotation<'_> {
  
  struct DirectComposition {
      comp_device: IDCompositionDevice,
@@ -174,7 +176,7 @@ index ad733bd..994ba5f 100644
  }
  
  impl DirectXRendererDevices {
-@@ -174,12 +256,7 @@ impl DirectXRenderer {
+@@ -174,15 +258,10 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -187,8 +189,12 @@ index ad733bd..994ba5f 100644
 +            Some(DirectComposition::new(&devices, hwnd).context("Creating DirectComposition")?)
          };
  
-         Ok(DirectXRenderer {
-@@ -190,6 +267,9 @@ impl DirectXRenderer {
+-        Ok(DirectXRenderer {
++        let mut renderer = DirectXRenderer {
+             hwnd,
+             atlas,
+             devices: Some(devices),
+@@ -190,11 +269,17 @@ impl DirectXRenderer {
              globals,
              pipelines,
              direct_composition,
@@ -198,7 +204,16 @@ index ad733bd..994ba5f 100644
              font_info: Self::get_font_info(),
              width: 1,
              height: 1,
-@@ -218,7 +298,8 @@ impl DirectXRenderer {
+             skip_draws: false,
+-        })
++        };
++        // Let the view build its very first scene for the selected target.
++        renderer.refresh_output_color()?;
++        Ok(renderer)
+     }
+ 
+     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+@@ -218,7 +303,8 @@ impl DirectXRenderer {
                  subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                  is_bgr: self.font_info.is_bgr as u32,
                  depth_scale,
@@ -208,7 +223,7 @@ index ad733bd..994ba5f 100644
              }],
          )?;
          unsafe {
-@@ -267,6 +348,8 @@ impl DirectXRenderer {
+@@ -267,6 +353,8 @@ impl DirectXRenderer {
                  .as_ref()
                  .expect("resources missing")
                  .swap_chain
@@ -217,7 +232,15 @@ index ad733bd..994ba5f 100644
                  .Present(0, DXGI_PRESENT(0))
          };
          result.ok().context("Presenting swap chain failed")
-@@ -323,10 +406,7 @@ impl DirectXRenderer {
+@@ -280,6 +368,7 @@ impl DirectXRenderer {
+     }
+ 
+     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
++        set_linear_composition(self.hwnd, false);
+         let disable_direct_composition = self.direct_composition.is_none();
+ 
+         unsafe {
+@@ -323,10 +412,7 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -229,16 +252,18 @@ index ad733bd..994ba5f 100644
          };
  
          self.atlas
-@@ -343,6 +423,8 @@ impl DirectXRenderer {
+@@ -343,7 +429,10 @@ impl DirectXRenderer {
          self.globals = globals;
          self.pipelines = pipelines;
          self.direct_composition = direct_composition;
 +        self.color_monitor = ColorMonitor::default();
 +        self.prepared_resize_trace = None;
          self.skip_draws = true;
++        self.refresh_output_color()?;
          Ok(())
      }
-@@ -351,14 +433,137 @@ impl DirectXRenderer {
+ 
+@@ -351,14 +440,162 @@ impl DirectXRenderer {
          &mut self,
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
@@ -249,7 +274,23 @@ index ad733bd..994ba5f 100644
              // and so likely do not have the textures anymore that are required for drawing
              return Ok(());
          }
-+        self.refresh_output_color()?;
++        if self.refresh_output_color()? {
++            // A monitor/color-mode change can arrive after GPUI built this
++            // frame's paint list. Rebuild once with the new blend-mode query.
++            use windows::Win32::{
++                Foundation::{LPARAM, WPARAM},
++                UI::WindowsAndMessaging::PostMessageW,
++            };
++            unsafe {
++                PostMessageW(
++                    Some(self.hwnd),
++                    WM_GPUI_FORCE_UPDATE_WINDOW,
++                    WPARAM(0),
++                    LPARAM(0),
++                )
++            }
++            .log_err();
++        }
 +        let begin = self
 +            .resize_trace
 +            .as_mut()
@@ -312,9 +353,9 @@ index ad733bd..994ba5f 100644
 +        self.color_monitor.invalidate();
 +    }
 +
-+    fn refresh_output_color(&mut self) -> Result<()> {
++    fn refresh_output_color(&mut self) -> Result<bool> {
 +        let Some(profile) = self.color_monitor.poll(self.hwnd) else {
-+            return Ok(());
++            return Ok(false);
 +        };
 +        let devices = self.devices.as_ref().context("devices missing")?;
 +        let resources = self.resources.as_mut().context("resources missing")?;
@@ -325,8 +366,11 @@ index ad733bd..994ba5f 100644
 +                if let Err(error) = comp.select_color(devices, resources, white) {
 +                    log::warn!("GPUI color surface could not be selected: {error:#}");
 +                    reason = "surface-fallback";
-+                    if hdr_format(resources.format) {
-+                        comp.select_color(devices, resources, 0.0)?;
++                    if hdr_format(resources.format)
++                        && let Err(error) = comp.select_color(devices, resources, 0.0)
++                    {
++                        set_linear_composition(self.hwnd, false);
++                        return Err(error);
 +                    }
 +                }
 +            }
@@ -348,7 +392,13 @@ index ad733bd..994ba5f 100644
 +            resources.sc_rgb_white,
 +            reason,
 +        );
-+        Ok(())
++        let linear = hdr_format(desc.Format)
++            && resources.sc_rgb_white > 0.0
++            && self
++                .direct_composition
++                .as_ref()
++                .is_some_and(|comp| hdr_format(comp.chrome_format));
++        Ok(set_linear_composition(self.hwnd, linear))
 +    }
 +
 +    pub(crate) fn commit_prepared_composition(&mut self) -> Result<()> {
@@ -377,7 +427,7 @@ index ad733bd..994ba5f 100644
      }
  
      /// Clear the render target for `background_appearance` and encode every
-@@ -374,7 +579,11 @@ impl DirectXRenderer {
+@@ -374,7 +611,11 @@ impl DirectXRenderer {
          let depth_scale = quad_depth_scale(scene.quads.len());
          self.pre_draw(
              &match background_appearance {
@@ -390,7 +440,7 @@ index ad733bd..994ba5f 100644
                  _ => [0.0f32; 4],
              },
              depth_scale,
-@@ -492,9 +701,11 @@ impl DirectXRenderer {
+@@ -492,9 +733,11 @@ impl DirectXRenderer {
          // A CPU-readable copy of the render target.
          let mut desc = D3D11_TEXTURE2D_DESC::default();
          unsafe { render_target.GetDesc(&mut desc) };
@@ -404,7 +454,7 @@ index ad733bd..994ba5f 100644
              Usage: D3D11_USAGE_STAGING,
              BindFlags: 0,
              CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-@@ -510,7 +721,17 @@ impl DirectXRenderer {
+@@ -510,7 +753,17 @@ impl DirectXRenderer {
          let mut staging: Option<ID3D11Texture2D> = None;
          unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
          let staging = staging.context("creating staging texture")?;
@@ -423,7 +473,7 @@ index ad733bd..994ba5f 100644
  
          let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
          unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-@@ -526,13 +747,23 @@ impl DirectXRenderer {
+@@ -526,13 +779,23 @@ impl DirectXRenderer {
              for row in 0..height as usize {
                  let s = src.add(row * mapped.RowPitch as usize);
                  let d = pixels.as_mut_ptr().add(row * row_bytes);
@@ -450,7 +500,7 @@ index ad733bd..994ba5f 100644
          }
          image::RgbaImage::from_raw(width, height, pixels)
              .context("Failed to build RgbaImage from staging readback")
-@@ -574,13 +805,27 @@ impl DirectXRenderer {
+@@ -574,13 +837,27 @@ impl DirectXRenderer {
          if self.width == width && self.height == height {
              return Ok(());
          }
@@ -480,7 +530,7 @@ index ad733bd..994ba5f 100644
          resources.render_target.take();
          resources.render_target_view.take();
  
-@@ -588,20 +833,22 @@ impl DirectXRenderer {
+@@ -588,20 +865,22 @@ impl DirectXRenderer {
          // The app might have moved to a monitor that's attached to a different graphics device.
          // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
          // But here we just return the error, because we are handling device lost scenarios elsewhere.
@@ -515,7 +565,7 @@ index ad733bd..994ba5f 100644
  
          unsafe {
              devices.device_context.OMSetRenderTargets(
-@@ -911,16 +1158,14 @@ impl DirectXResources {
+@@ -911,16 +1190,14 @@ impl DirectXResources {
          hwnd: HWND,
          disable_direct_composition: bool,
      ) -> Result<Self> {
@@ -538,7 +588,7 @@ index ad733bd..994ba5f 100644
  
          let (
              render_target,
-@@ -928,17 +1173,28 @@ impl DirectXResources {
+@@ -928,17 +1205,28 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -570,7 +620,7 @@ index ad733bd..994ba5f 100644
      }
  
      #[inline]
-@@ -954,14 +1210,35 @@ impl DirectXResources {
+@@ -954,14 +1242,35 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -607,7 +657,7 @@ index ad733bd..994ba5f 100644
  }
  
  impl DirectXRenderPipelines {
-@@ -1035,23 +1312,209 @@ impl DirectXRenderPipelines {
+@@ -1035,23 +1344,209 @@ impl DirectXRenderPipelines {
  }
  
  impl DirectComposition {
@@ -825,7 +875,7 @@ index ad733bd..994ba5f 100644
          }
          Ok(())
      }
-@@ -1097,7 +1560,8 @@ struct GlobalParams {
+@@ -1097,7 +1592,8 @@ struct GlobalParams {
      subpixel_enhanced_contrast: f32,
      is_bgr: u32,
      depth_scale: f32,
@@ -835,7 +885,15 @@ index ad733bd..994ba5f 100644
  }
  
  #[derive(Clone, Copy, Debug, Default)]
-@@ -1343,32 +1807,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1331,6 +1827,7 @@ impl OpaqueQuadPipeline {
+ 
+ impl Drop for DirectXRenderer {
+     fn drop(&mut self) {
++        set_linear_composition(self.hwnd, false);
+         #[cfg(debug_assertions)]
+         if let Some(devices) = &self.devices {
+             report_live_objects(&devices.device).ok();
+@@ -1343,32 +1840,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
  
@@ -868,7 +926,7 @@ index ad733bd..994ba5f 100644
  fn create_swap_chain(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1403,9 +1841,10 @@ fn create_swap_chain(
+@@ -1403,9 +1874,10 @@ fn create_swap_chain(
  #[inline]
  fn create_resources(
      devices: &DirectXRendererDevices,
@@ -880,7 +938,7 @@ index ad733bd..994ba5f 100644
  ) -> Result<(
      ID3D11Texture2D,
      Option<ID3D11RenderTargetView>,
-@@ -1414,7 +1853,7 @@ fn create_resources(
+@@ -1414,7 +1886,7 @@ fn create_resources(
      D3D11_VIEWPORT,
  )> {
      let (render_target, render_target_view) =
@@ -889,7 +947,7 @@ index ad733bd..994ba5f 100644
      let (depth_stencil_texture, depth_stencil_view) =
          create_depth_stencil_texture_and_view(&devices.device, width, height)?;
      let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-@@ -1429,10 +1868,33 @@ fn create_resources(
+@@ -1429,10 +1901,33 @@ fn create_resources(
  
  #[inline]
  fn create_render_target_and_its_view(
@@ -1382,7 +1440,7 @@ index d7511dc..abb2a0e 100644
                  }
              }
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..553b427 100644
+index e7a45a0..4adea4a 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
 @@ -16,6 +16,8 @@ mod platform;
@@ -1394,10 +1452,11 @@ index e7a45a0..553b427 100644
  mod vsync;
  mod window;
  mod wrapper;
-@@ -39,5 +41,6 @@ pub(crate) use window::*;
+@@ -39,5 +41,7 @@ pub(crate) use window::*;
  pub(crate) use wrapper::*;
  
  pub use platform::WindowsPlatform;
++pub use display_color::uses_linear_composition;
 +pub use video_plane::{LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
  
  pub(crate) use windows::Win32::Foundation::HWND;

@@ -1,7 +1,7 @@
 use std::{fs, io, path::Path};
 
 use gpui::{Background, Rgba, WindowAppearance, linear_color_stop, linear_gradient, rgb};
-use windows::UI::ViewManagement::{UIColorType, UISettings};
+use windows::UI::ViewManagement::{AccessibilitySettings, UIColorType, UISettings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -82,6 +82,7 @@ pub struct Appearance {
     pub theme: Theme,
     pub system_accent: bool,
     system_light: bool,
+    high_contrast: bool,
     accents: Option<(u32, u32)>,
 }
 
@@ -119,6 +120,9 @@ impl Appearance {
     }
 
     pub fn update_system(&mut self, window: WindowAppearance) {
+        self.high_contrast = AccessibilitySettings::new()
+            .and_then(|settings| settings.HighContrast())
+            .unwrap_or_default();
         self.system_light = matches!(
             window,
             WindowAppearance::Light | WindowAppearance::VibrantLight
@@ -176,6 +180,7 @@ impl Appearance {
         if light {
             Palette {
                 light,
+                high_contrast: self.high_contrast,
                 accent,
                 accent_ink,
                 system,
@@ -194,6 +199,7 @@ impl Appearance {
         } else {
             Palette {
                 light,
+                high_contrast: self.high_contrast,
                 accent,
                 accent_ink,
                 system,
@@ -230,6 +236,7 @@ fn write(root: Option<&Path>, name: &str, value: &str) -> io::Result<()> {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub light: bool,
+    pub high_contrast: bool,
     pub accent: u32,
     pub accent_ink: u32,
     pub system: Option<u32>,

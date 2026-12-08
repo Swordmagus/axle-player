@@ -25,7 +25,7 @@ use crate::{
 
 // Dark playback surface in the pre-GPUI project's reference transport palette.
 const VIDEO_OVERLAY: u32 = 0x1c1c1cb3;
-const ACCENT: u32 = 0xff8233;
+const ACCENT: u32 = 0xff8232;
 const INK: u32 = 0xffffff;
 const MUTED: u32 = 0xc6c6c6;
 const TRANSPORT_HIDE_OFFSET: f32 = 104.0;
@@ -265,7 +265,13 @@ fn caption_button(
 
 fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
     if view.now_playing && !view.mini_player(fullscreen) && view.state.video_source().is_some() {
-        rgba(VIDEO_OVERLAY)
+        if gpui_windows::uses_linear_composition(view.hwnd) {
+            // The 183 s playback matte is 2.511 nits over black at 240-nit white.
+            // Keep the 70% scrim so the picture underneath still shows through.
+            gpui::Rgba { r: 0.12787, g: 0.12787, b: 0.12787, a: 179.0 / 255.0 }
+        } else {
+            rgba(VIDEO_OVERLAY)
+        }
     } else {
         rgb(view.palette().chrome)
     }
@@ -469,7 +475,9 @@ fn slider_thumb(
     });
     let (diameter, animating) = transition.sample(now);
     if animating && transition.from != transition.to { window.request_animation_frame(); }
-    let fill = if !enabled {
+    let fill = if !enabled && dark_linear_transport(view, palette) {
+        0x575958ff
+    } else if !enabled {
         if palette.light { 0x00000037 } else { 0xffffff28 }
     } else {
         (palette.accent << 8) | if pressed { 0xcc } else if motion.hovered { 0xe6 } else { 0xff }
@@ -484,7 +492,17 @@ fn slider_thumb(
         })))
 }
 
-fn slider_track(palette: Palette, enabled: bool) -> gpui::Rgba {
+fn dark_linear_transport(view: &MediaApp, palette: Palette) -> bool {
+    !palette.light && !palette.high_contrast && gpui_windows::uses_linear_composition(view.hwnd)
+}
+
+fn slider_track(view: &MediaApp, enabled: bool) -> gpui::Rgba {
+    let palette = view.palette();
+    if dark_linear_transport(view, palette) {
+        // Original 257 s rail over a black band and the brighter dialog.
+        // Fit in linear light to preserve the picture beneath the rail.
+        return if enabled { rgba(0xf7f7f759) } else { rgb(0x5b5e61) };
+    }
     rgba(match (palette.light, enabled) {
         (true, true) => 0x00000072,
         (true, false) => 0x00000051,
@@ -535,7 +553,7 @@ fn timeline(
                 .right(px(0.0))
                 .h(px(4.0))
                 .rounded_full()
-                .bg(slider_track(view.palette(), view.state.can_seek())),
+                .bg(slider_track(view, view.state.can_seek())),
         )
         .child(
             div()
@@ -678,6 +696,22 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
         0x0bffffff
     };
     let background = (argb << 8) | (argb >> 24);
+    let linear = dark_linear_transport(view, palette);
+    let background = if !linear {
+        background
+    } else if has_media {
+        // The translucent normal face measures 42 sRGB on the dark footer.
+        [0xe8e8e804, 0xe8e8e806, 0xe8e8e802][state]
+    } else {
+        0x333439ff
+    };
+    let (disabled_ink, disabled_outline) = if linear {
+        (0x77797dff, 0x3f4046ff)
+    } else if palette.light {
+        (0x0000005c, 0x0000000f)
+    } else {
+        (0xffffff5d, 0xffffff14)
+    };
     let playing = view.state.playing();
     let icon = if playing { "\u{e62e}" } else { "\u{f5b0}" };
     button(
@@ -694,9 +728,9 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
     .rounded_full()
     .when(!has_media, |item| {
         item.opacity(1.0)
-            .text_color(rgba(if palette.light { 0x0000005c } else { 0xffffff5d }))
+            .text_color(rgba(disabled_ink))
             .border(px(border))
-            .border_color(rgba(if palette.light { 0x0000000f } else { 0xffffff14 }))
+            .border_color(rgba(disabled_outline))
     })
     .when(has_media && palette.system.is_none(), |button| {
         button.child(
@@ -1014,6 +1048,10 @@ fn transport(
         .when(!view.now_playing && !preview, |panel| {
             panel.bg(rgb(view.palette().chrome))
         })
+        .when(!view.now_playing, |panel| {
+            let seam = if view.palette().light { 0xc9c9ce } else { 0x1b1c22 };
+            panel.child(div().absolute().left(px(0.0)).right(px(0.0)).top(px(0.0)).h(px(1.0)).bg(rgb(seam)))
+        })
         .when(preview, |panel| {
             let fill = || div().absolute().bg(rgb(view.palette().chrome));
             panel
@@ -1115,8 +1153,10 @@ fn home_welcome(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Stat
     let artwork = if available >= 720.0 { 264.0 } else { 168.0 };
     let stack = available < 420.0;
     div().id("home-welcome").min_h_0().overflow_y_scroll().flex_1().child(
-        div().min_h_full().flex().items_center().justify_center().child(
-            div().w_full().max_w(px(680.0)).flex().items_center()
+        div().min_h_full().flex().items_center().justify_center()
+            .when(available >= 720.0, |row| row.pt(px(44.0)))
+            .child(
+            div().w_full().max_w(px(670.0)).flex().items_center()
                 .when(stack, |panel| panel.flex_col())
                 .gap(px(if available >= 720.0 { 32.0 } else { 12.0 }))
                 .py(px(12.0))
@@ -1141,30 +1181,33 @@ fn navigation_marker(
     let Some((old, progress)) = transition else {
         return (page == selected).then_some(resting);
     };
-    // In the recording the old indicator stretches towards the destination
-    // for 180 ms. The new one then contracts in place over the next 420 ms.
+    // The recorded indicator stretches at its origin, changes rows, then holds
+    // its length at the destination until the last 130 ms of the transition.
     let forward = (selected as usize) > (old as usize);
-    if progress < 0.3 {
+    let seconds = progress * 0.6;
+    if seconds < 0.183 {
         if page != old {
             return None;
         }
-        let t = (progress / 0.3).clamp(0.0, 1.0);
-        let extension = 10.0 * (1.0 - (1.0 - t).powi(3));
+        let t = (seconds / 0.026).clamp(0.0, 1.0);
+        let extension = 8.0 * (1.0 - (1.0 - t).powi(3))
+            + 2.0 * ((seconds - 0.115) / 0.04).clamp(0.0, 1.0);
         return Some((
             if forward { 10.0 } else { 10.0 - extension },
             16.0 + extension,
-            1.0 - 0.35 * t,
+            1.0,
         ));
     }
     if page != selected {
         return None;
     }
-    let t = ((progress - 0.3) / 0.7).clamp(0.0, 1.0);
-    let extension = 10.0 * (1.0 - t * t * (3.0 - 2.0 * t));
+    let retract = ((seconds - 0.47) / 0.13).clamp(0.0, 1.0);
+    let extension = 10.0 * (1.0 - retract) / (1.0 + 2.1 * retract);
+    let fade = ((seconds - 0.183) / 0.20).clamp(0.0, 1.0);
     Some((
         if forward { 10.0 - extension } else { 10.0 },
         16.0 + extension,
-        0.65 + 0.35 * t,
+        1.0 - 0.4 * (1.0 - fade).powi(2),
     ))
 }
 
@@ -1334,7 +1377,7 @@ fn library(
             .child(div().w_full().h(px(1.0)).bg(rgba(palette.border)))
             .children(pages[3..].iter().map(|&(page, icon)| item(page, icon)))
             .child(div().flex_1())
-            .child(item(Page::Settings, "\u{e713}"))
+            .child(item(Page::Settings, "\u{e713}").mb(px(1.0)))
     };
     let section = div()
         .id("library")
@@ -2726,7 +2769,7 @@ fn volume_popup(
                 .w_full()
                 .h(px(4.0))
                 .rounded_full()
-                .bg(slider_track(palette, true)),
+                .bg(slider_track(view, true)),
         )
         .child(
             div()
@@ -2807,6 +2850,7 @@ fn volume_popup(
             ),
         palette,
     )
+    .when(dark_linear_transport(view, palette), |panel| panel.bg(rgb(0x2e2e2e)))
 }
 
 fn entry_dialog(
