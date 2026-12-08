@@ -71,7 +71,80 @@ def settled_reference(directory, proof, run, name, rect, same_execution):
     raise ValueError(f"{name}: no independent matching capture after the full reveal interval")
 
 
-def observe(directory, run, name, rect, start, stop, frequency, fresh, reference):
+class AudioFocusRow:
+    """The Right-key case selects Audio track, the first enabled row of the Audio menu."""
+
+    def __init__(self, end, rest, scale):
+        self.end, self.rest = end, rest
+        h, w = end.shape[:2]
+        dip = lambda n: round(n * scale)
+        if abs(h - 209 * scale) > 2 or abs(w - 250 * scale) > 2:
+            raise ValueError("Unexpected Audio panel geometry")
+        # A 1-DIP border and 4-DIP padding enclose six 32-DIP rows.
+        # Increase volume has a 7-DIP separator immediately before it.
+        self.row = np.zeros((h, w), dtype=bool)
+        self.row[dip(5):dip(37), dip(5):w-dip(5)] = True
+        self.flat_probe = np.s_[dip(12):dip(28), w//2:round(w*.72)]
+        self.start = np.median(rest[self.flat_probe], axis=(0, 1))
+        self.goal = np.median(end[self.flat_probe], axis=(0, 1))
+        self.flat = self.row & (delta(end, self.goal) <= 2)
+        self.nonfocus_rows = [(dip(y), dip(y+32)) for y in (37, 69, 108, 140, 172)]
+        self.rest_ink = delta(rest, self.start) > 12
+        self.ink = [np.s_[dip(5):dip(37), dip(5):round(w*.8)],
+                    np.s_[dip(5):dip(37), w-dip(32):w-dip(5)]]
+
+    def measure(self, current, distinct):
+        now = np.median(current[self.flat_probe], axis=(0, 1))
+        span = self.goal - self.start
+        progress = float(np.dot(now-self.start, span)/max(1.0, float(np.dot(span, span))))
+        predicted = self.start + np.clip(progress, 0, 1)*span
+        raw_match = delta(current, self.end) <= 4
+        # Only the settled brush's flat pixels change expectation. The ink,
+        # rounded edge, other five rows, panel border and divider stay strict.
+        modeled = np.where(self.flat, delta(current, now) <= 4, raw_match)
+        local_match = delta(current, self.rest) <= 4
+        scores = []
+        for region in self.ink:
+            # Half-contrast ink masks keep antialiased strokes registered while
+            # the selected label gains opacity. Check its contrast as well.
+            expected = delta(self.end[region], self.goal)
+            seen = delta(current[region], now)
+            goal_peak, seen_peak = float(expected.max()), float(seen.max())
+            a, b = expected > goal_peak*.5, seen > seen_peak*.5
+            dice = 2*int((a & b).sum())/max(1, int(a.sum()+b.sum()))
+            scores.append(dict(dice=round(dice, 4), referencePixels=int(a.sum()),
+                               contrastRatio=round(seen_peak/max(1, goal_peak), 4)))
+        stationary = distinct & ~self.row
+        return dict(fillBgr8=now.tolist(), endpointDistance=float(np.abs(now-self.goal).max()),
+                    brushSegmentError=float(np.abs(predicted-now).max()),
+                    modeledMatch=float(modeled[distinct].mean()),
+                    flatCoverage=float((delta(current, now)[self.flat] <= 4).mean()),
+                    stationaryMatch=float(raw_match[stationary].mean()),
+                    localRowMatch=[float(local_match[y:b].mean()) for y, b in self.nonfocus_rows],
+                    localRowInkMatch=[float(local_match[y:b][self.rest_ink[y:b]].mean())
+                                      for y, b in self.nonfocus_rows],
+                    label=scores[0], chevron=scores[1])
+
+    def checks(self, samples, animations):
+        if not samples:
+            return dict(keyboardSelectionObserved=False)
+        rows = [s["focus"] for s in samples]
+        distance = [r["endpointDistance"] for r in rows]
+        return dict(
+            distinctFocusBrush=float(np.abs(self.goal-self.start).max()) > 4
+                              and int(self.flat.sum()) > int(self.row.sum())*.60,
+            stationaryRows=all(r["stationaryMatch"] >= .94 and min(r["localRowMatch"]) >= .94
+                               and min(r["localRowInkMatch"]) >= .94 for r in rows),
+            selectedInk=all(all(i["referencePixels"] >= 5 and i["dice"] >= .94
+                            and .70 <= i["contrastRatio"] <= 1.30 for i in (r["label"], r["chevron"])) for r in rows),
+            selectedBrush=all(r["brushSegmentError"] <= 2 and r["flatCoverage"] >= .94 for r in rows),
+            selectionCompletes=distance[-1] <= 1 and all(b <= a+1 for a, b in zip(distance, distance[1:]))
+                              and all(s["focus"]["endpointDistance"] <= 1 for s in samples
+                                      if not animations or s["ms"]-samples[0]["ms"] >= 83),
+            wholePanelMatchesSelection=all(r["modeledMatch"] >= .94 for r in rows))
+
+
+def observe(directory, run, name, rect, start, stop, frequency, fresh, reference, unselected=None):
     folder = directory/run["engine"]/"wgc-frames"
     w, h = run["menuClient"]
     scale = run["menuDpiScale"]
@@ -99,6 +172,11 @@ def observe(directory, run, name, rect, start, stop, frequency, fresh, reference
     previous_stamp, previous_row = saved_before[-1]
     before = sample(previous_row)
     end = reference[0] if reference else sample(saved[-1][1])
+    focus = None
+    if unselected is not None:
+        if reference is None and ms(saved[-1][0]) < 300:
+            raise ValueError("The keyboard fill needs a settled frame; supply --settled-reference")
+        focus = AudioFocusRow(end, sample({"n": unselected}), scale)
     inset = max(2, round(8 * scale))
     interior = end[inset:-inset, inset:-inset]
     tone = np.median(interior.reshape(-1, 3), axis=0)
@@ -126,6 +204,8 @@ def observe(directory, run, name, rect, start, stop, frequency, fresh, reference
                 count, coverage = matte(before, end, current, dy, tone, inset)
                 evidence.update(state="target", inkOffsetPx=int(dy), matteProbes=count,
                                 matteMatch=round(coverage, 5))
+                if focus is not None:
+                    evidence["focus"] = focus.measure(current, distinct)
         results.append(evidence)
     visible = [r for r in results if r["state"] == "target"]
     first = visible[0] if visible else None
@@ -145,7 +225,10 @@ def observe(directory, run, name, rect, start, stop, frequency, fresh, reference
             abs(r["inkOffsetPx"]) <= max(1, round(scale)) for r in visible)
     if reference:
         checks["independentSettledShapeAndInk"] = bool(visible) and all(
-            r["glyphDice"] >= .88 and r["settledMatch"] >= .94 for r in visible)
+            r["glyphDice"] >= .88 and (r["focus"]["modeledMatch"] if focus else r["settledMatch"]) >= .94
+            for r in visible)
+    if focus:
+        checks.update(focus.checks(visible, run["clientAnimations"]))
     storage = read_csv(folder/"storage.csv")[-1]
     checks["captureStorage"] = storage["limitReached"] == "0" and storage["ioFailed"] == "0"
     gaps = np.diff([previous_stamp, *[s for s, _ in saved]]) * 1000/frequency
@@ -156,6 +239,9 @@ def observe(directory, run, name, rect, start, stop, frequency, fresh, reference
                 acquired=len(after), archived=len(saved), settledBodyBgr8=tone.tolist(),
                 settledUniformInteriorFraction=round(plateau, 4),
                 precedingFrame=int(previous_row["n"]),
+                keyboardFocusReference=(dict(unselectedAudioFrame=unselected,
+                    unselectedSha256=digest(folder/f"f{unselected}.xpress"),
+                    restBgr8=focus.start.tolist(), settledBgr8=focus.goal.tolist()) if focus else None),
                 independentSettledReference=reference[1] if reference else None, samples=results)
 
 
@@ -197,8 +283,17 @@ def main():
         for n, rect, start, stop, first in cases:
             reference = settled_reference(args.settled_reference, proof, run, n, rect, same_execution) if (
                 args.settled_reference and not first) else None
+            unselected = None
+            if n == "audio-key":
+                hover = next(c for c in results if c["case"] == "audio-hover")
+                if hover["popupClientPhysicalXYWH"] != rect:
+                    raise ValueError("Keyboard and pointer Audio bounds differ")
+                candidates = [s for s in hover["samples"] if s["state"] == "target" and s["inkOffsetPx"] == 0]
+                if not candidates:
+                    raise ValueError("An independently placed Audio hover is required")
+                unselected = candidates[-1]["frame"]
             results.append(observe(directory, run, n, rect, start, stop, proof["qpcFrequency"],
-                                   first, reference))
+                                   first, reference, unselected))
         output["runs"].append(dict(engine=run["engine"], dpiScale=run["menuDpiScale"],
                                    hashes={p.name:digest(p) for p in (base/"capture-marks.csv",
                                           base/"wgc-frames/frames.csv",base/"wgc-frames/storage.csv")},
