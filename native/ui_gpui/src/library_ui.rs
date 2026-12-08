@@ -38,9 +38,9 @@ pub fn command_button(
         rgba(palette.hover)
     };
     button(id, label.clone(), command, true, cx)
-        .px(px(11.0))
+        .px(px(12.0))
         .flex_none()
-        .gap(px(7.0))
+        .gap(px(8.0))
         .bg(fill)
         .hover(move |style| style.bg(hover))
         .active(move |style| {
@@ -113,7 +113,7 @@ fn gradient_art(page: Page) -> Arc<RenderImage> {
         let shapes = [
             r#"<path d="M67 116V41l55-18v75M67 63l55-18"/><ellipse cx="50" cy="118" rx="17" ry="14"/><ellipse cx="105" cy="100" rx="17" ry="14"/>"#,
             r#"<rect x="23" y="31" width="114" height="96" rx="12"/><path d="M23 54h114m-86-23v23m30-23v23m30-23v23M71 73l25 15-25 15Z"/>"#,
-            r#"<path d="M33 45h94M41 29h78"/><rect x="25" y="62" width="110" height="69" rx="10"/><path d="M50 84h60M50 103h44"/>"#,
+            r#"<path d="M35 7h90"/><rect x="14" y="27" width="132" height="126" rx="14"/><circle cx="80" cy="90" r="45"/><circle cx="80" cy="90" r="8"/>"#,
         ];
         shapes.map(|shape| {
             let svg = format!(
@@ -223,11 +223,12 @@ fn checkbox(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,
+    over_art: bool,
     command: Command,
     palette: Palette,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
-    ui_button(id, label, command, true, cx)
+    button(id, label, command, true, cx)
         .role(Role::CheckBox)
         .aria_toggled(if checked {
             Toggled::True
@@ -238,10 +239,11 @@ fn checkbox(
         .flex_none()
         .child(
             div()
-                .size(px(19.0))
+                .size(px(20.0))
                 .rounded(px(4.0))
                 .border_1()
-                .border_color(rgb(0x909399))
+                .border_color(rgb(palette.muted))
+                .when(over_art, |box_| box_.bg(gpui::black().opacity(0.55)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -275,10 +277,54 @@ fn duration_caption(milliseconds: u64) -> String {
     }
 }
 
+// The reference presenter gives its image four DIPs on each side. On the
+// recorded 96-DPI desktop, adjacent 224 x 126 pictures start 234 pixels
+// apart horizontally and 194 vertically. Music uses the square cover.
+#[derive(Clone, Copy)]
+struct CardLayout {
+    image_width: f32,
+    image_height: f32,
+    columns: usize,
+    song: bool,
+}
+
+impl CardLayout {
+    fn new(page: Page, available: f32) -> Self {
+        if page == Page::Music {
+            return Self {
+                image_width: 40.0,
+                image_height: 40.0,
+                columns: 1,
+                song: true,
+            };
+        }
+        let video = page == Page::Videos;
+        let image_width = available.max(1.0).min(if video { 224.0 } else { 160.0 });
+        let columns = ((available + 10.0) / (image_width + 10.0)).floor().max(1.0) as usize;
+        Self {
+            image_width,
+            image_height: if video {
+                image_width * 9.0 / 16.0
+            } else {
+                image_width
+            },
+            columns,
+            song: false,
+        }
+    }
+    fn row_height(self) -> f32 {
+        if self.song {
+            52.0
+        } else {
+            self.image_height + 68.0
+        }
+    }
+}
+
 fn gallery_tile(
     view: &MediaApp,
     card: LibraryCard,
-    width: f32,
+    layout: CardLayout,
     selection_mode: bool,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
@@ -325,13 +371,123 @@ fn gallery_tile(
         .card_path(view.page, card)
         .is_some_and(|path| view.browser.selected.contains(path));
     let palette = view.palette();
-    let aspect = width * 0.5625;
+    let picture_height = layout.image_height;
     let menu = Menu::LibraryCard(card);
     let menu_open = view.menu_anchor() == Some(menu);
+    if layout.song {
+        let check = checkbox(
+            "select-library-item",
+            format!("Select {title}"),
+            selected,
+            false,
+            Command::ToggleSelected(card),
+            palette,
+            cx,
+        );
+        let more = ui_button(
+            "card-options",
+            format!("More options for {title}"),
+            Command::ToggleMenu(menu),
+            true,
+            cx,
+        )
+        .size(px(32.0))
+        .child(glyph("\u{e712}", 14.0));
+        let more = track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu);
+        return div()
+            .id(("song", id.1))
+            .group(CARD_HOVER)
+            .relative()
+            .w_full()
+            .h(px(layout.row_height()))
+            .flex()
+            .items_center()
+            .px(px(6.0))
+            .gap(px(6.0))
+            .rounded(px(4.0))
+            .hover(move |style| style.bg(rgba(palette.hover)))
+            .when(selected, |row| row.bg(rgba(palette.surface)))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.command(Command::ToggleMenu(menu), window, cx);
+                }),
+            )
+            .child(check.when(!selection_mode, |check| {
+                check
+                    .opacity(0.0)
+                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
+                    .focus_visible(move |style| style.opacity(1.0).border_color(rgb(palette.text)))
+            }))
+            .child(
+                button(
+                    id,
+                    title.clone(),
+                    if selection_mode {
+                        Command::ToggleSelected(card)
+                    } else {
+                        action
+                    },
+                    true,
+                    cx,
+                )
+                .justify_start()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .gap(px(12.0))
+                .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+                .child(
+                    div()
+                        .size(px(layout.image_width))
+                        .flex_none()
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .bg(rgba(palette.surface))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(thumbnail.is_none(), |art| {
+                            art.child(glyph(icon, 20.0).text_color(rgb(palette.muted)))
+                        })
+                        .when_some(thumbnail, |art, image| {
+                            art.child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+                        }),
+                )
+                .child(div().min_w_0().flex_1().truncate().child(title.clone()))
+                .when_some(detail, |row, caption| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(rgb(palette.muted))
+                            .child(caption),
+                    )
+                }),
+            )
+            .when(!selection_mode, |row| {
+                row.child(
+                    ui_button(
+                        "play-card",
+                        format!("Play {title}"),
+                        Command::PlayLibraryCard(card),
+                        true,
+                        cx,
+                    )
+                    .size(px(32.0))
+                    .child(glyph("\u{e768}", 14.0))
+                    .opacity(0.0)
+                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
+                    .focus_visible(move |style| style.opacity(1.0).border_color(rgb(palette.text))),
+                )
+                .child(more)
+            });
+    }
     let floating = |button: Stateful<Div>| {
         button
             .absolute()
-            .top(px(aspect - 39.0))
+            .top(px(picture_height - 35.0))
             .size(px(32.0))
             .rounded_full()
             .border_1()
@@ -362,7 +518,7 @@ fn gallery_tile(
         view,
         menu,
     ))
-    .right(px(9.0));
+    .right(px(12.0));
     div()
         .id((
             "media-tile",
@@ -370,11 +526,12 @@ fn gallery_tile(
         ))
         .group(CARD_HOVER)
         .relative()
-        .w(px(width))
-        .h(px(aspect + 54.0))
+        .w(px(layout.image_width + 8.0))
+        .h(px(layout.row_height() - 4.0))
         .flex_none()
         .rounded(px(5.0))
-        .when(selected, |tile| tile.bg(rgba(palette.hover)))
+        .hover(move |style| style.bg(rgba(palette.hover)))
+        .when(selected, |tile| tile.bg(rgba(palette.surface)))
         .when(!selection_mode, |tile| {
             tile.on_mouse_down(
                 gpui::MouseButton::Right,
@@ -385,7 +542,7 @@ fn gallery_tile(
             )
         })
         .child(
-            ui_button(
+            button(
                 id,
                 title.clone(),
                 if selection_mode {
@@ -398,32 +555,38 @@ fn gallery_tile(
             )
             .h_full()
             .w_full()
+            .pt(px(4.0))
+            .px(px(4.0))
+            .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
             .justify_start()
             .items_start()
             .flex_col()
             .child(
                 div()
-                    .h(px(aspect))
+                    .h(px(picture_height))
+                    .flex_none()
                     .w_full()
                     .rounded(px(4.0))
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(rgba(palette.border))
-                    .bg(rgb(palette.chrome))
+                    .bg(rgba(palette.surface))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(thumbnail.is_none(), |image| image.child(glyph(icon, 40.0)))
+                    .when(thumbnail.is_none(), |image| {
+                        image.child(glyph(icon, 42.0).text_color(rgb(palette.muted)))
+                    })
                     .when_some(thumbnail, |image, data| {
                         image.child(img(data).size_full().object_fit(gpui::ObjectFit::Cover))
                     }),
             )
             .child(
                 div()
-                    .mt(px(5.0))
+                    .mt(px(4.0))
                     .px(px(4.0))
                     .w_full()
-                    .truncate()
+                    .line_height(px(19.0))
+                    .line_clamp(2)
+                    .overflow_hidden()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title.clone()),
             )
@@ -432,6 +595,7 @@ fn gallery_tile(
                     div()
                         .px(px(4.0))
                         .text_size(px(12.0))
+                        .line_height(px(16.0))
                         .text_color(rgb(palette.muted))
                         .child(detail),
                 )
@@ -442,15 +606,15 @@ fn gallery_tile(
                 "select-library-item",
                 format!("Select {title}"),
                 selected,
+                true,
                 Command::ToggleSelected(card),
                 palette,
                 cx,
             )
             .absolute()
-            .top(px(8.0))
-            .left(px(8.0))
+            .top(px(12.0))
+            .left(px(12.0))
             .block_mouse_except_scroll()
-            .bg(rgba(0x181818c0))
             .when(!selection_mode && !menu_open, |button| {
                 button
                     .opacity(0.0)
@@ -470,10 +634,57 @@ fn gallery_tile(
                     )
                     .child(glyph("\u{e768}", 13.0)),
                 )
-                .left(px(9.0)),
+                .left(px(12.0)),
             )
             .child(more)
         })
+}
+
+pub(crate) fn show_properties(
+    view: &MediaApp,
+    window: &mut gpui::Window,
+    cx: &mut Context<MediaApp>,
+) {
+    let mut selection = view
+        .browser
+        .visible_cards(view.page, &view.library_query)
+        .into_iter()
+        .filter(|&card| {
+            view.browser
+                .card_path(view.page, card)
+                .is_some_and(|path| view.browser.selected.contains(path))
+        });
+    let Some(card) = selection.next() else {
+        return;
+    };
+    if selection.next().is_some() {
+        return;
+    }
+    let Some(path) = view.browser.card_path(view.page, card) else {
+        return;
+    };
+    let mut detail = path.display().to_string();
+    match card {
+        LibraryCard::Folder(index) => {
+            let count = view.browser.data.video_folders[index].count;
+            detail.push_str(&format!(
+                "\n{count} {}",
+                if count == 1 { "item" } else { "items" }
+            ));
+        }
+        LibraryCard::Media(_) => {
+            if let Some(Some(ms)) = view.browser.durations.get(path) {
+                detail.push_str(&format!("\nDuration {}", duration_caption(*ms)));
+            }
+        }
+    }
+    drop(window.prompt(
+        gpui::PromptLevel::Info,
+        "Properties",
+        Some(&detail),
+        &["OK"],
+        cx,
+    ));
 }
 
 fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
@@ -506,18 +717,30 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .px(px(12.0))
             .rounded(px(6.0))
             .bg(rgba(palette.surface))
+            .border_1()
+            .border_color(rgba(palette.border))
+            .shadow_sm()
             .child(checkbox(
                 "select-all",
                 "Select all",
                 selected == card_count,
+                false,
                 Command::SelectAllVisible,
                 palette,
                 cx,
             ))
-            .child(if selected == 1 {
-                "1 item selected".to_owned()
-            } else {
-                format!("{selected} items selected")
+            .child({
+                let noun = if folder_view {
+                    "item"
+                } else if view.page == Page::Music {
+                    "song"
+                } else {
+                    "video"
+                };
+                format!(
+                    "{selected} {noun}{} selected",
+                    if selected == 1 { "" } else { "s" }
+                )
             })
             .child(
                 ui_button(
@@ -553,9 +776,19 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                 view,
                 cx,
             ))
+            .when(selected == 1, |bar| {
+                bar.child(button(
+                    "library-properties",
+                    "Properties",
+                    "\u{e946}",
+                    Command::LibraryProperties,
+                    false,
+                ))
+            })
     } else {
         div()
             .id("library-actions")
+            .min_h(px(48.0))
             .flex()
             .flex_wrap()
             .items_center()
@@ -604,31 +837,34 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                 )
                 .px(px(10.0))
                 .gap(px(8.0))
-                .child("Sort by")
+                .child("Sort by:")
                 .child(div().text_color(rgb(palette.accent)).child(label))
                 .child(system_glyph("\u{e70d}", 11.0));
                 track_menu_anchor(menu_toggle(trigger, view, menu, cx), view, menu)
             })
     };
-    let tile = available.clamp(
-        128.0,
-        if view.page == Page::Videos {
-            224.0
-        } else {
-            160.0
-        },
-    );
-    let gap = 10.0;
-    let columns = ((available + gap) / (tile + gap)).floor().max(1.0) as usize;
+    let layout = CardLayout::new(view.page, available);
+    let columns = layout.columns;
     let folder = view.browser.folder.as_ref();
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .gap(px(14.0))
-        .pt(px(16.0))
-        .child(toolbar)
+        .gap(px(18.0))
+        .pt(px(8.0))
+        .child(if selected > 0 {
+            toolbar
+                .flex_none()
+                .with_animation(
+                    ("selected-toolbar", view.page_animation),
+                    Animation::new(Duration::from_millis(167)),
+                    |bar, t| bar.opacity(t),
+                )
+                .into_any_element()
+        } else {
+            toolbar.flex_none().into_any_element()
+        })
         .when(folder_view, |body| {
             body.when_some(folder, |body, path| {
                 body.child(
@@ -679,18 +915,19 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                                 LibraryCard::Folder(_) => None,
                             })
                             .collect::<Vec<_>>();
+                        view.request_thumbnails(request.clone(), cx);
                         view.queue_durations(request, cx);
                         range
                             .map(|row| {
                                 let first = row * columns;
                                 div()
                                     .flex()
-                                    .gap(px(gap))
-                                    .h(px(tile * 0.5625 + 64.0))
+                                    .gap(px(2.0))
+                                    .h(px(layout.row_height()))
                                     .children(
                                         cards[first..(first + columns).min(card_count)].iter().map(
                                             |&card| {
-                                                gallery_tile(view, card, tile, selected != 0, cx)
+                                                gallery_tile(view, card, layout, selected != 0, cx)
                                             },
                                         ),
                                     )
@@ -698,6 +935,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .when(!layout.song, |list| list.mx(px(-4.0)))
                 .flex_1()
                 .min_h(px(0.0)),
             )
@@ -715,7 +953,12 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         })
 }
 
-fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Stateful<Div> {
+fn playlist_tile(
+    view: &MediaApp,
+    index: usize,
+    layout: CardLayout,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
     let row = view.browser.playlist_row(index);
     let path = &view.browser.data.playlists[index];
     let selected = view.browser.playlist_selection(row);
@@ -736,13 +979,15 @@ fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Statef
     .child(glyph("\u{e712}", 14.0));
     div()
         .id(("playlist", index))
-        .w_full()
-        .h(px(48.0))
+        .w(px(layout.image_width + 8.0))
+        .h(px(layout.row_height() - 4.0))
+        .flex_none()
         .flex()
-        .items_center()
-        .pr(px(8.0))
+        .flex_col()
         .rounded(px(4.0))
-        .when(selected.is_some(), |row| row.bg(rgba(palette.hover)))
+        .relative()
+        .hover(move |style| style.bg(rgba(palette.hover)))
+        .when(selected.is_some(), |row| row.bg(rgba(palette.surface)))
         .on_mouse_down(
             gpui::MouseButton::Right,
             cx.listener(move |view, _, window, cx| {
@@ -760,7 +1005,7 @@ fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Statef
             }),
         )
         .child(
-            ui_button(
+            button(
                 "select-playlist",
                 title.clone(),
                 Command::Playlist(row, PlaylistAction::Select),
@@ -771,19 +1016,57 @@ fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Statef
             .aria_selected(selected.is_some())
             .aria_description(status.clone().unwrap_or_else(|| "Select playlist".into()))
             .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
-            .flex_1()
-            .min_w_0()
+            .w_full()
             .h_full()
+            .min_w_0()
+            .p(px(4.0))
+            .flex_col()
             .justify_start()
-            .px(px(12.0))
-            .gap(px(12.0))
-            .child(glyph("\u{ed3b}", 16.0))
+            .items_start()
             .child(
                 div()
+                    .w_full()
+                    .h(px(layout.image_height))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .relative()
+                    .overflow_hidden()
+                    .bg(rgba(palette.surface))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(gradient_art(Page::Playlists)).size(px(layout.image_width * 0.54)))
+                    .when(selected.is_some(), |art| {
+                        art.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .size(px(20.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(palette.accent))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(rgb(palette.accent_ink))
+                                .child(glyph("\u{e73e}", 12.0)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
                     .min_w_0()
+                    .mt(px(4.0))
+                    .px(px(4.0))
                     .flex()
                     .flex_col()
-                    .child(div().truncate().child(title))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
                     .when_some(status, |content, text| {
                         content.child(
                             div()
@@ -798,57 +1081,91 @@ fn playlist_row(view: &MediaApp, index: usize, cx: &Context<MediaApp>) -> Statef
                     }),
             ),
         )
-        .child(track_menu_anchor(
-            menu_toggle(more, view, menu, cx),
-            view,
-            menu,
-        ))
+        .child(
+            track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu)
+                .absolute()
+                .right(px(10.0))
+                .top(px(layout.image_height - 34.0))
+                .bg(rgb(palette.popup))
+                .block_mouse_except_scroll(),
+        )
+}
+
+fn selection_mark(palette: Palette) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .top(px(16.0))
+        .w(px(3.0))
+        .h(px(16.0))
+        .rounded_full()
+        .bg(rgb(palette.accent))
 }
 
 fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
     let palette = view.palette();
+    let has_entries = !view.queue.is_empty();
     let indices: Vec<usize> = view
         .queue
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            media_title(item)
-                .to_lowercase()
-                .contains(&view.library_query)
+            view.library_query.is_empty()
+                || media_title(item)
+                    .to_lowercase()
+                    .contains(&view.library_query)
         })
         .map(|(index, _)| index)
         .collect();
+    let command = |id, label: &'static str, icon, action| {
+        if has_entries {
+            command_button(id, label, icon, action, false, palette, cx)
+        } else {
+            // No tab stop or Invoke action for an empty queue.
+            button(id, label, action, false, cx)
+                .role(Role::Label)
+                .aria_description("Unavailable while the play queue is empty")
+                .px(px(12.0))
+                .gap(px(8.0))
+                .bg(rgba(palette.surface))
+                .child(glyph(icon, 14.0))
+                .child(label)
+        }
+    };
     div()
-        .pt(px(20.0))
+        .pt(px(16.0))
         .flex()
         .flex_col()
         .flex_1()
-        .min_h(px(0.0))
+        .min_h_0()
         .gap(px(12.0))
-        .when(!view.queue.is_empty(), |column| {
-            column.child(
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(command(
+                    "clear-queue",
+                    "Clear queue",
+                    "\u{e74d}",
+                    Command::ClearQueue,
+                ))
+                .child(command(
+                    "save-queue",
+                    "Save as playlist",
+                    "\u{ed3b}",
+                    Command::CreatePlaylist(true),
+                )),
+        )
+        .when(!indices.is_empty(), |body| {
+            body.child(div().font_weight(FontWeight::SEMIBOLD).child("Up next"))
+        })
+        .when(has_entries && indices.is_empty(), |body| {
+            body.child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(command_button(
-                        "save-queue",
-                        "Save as playlist",
-                        "\u{ed3b}",
-                        Command::CreatePlaylist(true),
-                        false,
-                        palette,
-                        cx,
-                    ))
-                    .child(command_button(
-                        "clear-queue",
-                        "Clear queue",
-                        "\u{e74d}",
-                        Command::ClearQueue,
-                        false,
-                        palette,
-                        cx,
-                    )),
+                    .text_color(rgb(palette.muted))
+                    .child("No matching media"),
             )
         })
         .child(
@@ -856,34 +1173,78 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                 "play-queue-list",
                 indices.len(),
                 cx.processor(move |view, range: Range<usize>, _, cx| {
+                    let paths = indices[range.clone()]
+                        .iter()
+                        .map(|&index| view.queue[index].clone())
+                        .collect();
+                    view.request_thumbnails(paths, cx);
                     range
                         .map(|row| {
                             let index = indices[row];
                             let path = view.queue[index].as_path();
                             let title = media_title(path);
-                            ui_button(
+                            let selected = view.queue.selected() == Some(index);
+                            let image = view.thumbnails.get(path).and_then(Clone::clone);
+                            let palette = view.palette();
+                            button(
                                 ("queue-item", index),
                                 title.clone(),
                                 Command::PlayQueueItem(index),
                                 true,
                                 cx,
                             )
+                            .relative()
                             .w_full()
                             .h(px(48.0))
                             .justify_start()
                             .px(px(12.0))
-                            .gap(px(10.0))
-                            .when(view.queue.selected() == Some(index), |row| {
-                                row.bg(rgba(view.palette().surface))
+                            .gap(px(12.0))
+                            .aria_description(format!("Item {} of {}", index + 1, view.queue.len()))
+                            .focus_visible(move |style| {
+                                style.border_1().border_color(rgb(palette.text))
                             })
-                            .child(glyph("\u{e768}", 14.0))
-                            .child(div().truncate().child(title))
+                            .hover(move |style| style.bg(rgba(palette.hover)))
+                            .when(selected, |row| {
+                                row.bg(rgba(palette.surface)).child(selection_mark(palette))
+                            })
+                            .child(
+                                div()
+                                    .size(px(36.0))
+                                    .flex_none()
+                                    .rounded(px(4.0))
+                                    .overflow_hidden()
+                                    .bg(rgba(palette.surface))
+                                    .flex()
+                                    .justify_center()
+                                    .items_center()
+                                    .when(image.is_none(), |art| {
+                                        art.child(
+                                            glyph(
+                                                if crate::media_extension(path) == Some(false) {
+                                                    "\u{e940}"
+                                                } else {
+                                                    "\u{e8b2}"
+                                                },
+                                                16.0,
+                                            )
+                                            .text_color(rgb(palette.muted)),
+                                        )
+                                    })
+                                    .when_some(image, |art, data| {
+                                        art.child(
+                                            img(data)
+                                                .size_full()
+                                                .object_fit(gpui::ObjectFit::Cover),
+                                        )
+                                    }),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(title))
                         })
                         .collect::<Vec<_>>()
                 }),
             )
             .flex_1()
-            .min_h(px(0.0)),
+            .min_h_0(),
         )
 }
 
@@ -892,6 +1253,7 @@ fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         return empty_library(view, available, cx);
     }
     let palette = view.palette();
+    let layout = CardLayout::new(Page::Playlists, available);
     let indices: Vec<usize> = view
         .browser
         .data
@@ -984,10 +1346,24 @@ fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                 .child(
                     uniform_list(
                         "playlist-list",
-                        indices.len(),
+                        indices.len().div_ceil(layout.columns),
                         cx.processor(move |view, range: Range<usize>, _, cx| {
                             range
-                                .map(|row| playlist_row(view, indices[row], cx))
+                                .map(|row| {
+                                    let start = row * layout.columns;
+                                    div()
+                                        .flex()
+                                        .gap(px(2.0))
+                                        .h(px(layout.row_height()))
+                                        .children(
+                                            indices[start
+                                                ..(start + layout.columns).min(indices.len())]
+                                                .iter()
+                                                .map(|&index| {
+                                                    playlist_tile(view, index, layout, cx)
+                                                }),
+                                        )
+                                })
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -998,12 +1374,20 @@ fn playlists(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
 }
 
 fn settings_group(title: &'static str) -> Div {
-    div().w_full().flex().flex_col().gap(px(4.0)).child(
-        div()
-            .mb(px(3.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title),
-    )
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .ml(px(1.0))
+                .mb(px(4.0))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
 }
 
 fn settings_card(
@@ -1011,94 +1395,128 @@ fn settings_card(
     id: &'static str,
     title: &'static str,
     icon: &'static str,
-    section: Option<SettingsSection>,
+    section: SettingsSection,
     summary: impl Into<SharedString>,
     cx: &Context<MediaApp>,
 ) -> Div {
-    let summary = summary.into();
     let palette = view.palette();
-    let symbol = if section == Some(SettingsSection::Theme) {
+    let summary = summary.into();
+    let expanded = view.browser.settings.contains(&section);
+    let symbol = if section == SettingsSection::Theme {
         system_glyph(icon, 20.0)
     } else {
         glyph(icon, 20.0)
     };
-    let header = div()
-        .min_h(px(68.0))
-        .w_full()
-        .px(px(16.0))
-        .py(px(8.0))
-        .gap(px(14.0))
-        .flex()
-        .items_center()
-        .child(symbol)
-        .child(div().flex_1().child(title));
-    div()
-        .rounded(px(5.0))
-        .bg(rgba(palette.surface))
-        .flex()
-        .flex_col()
-        .child(header.when_some(section, |header, section| {
-            let expanded = view.browser.settings.contains(&section);
-            let header = match section {
-                SettingsSection::Music | SettingsSection::Video => {
-                    let music = section == SettingsSection::Music;
-                    header.child(
-                        command_button(
-                            (id, 0usize),
-                            "Add folder",
-                            "\u{e8f4}",
-                            Command::LibraryFolder(music),
-                            false,
-                            palette,
-                            cx,
-                        )
-                        .aria_label(if music {
-                            "Add music folder"
-                        } else {
-                            "Add video folder"
-                        }),
-                    )
-                }
-                SettingsSection::Refresh => header.child(command_button(
-                    "refresh-library",
-                    if view.browser.scanning {
-                        "Refreshing…"
-                    } else {
-                        "Refresh"
-                    },
-                    "",
-                    Command::RefreshLibraries,
+    let action = match section {
+        SettingsSection::Music | SettingsSection::Video => {
+            let music = section == SettingsSection::Music;
+            Some(
+                command_button(
+                    (id, 0usize),
+                    "Add folder",
+                    "\u{e8f4}",
+                    Command::LibraryFolder(music),
                     false,
                     palette,
                     cx,
-                )),
-                _ => header,
-            };
-            let trigger = ui_button(id, title, Command::SettingsSection(section), true, cx)
-                .aria_expanded(expanded)
-                .gap(px(12.0))
-                .px(px(8.0))
-                .child(summary)
-                .child(system_glyph(
-                    if expanded { "\u{e70e}" } else { "\u{e70d}" },
-                    12.0,
-                ));
-            header.child([true, false].into_iter().fold(trigger, |trigger, expand| {
-                let view = cx.weak_entity();
-                let action = if expand {
-                    AccessibleAction::Expand
+                )
+                .aria_label(if music {
+                    "Add music folder"
                 } else {
-                    AccessibleAction::Collapse
-                };
-                trigger.on_a11y_action(action, move |_, window, cx| {
-                    let _ = view.update(cx, |view, cx| {
-                        if view.browser.settings.contains(&section) != expand {
-                            view.command(Command::SettingsSection(section), window, cx);
-                        }
-                    });
-                })
-            }))
-        }))
+                    "Add video folder"
+                }),
+            )
+        }
+        SettingsSection::Refresh => Some(command_button(
+            "refresh-library",
+            if view.browser.scanning {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            },
+            "",
+            Command::RefreshLibraries,
+            false,
+            palette,
+            cx,
+        )),
+        _ => None,
+    };
+    let trigger = button(id, title, Command::SettingsSection(section), true, cx)
+        .w_full()
+        .h_full()
+        .px(px(16.0))
+        .justify_start()
+        .hover(move |style| style.bg(rgba(palette.hover)))
+        .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+        .aria_expanded(expanded)
+        .child(div().flex_none().w(px(42.0)).child(symbol))
+        .child(div().flex_1().min_w_0().child(title))
+        .when(action.is_some(), |row| {
+            row.child(div().flex_none().w(px(112.0)))
+        })
+        .when(action.is_none(), |row| {
+            row.child(div().min_w_0().truncate().child(summary))
+        })
+        .child(div().ml(px(12.0)).flex_none().child(system_glyph(
+            if expanded { "\u{e70e}" } else { "\u{e70d}" },
+            12.0,
+        )));
+    let trigger = [true, false].into_iter().fold(trigger, |trigger, expand| {
+        let view = cx.weak_entity();
+        let action = if expand {
+            AccessibleAction::Expand
+        } else {
+            AccessibleAction::Collapse
+        };
+        trigger.on_a11y_action(action, move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if view.browser.settings.contains(&section) != expand {
+                    view.command(Command::SettingsSection(section), window, cx);
+                }
+            });
+        })
+    });
+    // The optional action is a sibling so Add folder/Refresh never toggles
+    // the section. The rest of the full-width header is the expander target.
+    div()
+        .flex_none()
+        .rounded(px(4.0))
+        .bg(rgba(palette.surface))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(68.0))
+                .flex_none()
+                .child(trigger)
+                .when_some(action, |header, button| {
+                    header.child(
+                        button
+                            .absolute()
+                            .top(px(18.0))
+                            .right(px(42.0))
+                            .block_mouse_except_scroll(),
+                    )
+                }),
+        )
+}
+
+fn settings_detail(palette: Palette) -> Div {
+    div()
+        .w_full()
+        .border_t_1()
+        .border_color(rgba(palette.border))
+        .pl(px(58.0))
+        .pr(px(16.0))
+        .pt(px(12.0))
+        .pb(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .items_start()
 }
 
 fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
@@ -1121,29 +1539,22 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
     .map(|(audio, id, title, section)| {
         let folders = &view.browser.data.locations[usize::from(!audio)];
         let expanded = view.browser.settings.contains(&section);
-        settings_card(
-            view,
-            id,
-            title,
-            "\u{e8b7}",
-            Some(section),
-            format!("{} folders", folders.len()),
-            cx,
-        )
-        .when(expanded, |card| {
+        settings_card(view, id, title, "\u{e8b7}", section, "", cx).when(expanded, |card| {
             card.child(
                 div()
-                    .border_t_1()
-                    .border_color(rgba(palette.border))
-                    .p(px(14.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
                     .items_start()
                     .children(folders.iter().enumerate().map(|(index, folder)| {
                         let label = folder.to_string_lossy().into_owned();
                         div()
                             .w_full()
+                            .min_h(px(52.0))
+                            .pl(px(58.0))
+                            .pr(px(44.0))
+                            .py(px(8.0))
+                            .border_t_1()
+                            .border_color(rgba(palette.border))
                             .flex()
                             .items_center()
                             .gap(px(12.0))
@@ -1151,7 +1562,8 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .truncate()
+                                    .line_clamp(2)
+                                    .overflow_hidden()
                                     .child(label.clone()),
                             )
                             .child(
@@ -1162,13 +1574,13 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                                     true,
                                     cx,
                                 )
-                                .px(px(8.0))
-                                .child("Remove"),
+                                .size(px(28.0))
+                                .child(system_glyph("\u{e711}", 16.0)),
                             )
                     }))
                     .when(folders.is_empty(), |body| {
                         body.child(
-                            div()
+                            settings_detail(palette)
                                 .text_color(rgb(palette.muted))
                                 .child("No folders added"),
                         )
@@ -1182,7 +1594,7 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
             "refresh-libraries-details",
             "Refresh libraries",
             "\u{e90f}",
-            Some(SettingsSection::Refresh),
+            SettingsSection::Refresh,
             "",
             cx,
         )
@@ -1190,9 +1602,7 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
             view.browser.settings.contains(&SettingsSection::Refresh),
             |card| {
                 card.child(
-                    div()
-                        .p(px(14.0))
-                        .text_color(rgb(palette.muted))
+                    settings_detail(palette)
                         .child("Scan your saved music and video folders for changes."),
                 )
             },
@@ -1203,11 +1613,16 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
 fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
     let palette = view.palette();
     let accent = if view.appearance.system_accent {
-        "System accent"
+        "Use system setting"
     } else {
         "Zest"
     };
     let preference = |id, label, selected, command| {
+        let display = match label {
+            "Zest" => "Zest (default color scheme)",
+            "System accent" => "Use system setting",
+            _ => label,
+        };
         ui_button(id, label, command, true, cx)
             .role(Role::RadioButton)
             .aria_toggled(if selected {
@@ -1216,12 +1631,11 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                 Toggled::False
             })
             .justify_start()
-            .px(px(10.0))
-            .gap(px(10.0))
+            .gap(px(8.0))
             .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
             .child(
                 div()
-                    .size(px(18.0))
+                    .size(px(20.0))
                     .rounded_full()
                     .border_1()
                     .border_color(rgb(if selected {
@@ -1233,15 +1647,20 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     .items_center()
                     .justify_center()
                     .when(selected, |ring| {
-                        ring.child(div().size(px(8.0)).rounded_full().bg(rgb(palette.accent)))
+                        ring.bg(rgb(palette.accent)).child(
+                            div()
+                                .size(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(palette.accent_ink)),
+                        )
                     }),
             )
-            .child(label)
+            .child(display)
     };
     div()
         .id("settings-scroll")
-        .pt(px(30.0))
-        .pb(px(20.0))
+        .pt(px(36.0))
+        .pb(px(24.0))
         .min_h(px(0.0))
         .flex_1()
         .overflow_y_scroll()
@@ -1257,14 +1676,14 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                         "app-theme",
                         "App theme",
                         "\u{e771}",
-                        Some(SettingsSection::Theme),
+                        SettingsSection::Theme,
                         view.appearance.theme.label(),
                         cx,
                     )
                     .when(
                         view.browser.settings.contains(&SettingsSection::Theme),
                         |card| {
-                            card.child(div().p(px(10.0)).flex().flex_col().children(
+                            card.child(settings_detail(palette).children(
                                 Theme::ALL.into_iter().map(|theme| {
                                     preference(
                                         theme.label(),
@@ -1283,7 +1702,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                         "accent-color",
                         "Accent color",
                         "\u{e790}",
-                        Some(SettingsSection::Accent),
+                        SettingsSection::Accent,
                         accent,
                         cx,
                     )
@@ -1291,10 +1710,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                         view.browser.settings.contains(&SettingsSection::Accent),
                         |card| {
                             card.child(
-                                div()
-                                    .p(px(10.0))
-                                    .flex()
-                                    .flex_col()
+                                settings_detail(palette)
                                     .child(preference(
                                         "accent-zest",
                                         "Zest",
@@ -1322,14 +1738,14 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     .py(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
-                    .child(glyph("\u{e80f}", 20.0))
+                    .gap(px(22.0))
+                    .child(glyph("\u{e80f}", 20.0).flex_none())
                     .child(
                         div().flex_1().child("Remember recent media").child(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.muted))
-                                .child("Store a list of recently opened media items."),
+                                .child("When enabled, Media Player will store a list of recently opened media items."),
                         ),
                     )
                     .child(
@@ -1351,13 +1767,13 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                         .child(if view.browser.remember {
                             "Enabled"
                         } else {
-                            "Off"
+                            "Disabled"
                         })
                         .child(
                             div()
                                 .rounded_full()
-                                .w(px(39.0))
-                                .h(px(19.0))
+                                .w(px(40.0))
+                                .h(px(20.0))
                                 .px(px(3.0))
                                 .border_1()
                                 .border_color(rgb(if view.browser.remember {
@@ -1390,8 +1806,8 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     .px(px(16.0))
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
-                    .child(glyph("\u{e768}", 20.0))
+                    .gap(px(22.0))
+                    .child(glyph("\u{e768}", 20.0).flex_none())
                     .child(div().flex_1().child("Playback engine"))
                     .child(anchored_button(
                         "engine",
@@ -1409,20 +1825,14 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     "about-player",
                     "Media Player",
                     "\u{e946}",
-                    Some(SettingsSection::About),
+                    SettingsSection::About,
                     env!("CARGO_PKG_VERSION"),
                     cx,
                 )
                 .when(
                     view.browser.settings.contains(&SettingsSection::About),
                     |card| {
-                        card.child(
-                            div()
-                                .px(px(16.0))
-                                .pb(px(14.0))
-                                .text_color(rgb(palette.muted))
-                                .child("Media Player Project"),
-                        )
+                        card.child(settings_detail(palette).child("Media Player Project"))
                     },
                 ),
             ),
@@ -1451,4 +1861,42 @@ pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             ),
             Page::Home => None,
         })
+}
+
+#[cfg(test)]
+mod library_layout_tests {
+    use super::*;
+
+    #[test]
+    fn recorded_wide_gallery_keeps_an_incomplete_last_column() {
+        let layout = CardLayout::new(Page::Videos, 1308.0);
+        assert_eq!(layout.columns, 5);
+        assert_eq!(layout.image_width, 224.0);
+        assert_eq!(layout.image_height, 126.0);
+        assert_eq!(layout.row_height(), 194.0);
+        assert_eq!(CardLayout::new(Page::Videos, 457.0).columns, 1);
+        assert_eq!(CardLayout::new(Page::Videos, 458.0).columns, 2);
+    }
+
+    #[test]
+    fn music_rows_and_playlist_covers_are_square_and_tiny_video_cards_fit() {
+        let song = CardLayout::new(Page::Music, 1308.0);
+        assert_eq!(
+            (
+                song.columns,
+                song.image_width,
+                song.image_height,
+                song.row_height()
+            ),
+            (1, 40.0, 40.0, 52.0)
+        );
+        let covers = CardLayout::new(Page::Playlists, 490.0);
+        assert_eq!(
+            (covers.columns, covers.image_width, covers.image_height),
+            (2, 160.0, 160.0)
+        );
+        let narrow = CardLayout::new(Page::Videos, 98.0);
+        assert_eq!(narrow.columns, 1);
+        assert_eq!(narrow.image_width, 98.0);
+    }
 }
