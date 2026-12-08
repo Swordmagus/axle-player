@@ -468,8 +468,9 @@ impl Element for SearchText {
     }
 }
 
-pub fn field(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<gpui::Div> {
+pub fn field(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Stateful<gpui::Div> {
     let palette = view.palette();
+    let focused = view.search_focus.is_focused(window);
     div()
         .id("library-inline-search")
         .h(px(32.0))
@@ -480,8 +481,13 @@ pub fn field(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<gpui::Div> {
         .gap(px(6.0))
         .rounded(px(4.0))
         .border_b_1()
-        .border_color(gpui::rgba(palette.border))
-        .bg(gpui::rgba(palette.surface))
+        .border_color(if focused {
+            gpui::rgb(palette.accent)
+        } else {
+            gpui::rgba(palette.border)
+        })
+        .when(focused, |field| field.border_b_2())
+        .bg(palette.navigation_fill())
         .child(
             div()
                 .id("library-search-text")

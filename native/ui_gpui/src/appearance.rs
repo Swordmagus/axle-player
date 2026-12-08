@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path};
 
-use gpui::WindowAppearance;
+use gpui::{Background, Rgba, WindowAppearance, linear_color_stop, linear_gradient, rgb};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -199,11 +199,11 @@ impl Appearance {
                 system,
                 text: 0xff_ffff,
                 muted: 0xc6_c6c6,
-                content_start: 0x21_2632,
-                content_end: 0x24_2528,
-                pane_start: 0x1c_2128,
-                pane_end: 0x18_1d32,
-                chrome: if playing { 0x15_1515 } else { 0x24_262d },
+                content_start: 0x2c_2e36,
+                content_end: 0x2d_2e31,
+                pane_start: 0x1a_212f,
+                pane_end: 0x1a_2030,
+                chrome: if playing { 0x15_1515 } else { 0x2c_2e34 },
                 popup: 0x28_2828,
                 surface: 0xff_ffff0e,
                 hover: 0xff_ffff19,
@@ -244,4 +244,58 @@ pub struct Palette {
     pub surface: u32,
     pub hover: u32,
     pub border: u32,
+}
+
+impl Palette {
+    // Floating-point sRGB at the recording's 240-nit UI white. The samples
+    // come from flat regions of 10-bit BT.2020/PQ, before preview conversion.
+    // The renderer converts authored RGB to its active composition space.
+    pub fn page_material(self) -> Background {
+        if self.light {
+            return gradient(105.0, rgb(self.content_start), rgb(self.content_end));
+        }
+        gradient(
+            90.0,
+            tint(0.1707, 0.1792, 0.2122),
+            tint(0.1756, 0.1801, 0.1927),
+        )
+    }
+
+    pub fn navigation_material(self, lower: bool) -> Background {
+        if self.light {
+            let mid = rgb(0xe7_eaf5);
+            return if lower {
+                gradient(180.0, mid, rgb(self.pane_end))
+            } else {
+                gradient(180.0, rgb(self.pane_start), mid)
+            };
+        }
+        let edge = tint(0.1020, 0.1274, 0.1865);
+        let middle = tint(0.1027, 0.1229, 0.2098);
+        if lower {
+            gradient(180.0, middle, edge)
+        } else {
+            gradient(180.0, edge, middle)
+        }
+    }
+
+    pub fn navigation_fill(self) -> Rgba {
+        if self.light {
+            gpui::rgba(self.hover)
+        } else {
+            tint(0.1603, 0.1791, 0.2238)
+        }
+    }
+}
+
+fn tint(r: f32, g: f32, b: f32) -> Rgba {
+    Rgba { r, g, b, a: 1.0 }
+}
+
+fn gradient(degrees: f32, from: Rgba, to: Rgba) -> Background {
+    linear_gradient(
+        degrees,
+        linear_color_stop(from, 0.0),
+        linear_color_stop(to, 1.0),
+    )
 }

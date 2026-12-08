@@ -296,7 +296,9 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
         .flex()
         .items_center()
         .text_size(px(12.0))
-        .bg(chrome_fill(view, window.is_fullscreen()))
+        .when(playback, |bar| {
+            bar.bg(chrome_fill(view, window.is_fullscreen()))
+        })
         .when(playback, |bar| bar.block_mouse_except_scroll())
         .child(
             ui_button(
@@ -984,6 +986,9 @@ fn transport(
 }
 
 fn open_controls(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
+    let welcome =
+        view.page == Page::Home && view.recent.is_empty() && view.library_query.is_empty();
+    let palette = view.palette();
     track_menu_anchor(
         div()
             .id("open-split")
@@ -992,6 +997,11 @@ fn open_controls(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
             .items_center()
             .rounded(px(4.0))
             .bg(rgba(0xffffff12))
+            .when(welcome, |split| {
+                split
+                    .bg(rgb(palette.accent))
+                    .text_color(rgb(palette.accent_ink))
+            })
             .border_1()
             .border_color(rgba(0xffffff14))
             .text_size(px(14.0))
@@ -1024,24 +1034,60 @@ fn open_controls(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
 }
 
 fn home_welcome(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
-    let artwork = if available >= 720.0 { 280.0 } else { 168.0 };
+    let artwork = if available >= 720.0 { 264.0 } else { 168.0 };
     let stack = available < 420.0;
     div().id("home-welcome").min_h_0().overflow_y_scroll().flex_1().child(
         div().min_h_full().flex().items_center().justify_center().child(
-            div().w_full().max_w(px(720.0)).flex().items_center()
+            div().w_full().max_w(px(680.0)).flex().items_center()
                 .when(stack, |panel| panel.flex_col())
-                .gap(px(if available >= 720.0 { 24.0 } else { 12.0 }))
+                .gap(px(if available >= 720.0 { 32.0 } else { 12.0 }))
                 .py(px(12.0))
                 .child(img(view.options.assets.join("HomeGradient.png"))
                     .size(px(artwork)).flex_none().object_fit(gpui::ObjectFit::Contain))
                 .child(div().min_w_0().max_w(px(416.0)).flex().flex_col().items_start().gap(px(8.0))
                     .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(FontWeight::SEMIBOLD)
                         .child("Meet the new Media Player"))
-                    .child(div().text_color(rgb(MUTED)).line_height(px(20.0))
+                    .child(div().text_color(rgb(view.palette().muted)).line_height(px(20.0))
                         .child("Use this app to play your audio and video files and explore your personal libraries."))
                     .child(open_controls(view, cx))),
         ),
     )
+}
+
+fn navigation_marker(
+    page: Page,
+    selected: Page,
+    transition: Option<(Page, f32)>,
+) -> Option<(f32, f32, f32)> {
+    let resting = (10.0, 16.0, 1.0);
+    let Some((old, progress)) = transition else {
+        return (page == selected).then_some(resting);
+    };
+    // In the recording the old indicator stretches towards the destination
+    // for 180 ms. The new one then contracts in place over the next 420 ms.
+    let forward = (selected as usize) > (old as usize);
+    if progress < 0.3 {
+        if page != old {
+            return None;
+        }
+        let t = (progress / 0.3).clamp(0.0, 1.0);
+        let extension = 10.0 * (1.0 - (1.0 - t).powi(3));
+        return Some((
+            if forward { 10.0 } else { 10.0 - extension },
+            16.0 + extension,
+            1.0 - 0.35 * t,
+        ));
+    }
+    if page != selected {
+        return None;
+    }
+    let t = ((progress - 0.3) / 0.7).clamp(0.0, 1.0);
+    let extension = 10.0 * (1.0 - t * t * (3.0 - 2.0 * t));
+    Some((
+        if forward { 10.0 - extension } else { 10.0 },
+        16.0 + extension,
+        0.65 + 0.35 * t,
+    ))
 }
 
 fn library(
@@ -1049,6 +1095,7 @@ fn library(
     layout: &TransportLayout,
     width: f32,
     height: f32,
+    window: &Window,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let palette = view.palette();
@@ -1082,6 +1129,13 @@ fn library(
         (Page::Queue, "\u{e93f}"),
         (Page::Playlists, "\u{ed3b}"),
     ];
+    let transition = view.navigation_origin.and_then(|(previous, started)| {
+        let progress = started.elapsed().as_secs_f32() / 0.6;
+        (progress < 1.0 && !cx.reduce_motion()).then_some((previous, progress))
+    });
+    if transition.is_some() {
+        window.request_animation_frame();
+    }
     let item = |page: Page, icon| {
         let selected = page == view.page;
         ui_button(page.title(), page.title(), Command::Page(page), true, cx)
@@ -1092,19 +1146,23 @@ fn library(
             .justify_start()
             .pl(px(12.0))
             .gap(px(16.0))
-            .bg(rgba(if selected { palette.hover } else { 0 }))
-            .when(selected, |button| {
-                button.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(10.0))
-                        .w(px(3.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(rgb(palette.accent)),
-                )
-            })
+            .when(selected, |button| button.bg(palette.navigation_fill()))
+            .when_some(
+                navigation_marker(page, view.page, transition),
+                |button, (y, h, opacity)| {
+                    button.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(y))
+                            .w(px(3.0))
+                            .h(px(h))
+                            .rounded_full()
+                            .opacity(opacity)
+                            .bg(rgb(palette.accent)),
+                    )
+                },
+            )
             .child(glyph(icon, 16.0))
             .when(expanded, |button| button.child(page.title()))
     };
@@ -1147,7 +1205,7 @@ fn library(
     };
     let search_button = || {
         if expanded {
-            crate::search::field(view, cx)
+            crate::search::field(view, window, cx)
         } else {
             ui_button("library-search", "Search", Command::Search, true, cx)
                 .child(glyph("\u{e721}", 12.0))
@@ -1166,18 +1224,33 @@ fn library(
             .h_full()
             .flex_none()
             .px(px(4.0))
-            .pt(px(if wide { 16.0 } else { 0.0 }))
+            .pt(px(TITLE_HEIGHT + if wide { 16.0 } else { 0.0 }))
             .pb(px(6.0))
             .gap(px(4.0))
             .flex()
             .flex_col()
+            .bg(rgb(palette.pane_end))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(gpui::relative(0.56))
+                            .bg(palette.navigation_material(false)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .bg(palette.navigation_material(true)),
+                    ),
+            )
             .when(!wide, |panel| panel.child(sidebar_toggle()))
             .child(search_button().flex_none().mb(px(10.0)))
-            .bg(gpui::linear_gradient(
-                150.0,
-                gpui::linear_color_stop(rgb(palette.pane_start), 0.0),
-                gpui::linear_color_stop(rgb(palette.pane_end), 1.0),
-            ))
             .text_size(px(14.0))
             .children(pages[..3].iter().map(|&(page, icon)| item(page, icon)))
             .child(div().w_full().h(px(1.0)).bg(rgba(palette.border)))
@@ -1190,7 +1263,7 @@ fn library(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .top(px(TITLE_HEIGHT))
+        .top(px(0.0))
         .bottom(px(layout.footer_height as f32))
         .flex()
         .bg(rgb(palette.content_end));
@@ -1209,14 +1282,10 @@ fn library(
                 .flex_1()
                 .h_full()
                 .px(px(margin))
-                .pt(px(if short { 4.0 } else { 12.0 }))
+                .pt(px(TITLE_HEIGHT + if short { 4.0 } else { 8.0 }))
                 .pb(px(if short { 4.0 } else { 24.0 }))
                 .when(short, |page| page.overflow_y_scroll())
-                .bg(gpui::linear_gradient(
-                    125.0,
-                    gpui::linear_color_stop(rgb(palette.content_start), 0.0),
-                    gpui::linear_color_stop(rgb(palette.content_end), 1.0),
-                ))
+                .bg(palette.page_material())
                 .flex()
                 .flex_col()
                 .child(
@@ -1240,7 +1309,9 @@ fn library(
                                 .child(
                                     div()
                                         .truncate()
+                                        .font_family("Segoe UI Variable Display")
                                         .text_size(px(if short { 20.0 } else { 40.0 }))
+                                        .line_height(px(if short { 28.0 } else { 52.0 }))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(view.page.heading()),
                                 ),
@@ -3301,7 +3372,7 @@ pub(crate) fn player(
             )
         })
         .when(!view.now_playing, |root| {
-            root.child(library(view, layout, width, height, cx))
+            root.child(library(view, layout, width, height, window, cx))
         })
         .when_some(
             view.bitmap_subtitle.as_ref().zip(picture),

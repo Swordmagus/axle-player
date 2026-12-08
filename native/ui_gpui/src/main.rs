@@ -476,6 +476,7 @@ struct MediaApp {
     appearance: Appearance,
     browser: Browser,
     page_animation: u64,
+    navigation_origin: Option<(Page, Instant)>,
     thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
     active_thumbnails: usize,
     queue: PlayQueue,
@@ -601,6 +602,7 @@ impl MediaApp {
             appearance,
             browser,
             page_animation: 0,
+            navigation_origin: None,
             thumbnails: HashMap::new(),
             active_thumbnails: 0,
             queue: PlayQueue::new(queue),
@@ -1708,6 +1710,9 @@ impl MediaApp {
             }
             Command::Page(page) => {
                 self.restore_mini(window);
+                if self.page != page {
+                    self.navigation_origin = Some((self.page, Instant::now()));
+                }
                 if self.now_playing || self.sidebar_open {
                     window.focus(&self.focus, cx);
                 }
