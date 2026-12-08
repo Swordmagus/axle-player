@@ -1,5 +1,50 @@
+diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
+index 4b5c3d6..cca572b 100644
+--- a/crates/gpui_windows/build.rs
++++ b/crates/gpui_windows/build.rs
+@@ -5,6 +5,40 @@ fn main() {
+     println!("cargo:rerun-if-changed=build.rs");
+     #[cfg(target_os = "windows")]
+     {
++        // Build the display-query shim against the same SDK as the application.
++        // It only imports DXGI and user32. No third-party runtime is needed.
++        use std::{env, path::PathBuf, process::Command};
++        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
++        let object = out.join("display_color.o");
++        let archive = out.join("libgpui_display_color.a");
++        println!("cargo:rerun-if-changed=src/display_color.cpp");
++        assert!(
++            Command::new("clang++.exe")
++                .args([
++                    "-std=c++20",
++                    "-O2",
++                    "-fno-exceptions",
++                    "-fno-rtti",
++                    "-c",
++                    "src/display_color.cpp",
++                    "-o"
++                ])
++                .arg(&object)
++                .status()
++                .expect("compile display query")
++                .success()
++        );
++        assert!(
++            Command::new("llvm-ar.exe")
++                .arg("rcs")
++                .arg(&archive)
++                .arg(object)
++                .status()
++                .expect("archive display query")
++                .success()
++        );
++        println!("cargo:rustc-link-search=native={}", out.display());
++        println!("cargo:rustc-link-lib=static=gpui_display_color");
+         // Compile HLSL shaders
+         #[cfg(not(debug_assertions))]
+         compile_shaders();
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..3af94e3 100644
+index ad733bd..994ba5f 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -11,24 +56,26 @@ index ad733bd..3af94e3 100644
          Graphics::{
              Direct3D::*,
              Direct3D11::*,
-@@ -21,6 +21,7 @@ use windows::{
+@@ -21,6 +21,8 @@ use windows::{
  };
  
  use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
++use crate::display_color::{ColorMonitor, hdr_format, read_rgba16};
 +use crate::video_plane::{PlaybackLayer, ResizeTrace};
  use crate::*;
  use gpui::*;
  
-@@ -43,6 +44,8 @@ pub(crate) struct DirectXRenderer {
+@@ -43,6 +45,9 @@ pub(crate) struct DirectXRenderer {
      globals: DirectXGlobalElements,
      pipelines: DirectXRenderPipelines,
      direct_composition: Option<DirectComposition>,
++    color_monitor: ColorMonitor,
 +    resize_trace: Option<ResizeTrace>,
 +    prepared_resize_trace: Option<(i64, i64, i64, u64)>,
      font_info: &'static FontInfo,
  
      width: u32,
-@@ -68,8 +71,10 @@ pub(crate) struct DirectXRendererDevices {
+@@ -68,8 +73,12 @@ pub(crate) struct DirectXRendererDevices {
  }
  
  struct DirectXResources {
@@ -38,10 +85,12 @@ index ad733bd..3af94e3 100644
 +    // texture so their pixels and the playback transform can commit together.
 +    swap_chain: Option<IDXGISwapChain1>,
 +    buffer_size: (u32, u32),
++    format: DXGI_FORMAT,
++    sc_rgb_white: f32,
      render_target: Option<ID3D11Texture2D>,
      render_target_view: Option<ID3D11RenderTargetView>,
      depth_stencil_texture: ID3D11Texture2D,
-@@ -115,8 +120,79 @@ impl Drop for Annotation<'_> {
+@@ -115,8 +124,81 @@ impl Drop for Annotation<'_> {
  
  struct DirectComposition {
      comp_device: IDCompositionDevice,
@@ -49,6 +98,8 @@ index ad733bd..3af94e3 100644
 -    comp_visual: IDCompositionVisual,
 +    _target: IDCompositionTarget,
 +    chrome: IDCompositionVirtualSurface,
++    chrome_visual: IDCompositionVisual,
++    chrome_format: DXGI_FORMAT,
 +    chrome_rows: PaintedRows,
 +    playback: PlaybackLayer,
 +    needs_commit: bool,
@@ -123,7 +174,7 @@ index ad733bd..3af94e3 100644
  }
  
  impl DirectXRendererDevices {
-@@ -174,12 +250,7 @@ impl DirectXRenderer {
+@@ -174,12 +256,7 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -137,16 +188,27 @@ index ad733bd..3af94e3 100644
          };
  
          Ok(DirectXRenderer {
-@@ -190,6 +261,8 @@ impl DirectXRenderer {
+@@ -190,6 +267,9 @@ impl DirectXRenderer {
              globals,
              pipelines,
              direct_composition,
++            color_monitor: ColorMonitor::default(),
 +            resize_trace: ResizeTrace::open(),
 +            prepared_resize_trace: None,
              font_info: Self::get_font_info(),
              width: 1,
              height: 1,
-@@ -267,6 +340,8 @@ impl DirectXRenderer {
+@@ -218,7 +298,8 @@ impl DirectXRenderer {
+                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
+                 is_bgr: self.font_info.is_bgr as u32,
+                 depth_scale,
+-                _pad: [0; 2],
++                sc_rgb_white: resources.sc_rgb_white,
++                _pad: 0,
+             }],
+         )?;
+         unsafe {
+@@ -267,6 +348,8 @@ impl DirectXRenderer {
                  .as_ref()
                  .expect("resources missing")
                  .swap_chain
@@ -155,7 +217,7 @@ index ad733bd..3af94e3 100644
                  .Present(0, DXGI_PRESENT(0))
          };
          result.ok().context("Presenting swap chain failed")
-@@ -323,10 +398,7 @@ impl DirectXRenderer {
+@@ -323,10 +406,7 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -167,15 +229,16 @@ index ad733bd..3af94e3 100644
          };
  
          self.atlas
-@@ -343,6 +415,7 @@ impl DirectXRenderer {
+@@ -343,6 +423,8 @@ impl DirectXRenderer {
          self.globals = globals;
          self.pipelines = pipelines;
          self.direct_composition = direct_composition;
++        self.color_monitor = ColorMonitor::default();
 +        self.prepared_resize_trace = None;
          self.skip_draws = true;
          Ok(())
      }
-@@ -351,14 +424,90 @@ impl DirectXRenderer {
+@@ -351,14 +433,137 @@ impl DirectXRenderer {
          &mut self,
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
@@ -186,6 +249,7 @@ index ad733bd..3af94e3 100644
              // and so likely do not have the textures anymore that are required for drawing
              return Ok(());
          }
++        self.refresh_output_color()?;
 +        let begin = self
 +            .resize_trace
 +            .as_mut()
@@ -205,7 +269,10 @@ index ad733bd..3af94e3 100644
 +            let initial = composition.chrome_rows.width == 0;
 +            copied = composition.copy_chrome(&devices.device_context, target, &rows)?;
 +            let resized = (rows.width, rows.height)
-+                != (composition.chrome_rows.width, composition.chrome_rows.height);
++                != (
++                    composition.chrome_rows.width,
++                    composition.chrome_rows.height,
++                );
 +            if copied != 0 && (prepare_only || resized) {
 +                // Submit copies while Windows calculates the new bounds, including F11.
 +                unsafe { devices.device_context.Flush() };
@@ -241,6 +308,49 @@ index ad733bd..3af94e3 100644
 +        self.direct_composition.is_some()
 +    }
 +
++    pub(crate) fn output_changed(&mut self) {
++        self.color_monitor.invalidate();
++    }
++
++    fn refresh_output_color(&mut self) -> Result<()> {
++        let Some(profile) = self.color_monitor.poll(self.hwnd) else {
++            return Ok(());
++        };
++        let devices = self.devices.as_ref().context("devices missing")?;
++        let resources = self.resources.as_mut().context("resources missing")?;
++        let mut reason = "output";
++        if let Some(comp) = &mut self.direct_composition {
++            let white = profile.white_scale().unwrap_or(0.0);
++            if white != resources.sc_rgb_white {
++                if let Err(error) = comp.select_color(devices, resources, white) {
++                    log::warn!("GPUI color surface could not be selected: {error:#}");
++                    reason = "surface-fallback";
++                    if hdr_format(resources.format) {
++                        comp.select_color(devices, resources, 0.0)?;
++                    }
++                }
++            }
++        } else {
++            reason = "hwnd-sdr";
++        }
++        let mut desc = D3D11_TEXTURE2D_DESC::default();
++        unsafe {
++            resources
++                .render_target
++                .as_ref()
++                .context("missing render target")?
++                .GetDesc(&mut desc)
++        };
++        profile.report(
++            self.hwnd,
++            desc.Format,
++            self.direct_composition.as_ref().map(|c| c.chrome_format),
++            resources.sc_rgb_white,
++            reason,
++        );
++        Ok(())
++    }
++
 +    pub(crate) fn commit_prepared_composition(&mut self) -> Result<()> {
 +        self.submit_resize_composition(false)
 +    }
@@ -267,7 +377,20 @@ index ad733bd..3af94e3 100644
      }
  
      /// Clear the render target for `background_appearance` and encode every
-@@ -492,9 +641,11 @@ impl DirectXRenderer {
+@@ -374,7 +579,11 @@ impl DirectXRenderer {
+         let depth_scale = quad_depth_scale(scene.quads.len());
+         self.pre_draw(
+             &match background_appearance {
+-                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
++                WindowBackgroundAppearance::Opaque => {
++                    let white = self.resources.as_ref().map_or(0.0, |r| r.sc_rgb_white);
++                    let white = if white > 0.0 { white } else { 1.0 };
++                    [white, white, white, 1.0]
++                }
+                 _ => [0.0f32; 4],
+             },
+             depth_scale,
+@@ -492,9 +701,11 @@ impl DirectXRenderer {
          // A CPU-readable copy of the render target.
          let mut desc = D3D11_TEXTURE2D_DESC::default();
          unsafe { render_target.GetDesc(&mut desc) };
@@ -281,7 +404,7 @@ index ad733bd..3af94e3 100644
              Usage: D3D11_USAGE_STAGING,
              BindFlags: 0,
              CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-@@ -510,7 +661,17 @@ impl DirectXRenderer {
+@@ -510,7 +721,17 @@ impl DirectXRenderer {
          let mut staging: Option<ID3D11Texture2D> = None;
          unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
          let staging = staging.context("creating staging texture")?;
@@ -300,7 +423,34 @@ index ad733bd..3af94e3 100644
  
          let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
          unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-@@ -574,13 +735,27 @@ impl DirectXRenderer {
+@@ -526,13 +747,23 @@ impl DirectXRenderer {
+             for row in 0..height as usize {
+                 let s = src.add(row * mapped.RowPitch as usize);
+                 let d = pixels.as_mut_ptr().add(row * row_bytes);
+-                std::ptr::copy_nonoverlapping(s, d, row_bytes);
++                if hdr_format(desc.Format) {
++                    read_rgba16(
++                        slice::from_raw_parts(s, width as usize * 8),
++                        slice::from_raw_parts_mut(d, row_bytes),
++                        resources.sc_rgb_white,
++                    );
++                } else {
++                    std::ptr::copy_nonoverlapping(s, d, row_bytes);
++                }
+             }
+             context.Unmap(&staging, 0);
+         }
+         // The render target is BGRA; image::RgbaImage expects RGBA.
+-        for px in pixels.chunks_exact_mut(4) {
+-            px.swap(0, 2);
++        if !hdr_format(desc.Format) {
++            for px in pixels.chunks_exact_mut(4) {
++                px.swap(0, 2);
++            }
+         }
+         image::RgbaImage::from_raw(width, height, pixels)
+             .context("Failed to build RgbaImage from staging readback")
+@@ -574,13 +805,27 @@ impl DirectXRenderer {
          if self.width == width && self.height == height {
              return Ok(());
          }
@@ -330,7 +480,7 @@ index ad733bd..3af94e3 100644
          resources.render_target.take();
          resources.render_target_view.take();
  
-@@ -588,20 +763,22 @@ impl DirectXRenderer {
+@@ -588,20 +833,22 @@ impl DirectXRenderer {
          // The app might have moved to a monitor that's attached to a different graphics device.
          // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
          // But here we just return the error, because we are handling device lost scenarios elsewhere.
@@ -365,7 +515,7 @@ index ad733bd..3af94e3 100644
  
          unsafe {
              devices.device_context.OMSetRenderTargets(
-@@ -911,16 +1088,14 @@ impl DirectXResources {
+@@ -911,16 +1158,14 @@ impl DirectXResources {
          hwnd: HWND,
          disable_direct_composition: bool,
      ) -> Result<Self> {
@@ -388,18 +538,26 @@ index ad733bd..3af94e3 100644
  
          let (
              render_target,
-@@ -928,17 +1103,20 @@ impl DirectXResources {
+@@ -928,17 +1173,28 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
 -        ) = create_resources(devices, &swap_chain, width, height)?;
-+        ) = create_resources(devices, swap_chain.as_ref(), buffer_width, buffer_height)?;
++        ) = create_resources(
++            devices,
++            swap_chain.as_ref(),
++            buffer_width,
++            buffer_height,
++            RENDER_TARGET_FORMAT,
++        )?;
          set_rasterizer_state(&devices.device, &devices.device_context)?;
  
 -        Ok(Self {
 +        let mut resources = Self {
              swap_chain,
 +            buffer_size: (buffer_width, buffer_height),
++            format: RENDER_TARGET_FORMAT,
++            sc_rgb_white: 0.0,
              render_target: Some(render_target),
              render_target_view,
              depth_stencil_texture,
@@ -412,12 +570,18 @@ index ad733bd..3af94e3 100644
      }
  
      #[inline]
-@@ -954,14 +1132,29 @@ impl DirectXResources {
+@@ -954,14 +1210,35 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
 -        ) = create_resources(devices, &self.swap_chain, width, height)?;
-+        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
++        ) = create_resources(
++            devices,
++            self.swap_chain.as_ref(),
++            width,
++            height,
++            self.format,
++        )?;
          self.render_target = Some(render_target);
          self.render_target_view = render_target_view;
          self.depth_stencil_texture = depth_stencil_texture;
@@ -443,12 +607,112 @@ index ad733bd..3af94e3 100644
  }
  
  impl DirectXRenderPipelines {
-@@ -1035,23 +1228,112 @@ impl DirectXRenderPipelines {
+@@ -1035,23 +1312,209 @@ impl DirectXRenderPipelines {
  }
  
  impl DirectComposition {
 -    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
 -        let comp_device = get_comp_device(dxgi_device)?;
++    // Query the texture supplied by DComp. This probe touches one transparent
++    // pixel of a newly allocated, detached virtual surface before publication.
++    fn create_chrome(
++        device: &IDCompositionDevice,
++        context: &ID3D11DeviceContext,
++        format: DXGI_FORMAT,
++    ) -> Result<IDCompositionVirtualSurface> {
++        let capacity = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
++        unsafe {
++            let surface = device.CreateVirtualSurface(
++                capacity,
++                capacity,
++                format,
++                DXGI_ALPHA_MODE_PREMULTIPLIED,
++            )?;
++            let mut offset = POINT::default();
++            let rect = RECT {
++                left: 0,
++                top: 0,
++                right: 1,
++                bottom: 1,
++            };
++            let target: ID3D11Resource = surface.BeginDraw(Some(&rect), &mut offset)?;
++            let checked = (|| -> Result<()> {
++                let texture: ID3D11Texture2D = target.cast()?;
++                let mut desc = D3D11_TEXTURE2D_DESC::default();
++                texture.GetDesc(&mut desc);
++                anyhow::ensure!(
++                    desc.Format == format,
++                    "unexpected DComp texture format {:?}",
++                    desc.Format
++                );
++                let pixel = D3D11_BOX {
++                    left: offset.x as u32,
++                    top: offset.y as u32,
++                    front: 0,
++                    right: offset.x as u32 + 1,
++                    bottom: offset.y as u32 + 1,
++                    back: 1,
++                };
++                let transparent = [0u8; 8];
++                context.UpdateSubresource(
++                    &target,
++                    0,
++                    Some(&pixel),
++                    transparent.as_ptr().cast(),
++                    8,
++                    8,
++                );
++                Ok(())
++            })();
++            surface.EndDraw()?;
++            checked?;
++            Ok(surface)
++        }
++    }
++
++    fn select_color(
++        &mut self,
++        devices: &DirectXRendererDevices,
++        resources: &mut DirectXResources,
++        white: f32,
++    ) -> Result<()> {
++        let format = if white > 0.0 {
++            DXGI_FORMAT_R16G16B16A16_FLOAT
++        } else {
++            RENDER_TARGET_FORMAT
++        };
++        if format != resources.format {
++            let (w, h) = resources.buffer_size;
++            let (texture, view) =
++                create_render_target_and_its_view(None, &devices.device, w, h, format)?;
++            let chrome = Self::create_chrome(&self.comp_device, &devices.device_context, format)?;
++            unsafe {
++                self.chrome_visual.SetContent(&chrome)?;
++            }
++            if let Err(error) =
++                self.playback
++                    .select_matte_color(&self.comp_device, &devices.device_context, white)
++            {
++                unsafe {
++                    self.chrome_visual.SetContent(&self.chrome)?;
++                }
++                return Err(error);
++            }
++            resources.render_target = Some(texture);
++            resources.render_target_view = view;
++            resources.format = format;
++            self.chrome = chrome;
++            self.chrome_format = format;
++        } else {
++            self.playback
++                .select_matte_color(&self.comp_device, &devices.device_context, white)?;
++        }
++        self.chrome_rows = PaintedRows::default();
++        self.needs_commit = true;
++        resources.sc_rgb_white = white;
++        Ok(())
++    }
++
 +    pub fn new(devices: &DirectXRendererDevices, hwnd: HWND) -> Result<Self> {
 +        let comp_device = get_comp_device(devices.dxgi_device.as_ref().unwrap())?;
          let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
@@ -461,14 +725,9 @@ index ad733bd..3af94e3 100644
 +            &comp_root,
 +            &comp_visual,
 +        )?;
-+        let capacity = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 +        let chrome = unsafe {
-+            let surface = comp_device.CreateVirtualSurface(
-+                capacity,
-+                capacity,
-+                RENDER_TARGET_FORMAT,
-+                DXGI_ALPHA_MODE_PREMULTIPLIED,
-+            )?;
++            let surface =
++                Self::create_chrome(&comp_device, &devices.device_context, RENDER_TARGET_FORMAT)?;
 +            comp_visual.SetContent(&surface)?;
 +            comp_target.SetRoot(&comp_root)?;
 +            surface
@@ -480,6 +739,8 @@ index ad733bd..3af94e3 100644
 -            comp_visual,
 +            _target: comp_target,
 +            chrome,
++            chrome_visual: comp_visual,
++            chrome_format: RENDER_TARGET_FORMAT,
 +            chrome_rows: PaintedRows::default(),
 +            playback,
 +            needs_commit: false,
@@ -564,7 +825,17 @@ index ad733bd..3af94e3 100644
          }
          Ok(())
      }
-@@ -1343,32 +1625,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1097,7 +1560,8 @@ struct GlobalParams {
+     subpixel_enhanced_contrast: f32,
+     is_bgr: u32,
+     depth_scale: f32,
+-    _pad: [u32; 2],
++    sc_rgb_white: f32,
++    _pad: u32,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -1343,32 +1807,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
  
@@ -597,7 +868,7 @@ index ad733bd..3af94e3 100644
  fn create_swap_chain(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1403,7 +1659,7 @@ fn create_swap_chain(
+@@ -1403,9 +1841,10 @@ fn create_swap_chain(
  #[inline]
  fn create_resources(
      devices: &DirectXRendererDevices,
@@ -605,17 +876,20 @@ index ad733bd..3af94e3 100644
 +    swap_chain: Option<&IDXGISwapChain1>,
      width: u32,
      height: u32,
++    format: DXGI_FORMAT,
  ) -> Result<(
-@@ -1414,7 +1670,7 @@ fn create_resources(
+     ID3D11Texture2D,
+     Option<ID3D11RenderTargetView>,
+@@ -1414,7 +1853,7 @@ fn create_resources(
      D3D11_VIEWPORT,
  )> {
      let (render_target, render_target_view) =
 -        create_render_target_and_its_view(swap_chain, &devices.device)?;
-+        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
++        create_render_target_and_its_view(swap_chain, &devices.device, width, height, format)?;
      let (depth_stencil_texture, depth_stencil_view) =
          create_depth_stencil_texture_and_view(&devices.device, width, height)?;
      let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-@@ -1429,10 +1685,32 @@ fn create_resources(
+@@ -1429,10 +1868,33 @@ fn create_resources(
  
  #[inline]
  fn create_render_target_and_its_view(
@@ -624,6 +898,7 @@ index ad733bd..3af94e3 100644
      device: &ID3D11Device,
 +    width: u32,
 +    height: u32,
++    format: DXGI_FORMAT,
  ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
 -    let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
 +    let render_target = if let Some(swap_chain) = swap_chain {
@@ -634,7 +909,7 @@ index ad733bd..3af94e3 100644
 +            Height: height,
 +            MipLevels: 1,
 +            ArraySize: 1,
-+            Format: RENDER_TARGET_FORMAT,
++            Format: format,
 +            SampleDesc: DXGI_SAMPLE_DESC {
 +                Count: 1,
 +                Quality: 0,
@@ -651,7 +926,7 @@ index ad733bd..3af94e3 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..3f1bdbf 100644
+index d7511dc..abb2a0e 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -703,7 +978,21 @@ index d7511dc..3f1bdbf 100644
              WM_TIMER => self.handle_timer_msg(handle, wparam),
              WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
              WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-@@ -220,7 +248,7 @@ impl WindowsWindowInner {
+@@ -153,7 +181,12 @@ impl WindowsWindowInner {
+             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+-            WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
++            WM_SETTINGCHANGE => {
++                if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++                    renderer.output_changed();
++                }
++                self.handle_system_settings_changed(handle, wparam, lparam)
++            }
+             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
+             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
+@@ -220,7 +253,7 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -712,7 +1001,7 @@ index d7511dc..3f1bdbf 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +256,118 @@ impl WindowsWindowInner {
+@@ -228,52 +261,118 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -764,20 +1053,11 @@ index d7511dc..3f1bdbf 100644
 +        };
 +        self.apply_client_size(handle, target, false);
 +    }
- 
--        let scale_factor = self.state.scale_factor.get();
--        let mut should_resize_renderer = false;
--        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
--            self.state
--                .callbacks
--                .request_frame
--                .set(Some(restore_from_minimized));
--        } else {
--            should_resize_renderer = true;
++
 +    pub(super) fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
 +        if self.state.changing_frame_style.get() {
 +            return Some(0);
-         }
++        }
 +        let prepared = self.state.preparing_client_resize.replace(false);
 +        let handled = self.sync_client_size(handle, force);
 +        if prepared {
@@ -786,17 +1066,26 @@ index d7511dc..3f1bdbf 100644
 +        handled
 +    }
  
--        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
--        Some(0)
+-        let scale_factor = self.state.scale_factor.get();
+-        let mut should_resize_renderer = false;
+-        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+-            self.state
+-                .callbacks
+-                .request_frame
+-                .set(Some(restore_from_minimized));
 +    fn submit_prepared_resize(&self, handle: HWND) {
 +        if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
 +            let processed = self.state.moving_fullscreen_frame.get();
 +            renderer.submit_resize_composition(processed).log_err();
-+        } else {
+         } else {
+-            should_resize_renderer = true;
 +            self.state.preparing_client_resize.set(true);
 +            unsafe { PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(0), LPARAM(0)) }
 +                .log_err();
-+        }
+         }
+-
+-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+-        Some(0)
      }
  
 -    fn handle_size_change(
@@ -864,7 +1153,7 @@ index d7511dc..3f1bdbf 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -780,21 +874,81 @@ impl WindowsWindowInner {
+@@ -780,21 +879,81 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -955,7 +1244,7 @@ index d7511dc..3f1bdbf 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -883,7 +1037,9 @@ impl WindowsWindowInner {
+@@ -883,7 +1042,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -966,7 +1255,7 @@ index d7511dc..3f1bdbf 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1070,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1075,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -978,7 +1267,7 @@ index d7511dc..3f1bdbf 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,6 +1094,9 @@ impl WindowsWindowInner {
+@@ -943,10 +1099,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -988,7 +1277,14 @@ index d7511dc..3f1bdbf 100644
          Some(0)
      }
  
-@@ -975,7 +1129,7 @@ impl WindowsWindowInner {
+     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
++        if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++            renderer.output_changed();
++        }
+         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+         if new_monitor.is_invalid() {
+             log::error!("No monitor detected!");
+@@ -975,7 +1137,7 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
@@ -997,7 +1293,7 @@ index d7511dc..3f1bdbf 100644
          }
  
          let callback = self.state.callbacks.hit_test_window_control.take();
-@@ -1008,37 +1162,37 @@ impl WindowsWindowInner {
+@@ -1008,37 +1170,37 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -1056,7 +1352,7 @@ index d7511dc..3f1bdbf 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1228,7 +1382,9 @@ impl WindowsWindowInner {
+@@ -1228,7 +1390,9 @@ impl WindowsWindowInner {
      ) -> Option<isize> {
          if wparam.0 != 0 {
              self.state.click_state.system_update(wparam.0);
@@ -1067,7 +1363,7 @@ index d7511dc..3f1bdbf 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1408,13 @@ impl WindowsWindowInner {
+@@ -1252,12 +1416,13 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1086,24 +1382,161 @@ index d7511dc..3f1bdbf 100644
                  }
              }
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..14b7634 100644
+index e7a45a0..553b427 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
-@@ -16,6 +16,7 @@ mod platform;
+@@ -16,6 +16,8 @@ mod platform;
  mod system_notifications;
  mod system_settings;
  mod util;
 +mod video_plane;
++mod display_color;
  mod vsync;
  mod window;
  mod wrapper;
-@@ -39,5 +40,6 @@ pub(crate) use window::*;
+@@ -39,5 +41,6 @@ pub(crate) use window::*;
  pub(crate) use wrapper::*;
  
  pub use platform::WindowsPlatform;
 +pub use video_plane::{LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
  
  pub(crate) use windows::Win32::Foundation::HWND;
+diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
+index e849773..f6541c9 100644
+--- a/crates/gpui_windows/src/shaders.hlsl
++++ b/crates/gpui_windows/src/shaders.hlsl
+@@ -7,7 +7,8 @@ cbuffer GlobalParams: register(b0) {
+     float subpixel_enhanced_contrast;
+     uint is_bgr;
+     float depth_scale;
+-    uint2 global_pad;
++    float sc_rgb_white;
++    uint global_pad;
+ };
+ 
+ cbuffer BatchParams: register(b1) {
+@@ -156,6 +157,17 @@ float3 srgb_to_linear(float3 color) {
+     return pow(color, float3(2.2, 2.2, 2.2));
+ }
+ 
++// scRGB uses linear sRGB/Rec.709 primaries. 1.0 is 80 cd/m².
++float4 ui_output(float4 color) {
++    if (sc_rgb_white > 0.0) {
++        float3 c = saturate(color.rgb);
++        float3 low = c / 12.92;
++        float3 high = pow((c + 0.055) / 1.055, 2.4);
++        color.rgb = lerp(low, high, step(0.04045, c)) * sc_rgb_white;
++    }
++    return color;
++}
++
+ /// Hsla to sRGB conversion.
+ float4 hsla_to_rgba(Hsla hsla) {
+     float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
+@@ -556,7 +568,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
+     return output;
+ }
+ 
+-float4 quad_fragment(QuadFragmentInput input): SV_Target {
++float4 quad_paint(QuadFragmentInput input) {
+     if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+         return input.background.color0;
+     }
+@@ -866,7 +878,7 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
+     return output;
+ }
+ 
+-float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
++float4 opaque_quad_paint(OpaqueQuadFragmentInput input) {
+     return input.color;
+ }
+ 
+@@ -981,7 +993,7 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
+     return output;
+ }
+ 
+-float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
++float4 shadow_paint(ShadowFragmentInput input) {
+     Shadow shadow = shadows[input.shadow_id];
+ 
+     float alpha;
+@@ -1139,7 +1151,7 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2
+     }
+ }
+ 
+-float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
++float4 path_tile_paint(PathTileFragmentInput input) {
+     float2 center = floor(input.position.xy) + 0.5;
+     if (input.background.tag == 0u
+         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
+@@ -1220,7 +1232,7 @@ UnderlineFragmentInput underline_vertex(uint vertex_id: SV_VertexID, uint instan
+     return output;
+ }
+ 
+-float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
++float4 underline_paint(UnderlineFragmentInput input) {
+     const float WAVE_FREQUENCY = 2.0;
+     const float WAVE_HEIGHT_RATIO = 0.8;
+ 
+@@ -1290,7 +1302,7 @@ MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_Vertex
+     return output;
+ }
+ 
+-float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
++float4 monochrome_sprite_paint(MonochromeSpriteFragmentInput input) {
+     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
+     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+     return float4(input.color.rgb, input.color.a * alpha_corrected);
+@@ -1308,7 +1320,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
+     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+ 
+     SubpixelSpriteFragmentOutput output;
+-    output.foreground = float4(input.color.rgb, 1.0f);
++    output.foreground = ui_output(float4(input.color.rgb, 1.0f));
+     output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+     return output;
+ }
+@@ -1356,7 +1368,7 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
+     return output;
+ }
+ 
+-float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
++float4 polychrome_sprite_paint(PolychromeSpriteFragmentInput input) {
+     float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+         return float4(color.rgb, color.a * input.opacity);
+@@ -1370,3 +1382,31 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
+     color.a *= input.opacity * saturate(0.5 - distance);
+     return color;
+ }
++
++float4 quad_fragment(QuadFragmentInput input): SV_Target {
++    return ui_output(quad_paint(input));
++}
++
++float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
++    return ui_output(opaque_quad_paint(input));
++}
++
++float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
++    return ui_output(path_tile_paint(input));
++}
++
++float4 shadow_fragment(ShadowFragmentInput input): SV_Target {
++    return ui_output(shadow_paint(input));
++}
++
++float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
++    return ui_output(underline_paint(input));
++}
++
++float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
++    return ui_output(monochrome_sprite_paint(input));
++}
++
++float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
++    return ui_output(polychrome_sprite_paint(input));
++}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
 index 3418138..6f7a3cc 100644
 --- a/crates/gpui_windows/src/window.rs

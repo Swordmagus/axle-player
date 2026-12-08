@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::HWND,
+    Graphics::{
+        Dxgi::Common::{
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
+        Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+    },
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct OutputColor {
+    dxgi_space: i32,
+    bits: i32,
+    hdr_supported: i32,
+    hdr_active: i32,
+    sdr_white: i32,
+    max_nits: i32,
+    high_contrast: i32,
+}
+
+unsafe extern "C" {
+    fn gpui_query_output_color(monitor: HMONITOR, output: *mut OutputColor);
+}
+
+impl OutputColor {
+    pub(crate) fn white_scale(self) -> Option<f32> {
+        (self.hdr_active == 1
+            && self.bits >= 10
+            && self.dxgi_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0
+            && self.sdr_white >= 1000)
+            .then_some(if self.high_contrast != 0 {
+                self.sdr_white as f32 / 1000.0
+            } else {
+                // Original AV1 at 18 s: Y'CbCr10 limited [588,512,512] = 239.81 cd/m².
+                240.0 / 80.0
+            })
+    }
+
+    pub(crate) fn report(
+        self,
+        hwnd: HWND,
+        texture: DXGI_FORMAT,
+        surface: Option<DXGI_FORMAT>,
+        white: f32,
+        reason: &str,
+    ) {
+        let Some(path) = std::env::var_os("MEDIA_PLAYER_COLOR_TRACE") else {
+            return;
+        };
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let contract = if white > 0.0 { "linear-scRGB" } else { "sRGB" };
+            // Virtual surfaces have no DXGI color-space getter. Record their format
+            // read from the actual BeginDraw texture, and distinguish its contract.
+            let _ = writeln!(
+                file,
+                "pid={} hwnd={:?} ui_texture_dxgi={} dcomp_texture_dxgi={} ui_encoding={} output_dxgi_color_space={} output_bits={} hdr_supported={} hdr_active={} sdr_white_millinits={} selected_hdr_white_nits={} peak_nits={} reason={}",
+                std::process::id(),
+                hwnd.0,
+                texture.0,
+                surface.map_or(-1, |f| f.0),
+                contract,
+                self.dxgi_space,
+                self.bits,
+                self.hdr_supported,
+                self.hdr_active,
+                if self.sdr_white < 0 {
+                    -1
+                } else {
+                    self.sdr_white * 80
+                },
+                white * 80.0,
+                self.max_nits,
+                reason
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ColorMonitor {
+    monitor: usize,
+    last_check: Option<Instant>,
+    profile: Option<OutputColor>,
+}
+
+impl ColorMonitor {
+    pub(crate) fn invalidate(&mut self) {
+        self.last_check = None;
+    }
+
+    pub(crate) fn poll(&mut self, hwnd: HWND) -> Option<OutputColor> {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let id = monitor.0 as usize;
+        let moved = self.monitor != id;
+        let now = Instant::now();
+        if !moved
+            && self
+                .last_check
+                .is_some_and(|last| now - last < Duration::from_secs(5))
+        {
+            return None;
+        }
+        let mut profile = OutputColor::default();
+        unsafe { gpui_query_output_color(monitor, &mut profile) };
+        let changed = moved || self.profile != Some(profile) || self.last_check.is_none();
+        self.monitor = id;
+        self.profile = Some(profile);
+        self.last_check = Some(now);
+        changed.then_some(profile)
+    }
+}
+
+// RgbaImage is an SDR byte API. Restore its premultiplied sRGB representation
+// from the FP16 readback, using the same paper white as the render.
+pub(crate) fn read_rgba16(src: &[u8], dest: &mut [u8], white: f32) {
+    fn half(lo: u8, hi: u8) -> f32 {
+        let b = u16::from_le_bytes([lo, hi]);
+        let e = i32::from((b >> 10) & 31);
+        let m = u32::from(b & 1023);
+        if b & 0x8000 != 0 {
+            return 0.0;
+        }
+        if e == 0 {
+            m as f32 / 16_777_216.0
+        } else if e == 31 {
+            0.0
+        } else {
+            f32::from_bits(((e + 112) as u32) << 23 | (m << 13))
+        }
+    }
+    for (s, d) in src.chunks_exact(8).zip(dest.chunks_exact_mut(4)) {
+        let a = half(s[6], s[7]).clamp(0.0, 1.0);
+        d[3] = (a * 255.0).round() as u8;
+        for i in 0..3 {
+            let x = if a > 0.0 {
+                half(s[2 * i], s[2 * i + 1]) / (a * white)
+            } else {
+                0.0
+            };
+            let srgb = if x <= 0.0031308 {
+                12.92 * x
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            d[i] = (srgb.clamp(0.0, 1.0) * a * 255.0).round() as u8;
+        }
+    }
+}
+
+pub(crate) fn hdr_format(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT
+}

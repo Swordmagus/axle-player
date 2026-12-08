@@ -16,7 +16,9 @@ use windows::Win32::{
             IDCompositionDevice, IDCompositionRectangleClip, IDCompositionSurface,
             IDCompositionVisual,
         },
-        Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM},
+        Dxgi::Common::{
+            DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
     },
     System::Performance::QueryPerformanceCounter,
 };
@@ -56,13 +58,20 @@ pub struct VideoScene {
 
 impl VideoScene {
     pub fn playback(plane: Option<VideoPlane>) -> Self {
-        Self { plane, matte: WindowMatte::Playback }
+        Self {
+            plane,
+            matte: WindowMatte::Playback,
+        }
     }
 
     pub fn library(plane: Option<VideoPlane>, light: bool) -> Self {
         Self {
             plane,
-            matte: if light { WindowMatte::LightLibrary } else { WindowMatte::DarkLibrary },
+            matte: if light {
+                WindowMatte::LightLibrary
+            } else {
+                WindowMatte::DarkLibrary
+            },
         }
     }
 }
@@ -154,10 +163,15 @@ fn solid_matte(
     device: &IDCompositionDevice,
     context: &ID3D11DeviceContext,
     rgb: u32,
+    white: f32,
 ) -> Result<IDCompositionSurface> {
     unsafe {
-        let pixel =
-            device.CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE)?;
+        let format = if white > 0.0 {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
+        let pixel = device.CreateSurface(1, 1, format, DXGI_ALPHA_MODE_IGNORE)?;
         let mut offset = POINT::default();
         let target: ID3D11Resource = pixel.BeginDraw(None, &mut offset)?;
         let bounds = D3D11_BOX {
@@ -169,13 +183,52 @@ fn solid_matte(
             back: 1,
         };
         let bgra = 0xff00_0000_u32 | rgb;
-        context.UpdateSubresource(&target, 0, Some(&bounds), (&raw const bgra).cast(), 4, 4);
+        if white > 0.0 {
+            // The three solid matte colors contain zero or normalized FP16 values.
+            let channel = |shift: u32| {
+                let c = ((rgb >> shift) & 255) as f32 / 255.0;
+                let linear = if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                };
+                let bits = (linear * white).to_bits();
+                if bits == 0 {
+                    return 0u16;
+                }
+                let rounded = bits + 0xfff + ((bits >> 13) & 1);
+                ((rounded >> 13) - (112 << 10)) as u16
+            };
+            let rgba = [channel(16), channel(8), channel(0), 0x3c00];
+            context.UpdateSubresource(&target, 0, Some(&bounds), rgba.as_ptr().cast(), 8, 8);
+        } else {
+            context.UpdateSubresource(&target, 0, Some(&bounds), (&raw const bgra).cast(), 4, 4);
+        }
         pixel.EndDraw()?;
         Ok(pixel)
     }
 }
 
 impl PlaybackLayer {
+    pub(crate) fn select_matte_color(
+        &mut self,
+        device: &IDCompositionDevice,
+        context: &ID3D11DeviceContext,
+        white: f32,
+    ) -> Result<()> {
+        let mattes = [
+            solid_matte(device, context, 0, white)?,
+            solid_matte(device, context, LIBRARY_MATTE_RGB, white)?,
+            solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB, white)?,
+        ];
+        unsafe {
+            self.matte
+                .SetContent(&mattes[self.current.matte as usize])?;
+        }
+        self.mattes = mattes;
+        Ok(())
+    }
+
     pub(crate) fn new(
         device: &IDCompositionDevice,
         context: &ID3D11DeviceContext,
@@ -187,9 +240,9 @@ impl PlaybackLayer {
         unsafe {
             let matte = device.CreateVisual()?;
             let mattes = [
-                solid_matte(device, context, 0)?,
-                solid_matte(device, context, LIBRARY_MATTE_RGB)?,
-                solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB)?,
+                solid_matte(device, context, 0, 0.0)?,
+                solid_matte(device, context, LIBRARY_MATTE_RGB, 0.0)?,
+                solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB, 0.0)?,
             ];
             matte.SetContent(&mattes[WindowMatte::Playback as usize])?;
             matte.SetTransform2(&Matrix3x2::scale(32768.0, 32768.0))?;

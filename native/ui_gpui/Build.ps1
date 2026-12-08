@@ -53,6 +53,9 @@ if (Test-Path -LiteralPath $patch) {
     }
 }
 Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/video_plane.rs" -Destination "$zed/crates/gpui_windows/src/video_plane.rs"
+foreach ($file in 'display_color.rs','display_color.cpp') {
+    Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/$file" -Destination "$zed/crates/gpui_windows/src/$file"
+}
 Copy-Item -LiteralPath "$PSScriptRoot/../playback_client/src/viewport.rs" -Destination "$zed/crates/gpui_windows/src/player_viewport.rs"
 
 # Stage both crates from the same revision. Identical input lists feed the receipt.
@@ -106,7 +109,8 @@ $nativeInputs=@(Get-ChildItem -File -Filter '*.h' -LiteralPath $ControllerSource
 $sourceFiles=$inputs+$nativeInputs+$rustInputs+@(
     "$PSScriptRoot/bridge.h","$PSScriptRoot/Compile-GpuiShader.cpp",
     "$PSScriptRoot/Build.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
-    "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs")
+    "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs",
+    "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp")
 $inputHashes=@(Get-FileHash -LiteralPath $sourceFiles | Select-Object Path,Hash)
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
