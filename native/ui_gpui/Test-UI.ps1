@@ -209,7 +209,8 @@ function Get-PlayerTrees {
     foreach($hwnd in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
         try {
             $tree=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-            if($tree -and $tree.Current.ProcessId -eq $player.Id -and $tree.Current.NativeWindowHandle -eq $hwnd.ToInt64()){$tree}
+            if($tree -and $tree.Current.ProcessId -eq $player.Id -and
+               [GpuiWindowKeys]::MenuWindows($handle,$player.Id) -contains $hwnd){$tree}
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
 }
@@ -226,6 +227,12 @@ function Expand-OwnedSubtitleBranch {
     Wait-For {
         $open=Find-Control 'Subtitles' -Type $menuType
         if($open){return $open}
+        foreach($tree in Get-PlayerTrees){
+            if($tree -eq $root){continue}
+            $choice=$tree.FindFirst([System.Windows.Automation.TreeScope]::Subtree,
+                [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$radio))
+            if($choice -and $choice.Current.ProcessId -eq $player.Id -and !$choice.Current.IsOffscreen){return $choice}
+        }
         if($state.sent){return}
         foreach($hwnd in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
             try{
@@ -259,7 +266,7 @@ function Find-Control([string]$Name, [switch]$Enabled, [System.Windows.Automatio
         [System.Windows.Automation.AutomationElement]::NameProperty,$Name)
     foreach($tree in Get-PlayerTrees){
         try {
-            foreach($item in $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)){
+            foreach($item in $tree.FindAll([System.Windows.Automation.TreeScope]::Subtree,$match)){
                 if($item.Current.ProcessId -eq $player.Id -and !$item.Current.IsOffscreen -and
                     (!$Type -or $item.Current.ControlType -eq $Type) -and
                     (!$Enabled -or $item.Current.IsEnabled)){return $item}
@@ -1372,14 +1379,21 @@ $results=@(foreach($backend in $Engine) {
             Set-Client $bounds[0] $bounds[1]
             $null=Wait-For { Find-Control 'More options' -Enabled } 'the resized transport'
             $null=Invoke-Control 'More options'
-            $item=Wait-For { Find-Control 'Speed' -Enabled } 'the resized flyout'
-            $windowRect=$root.Current.BoundingRectangle
-            $rowRect=$item.Current.BoundingRectangle
-            if($rowRect.Left -lt $windowRect.Left-2 -or $rowRect.Right -gt $windowRect.Right+2 -or
-                $rowRect.Top -lt $windowRect.Top-2 -or $rowRect.Bottom -gt $windowRect.Bottom+2){
-                throw "Flyout escaped the resized client $($bounds -join ' x ')."
-            }
-            $null=Invoke-Control 'More options'
+            $null=Wait-For {
+                $item=Find-Control 'Speed' -Enabled
+                if(!$item){return}
+                $row=$item.Current.BoundingRectangle
+                $work=[GpuiWindowKeys]::Work($handle)
+                foreach($pane in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
+                    $panel=[GpuiWindowKeys]::ClientBox($pane)
+                    if(!$row.IsEmpty -and $row.Width -gt 0 -and $row.Height -gt 0 -and
+                       $panel[0] -ge $work[0] -and $panel[1] -ge $work[1] -and
+                       $panel[2] -le $work[2] -and $panel[3] -le $work[3] -and
+                       $row.Left -ge $panel[0] -and $row.Top -ge $panel[1] -and
+                       $row.Right -le $panel[2] -and $row.Bottom -le $panel[3]){return $true}
+                }
+            } "the resized flyout and its Speed row inside the monitor work area ($($bounds -join ' x '))"
+            $null=Invoke-Control 'More options' -Type ([System.Windows.Automation.ControlType]::Button)
             $proof.checks.Add("Home resize and flyout $($bounds -join ' x ')")
         }
         $null=Invoke-Control 'Now playing'
@@ -1397,6 +1411,18 @@ $results=@(foreach($backend in $Engine) {
         }
     } catch {
         $proof.error="$($_.Exception.Message) $($_.ScriptStackTrace)"
+        if($handle -ne [IntPtr]::Zero -and !$player.HasExited){
+            $proof.openMenuTrees=@(foreach($pane in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
+                try{
+                    $tree=[System.Windows.Automation.AutomationElement]::FromHandle($pane)
+                    [ordered]@{window=Read-OwnedWindow $pane;elements=@($tree.FindAll([System.Windows.Automation.TreeScope]::Subtree,
+                        [System.Windows.Automation.Condition]::TrueCondition)|Select-Object -First 25|ForEach-Object{
+                            [ordered]@{name=$_.Current.Name;type=$_.Current.ControlType.ProgrammaticName;offscreen=$_.Current.IsOffscreen;
+                                enabled=$_.Current.IsEnabled;bounds=$_.Current.BoundingRectangle.ToString()}
+                        })}
+                }catch [System.Windows.Automation.ElementNotAvailableException]{}
+            })
+        }
     } finally {
         if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
             & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
