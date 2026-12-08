@@ -167,6 +167,13 @@ public static class GpuiWindowKeys {
             return new[]{actual.ToInt64(),(long)hitPid,InOwnerChain(actual,main,pid)?1L:0L};
         }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
+    public static IntPtr PhysicalPanelAt(IntPtr main,uint pid,int x,int y){
+        var scene=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{return PanelAt(main,pid,x,y);}finally{if(scene!=IntPtr.Zero)SetThreadDpiAwarenessContext(scene);}
+    }
+    public static bool MatchesOwnerBand(IntPtr main,IntPtr pane,uint pid){
+        return InOwnerChain(pane,main,pid)&&((GetWindowLongPtr(pane,-20).ToInt64()^GetWindowLongPtr(main,-20).ToInt64())&8)==0;
+    }
     [StructLayout(LayoutKind.Sequential)] struct MouseInput {public int dx,dy;public uint data,flags,time;public UIntPtr extra;}
     [StructLayout(LayoutKind.Sequential)] struct Input {public uint type;public MouseInput mouse;}
     [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint n,Input[] events,int bytes);
@@ -654,7 +661,14 @@ function Test-PointerInteraction {
         $x=[int]($r.Left+$r.Width/2);$y=[int]($r.Top+$r.Height/2)
         $previous=if($last.ContainsKey('hwnd')){$last.hwnd}else{[IntPtr]::Zero}
         $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$x,$y)
-        if(!$PostedPointer -and !$hit[2]){throw "The physical point for $name is covered by HWND $($hit[0]) PID $($hit[1])."}
+        $expected=[GpuiWindowKeys]::PhysicalPanelAt($handle,$player.Id,$x,$y)
+        if(!$PostedPointer -and ($expected -eq [IntPtr]::Zero -or $hit[0] -ne $expected.ToInt64())){
+            $proof.coveredRow=@{row=$name;point=@($x,$y);expected=$expected.ToInt64();hit=$hit[0];hitPid=$hit[1]}
+            throw "The physical point for $name should hit owned HWND $($expected.ToInt64()); HWND $($hit[0]) PID $($hit[1]) covers it."
+        }
+        if($expected -ne [IntPtr]::Zero -and ![GpuiWindowKeys]::MatchesOwnerBand($handle,$expected,$player.Id)){
+            throw "The owned window for $name differs from its owner's topmost band."
+        }
         $p=if($PostedPointer){[GpuiWindowKeys]::PostedHoverAt($handle,$player.Id,$previous,$x,$y)}else{[GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$x,$y)}
         if($p -eq [IntPtr]::Zero){throw "Point for $name is obscured by an unrelated window."}
         $last.x=$x;$last.y=$y;$last.hwnd=$p;$last.bounds=$r;$last.row=$name
@@ -820,6 +834,9 @@ function Test-TransportFlyouts {
         }
         $owned=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
         if($owned.Count -lt 2){throw "Expected at least two visible player-owned menu windows. Got $($owned.Count)."}
+        foreach($pane in $owned){
+            if(![GpuiWindowKeys]::MatchesOwnerBand($handle,$pane,$player.Id)){throw "The owned $parent or $child popup has a different topmost band from the player."}
+        }
         $proof.flyouts.Add([ordered]@{parent=$parent;child=$child;parentRect="$a";childRect="$b";ownerRect="$ownerFrame";
             work=$work;owned=@($owned|ForEach-Object {$_.ToInt64()});outsideClient=!$ownerFrame.Contains($a) -or !$ownerFrame.Contains($b)})
     }

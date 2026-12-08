@@ -933,8 +933,15 @@ fn transport(
     let right = div()
         .id("transport-commands")
         .h_full()
-        .w(side)
-        .flex_none()
+        .map(|row| {
+            if view.now_playing && !full && !view.mini_player(full) {
+                // GPUI snaps the fixed leading and center widths to device pixels.
+                // Give the right-aligned commands every pixel remaining in the row.
+                row.flex_1()
+            } else {
+                row.w(side).flex_none()
+            }
+        })
         .min_w(px(0.0))
         .flex()
         .items_center()

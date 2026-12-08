@@ -556,18 +556,18 @@ impl Rect {
         };
         unsafe { (GetMonitorInfoW(MonitorFromRect(&self, 2), &mut info) != 0).then_some(info.work) }
     }
-    fn place(self, window: isize, first: bool) -> bool {
-        // NOACTIVATE and, after the first show, NOZORDER. The OS maintains
-        // every panel directly above its owner even if the parent is not topmost.
-        let flags = if first {
-            0x10 | 0x20 | 0x40 | 0x200
+    fn place(self, window: isize, initial_owner_topmost: Option<bool>) -> bool {
+        // Set the owner's z-band once. Moving an open pane must preserve focus
+        // and the stacking order of all its siblings and its owner.
+        let (after, flags) = if let Some(topmost) = initial_owner_topmost {
+            (if topmost { -1 } else { -2 }, 0x10 | 0x20 | 0x40 | 0x200)
         } else {
-            0x10 | 0x4 | 0x200
+            (0, 0x10 | 0x4 | 0x200) // NOACTIVATE | NOZORDER | NOOWNERZORDER
         };
         unsafe {
             SetWindowPos(
                 window,
-                -2,
+                after,
                 self.left,
                 self.top,
                 self.right - self.left,
@@ -580,7 +580,8 @@ impl Rect {
 fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
     // The toolkit's generic PopUp is a global topmost window. Establish its
     // native owner and make it nonactivating before showing it for the first time.
-    unsafe {
+    let owner_topmost = unsafe {
+        let topmost = GetWindowLongPtrW(owner, -20) & 8 != 0; // WS_EX_TOPMOST
         SetWindowLongPtrW(pane, -8, owner); // GWLP_HWNDPARENT, top-level owner
         if GetWindow(pane, 4) != owner {
             return false;
@@ -588,12 +589,13 @@ fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
         let style = GetWindowLongPtrW(pane, -16);
         SetWindowLongPtrW(pane, -16, (style & !0x00cf0000) | 0x80000000u32 as isize);
         let extended = GetWindowLongPtrW(pane, -20);
-        SetWindowLongPtrW(pane, -20, (extended & !0x00040008) | 0x08000080);
+        SetWindowLongPtrW(pane, -20, (extended & !0x00040000) | 0x08000080);
         // Prefer DWM's rounded menu corners. Older Windows versions ignore it.
         let corners = 3u32;
         let _ = DwmSetWindowAttribute(pane, 33, &corners, 4);
-    }
-    rect.place(pane, true)
+        topmost
+    };
+    rect.place(pane, Some(owner_topmost))
 }
 
 fn enable_menu_backdrop(pane: isize) -> bool {
@@ -822,7 +824,7 @@ impl MediaApp {
             if let Some(pane) = self.transport_windows.panes.get_mut(depth) {
                 let moved = pane.rect != rect;
                 if moved {
-                    rect.place(pane.hwnd, false);
+                    rect.place(pane.hwnd, None);
                     pane.rect = rect;
                 }
                 if moved || pane.spec != spec || pane.hot != hot {
