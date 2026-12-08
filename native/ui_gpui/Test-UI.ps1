@@ -135,6 +135,18 @@ function Invoke-Control([string]$Name, [System.Windows.Automation.ControlType]$T
     return $item
 }
 
+function Enable-MenuBar {
+    $button=[System.Windows.Automation.ControlType]::Button
+    $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+    $null=Invoke-Control 'Menus' $button
+    foreach($heading in 'Media','Playback','Audio','Video','Subtitle','View'){
+        $null=Wait-For { Find-Control $heading -Enabled -Type $menuItem } "the $heading group in Menus"
+    }
+    $null=Invoke-Control 'Show menu bar' $menuItem
+    $null=Wait-For { Find-Control 'View' -Enabled -Type $button } 'the optional expanded menu bar'
+    $proof.checks.Add('Menus exposes all six groups and Show menu bar restores the headings')
+}
+
 function Read-Position {
     return (Find-Control 'Playback position').GetCurrentPattern(
         [System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value
@@ -242,6 +254,7 @@ function Test-Compact {
     Set-Client ([int](920*$scale)) ([int](560*$scale))
     Wait-Size 920 560
     $original=Record-Bounds 'original'
+    Enable-MenuBar
     $null=Invoke-Control 'View' $button
     $null=Invoke-Control 'Mini player' $menuItem
     Wait-Mini
@@ -571,6 +584,7 @@ $results=@(foreach($backend in $Engine) {
         $null=Invoke-Control 'Pause'
         $null=Wait-For { Find-Control 'Play' -Enabled } 'paused transport'
         $proof.checks.Add('Pause reflects the backend state')
+        Enable-MenuBar
 
         $null=Invoke-Control 'Languages and subtitles'
         $null=Wait-For { Find-Control 'Choose subtitle file' -Enabled } 'the subtitle file choice'
@@ -752,6 +766,10 @@ $results=@(foreach($backend in $Engine) {
         Send-OwnedKey 0x7a
         $null=Wait-For { Find-Control 'Playback' -Enabled } 'restored menu bar'
         $proof.checks.Add('Window-targeted F11 round trip restores the menu bar')
+        $null=Invoke-Control 'View'
+        $null=Invoke-Control 'Hide menu bar' ([System.Windows.Automation.ControlType]::MenuItem)
+        $null=Wait-For { Find-Control 'Menus' -Enabled } 'the collapsed playback menu button'
+        $proof.checks.Add('Hide menu bar restores the compact Menus control')
         }
     } catch {
         $proof.error="$($_.Exception.Message) $($_.ScriptStackTrace)"
