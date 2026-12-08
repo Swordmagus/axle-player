@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     rc::Rc,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -273,7 +273,7 @@ fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
 
 fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
     let playback = view.now_playing;
-    let menu_width = if width >= 700.0 { 314.0 } else { 0.0 };
+    let show_headings = view.show_menu_bar && width >= 700.0;
     let back = if playback {
         Command::TogglePlaying
     } else {
@@ -324,7 +324,7 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
         )
         .when(playback && !window.is_fullscreen(), |bar| {
             bar.child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff19)))
-                .when(menu_width > 0.0, |bar| {
+                .when(show_headings, |bar| {
                     bar.children(TITLE_GROUPS.into_iter().map(|(group, label, width)| {
                         track_menu_anchor(
                             menu_toggle(
@@ -349,7 +349,7 @@ fn titlebar(view: &MediaApp, width: f32, window: &Window, cx: &Context<MediaApp>
                         )
                     }))
                 })
-                .when(menu_width == 0.0, |bar| {
+                .when(!show_headings, |bar| {
                     bar.child(track_menu_anchor(
                         menu_toggle(
                             ui_button(
@@ -409,18 +409,101 @@ pub(crate) fn clock(seconds: f64) -> String {
     )
 }
 
+// Shared by both horizontal sliders. The thumb stays inside the track at the
+// endpoints. Hit testing uses the same travel distance as the filled track.
+fn thumb_center(width: f32, fraction: f32) -> f32 {
+    width.min(20.0) / 2.0 + fraction.clamp(0.0, 1.0) * (width - 20.0).max(0.0)
+}
+
+fn slider_fraction(width: f32, x: f32) -> f32 {
+    ((x - width.min(20.0) / 2.0) / (width - 20.0).max(1.0)).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy)]
+struct ThumbTransition {
+    start: Instant,
+    from: f32,
+    to: f32,
+    seconds: f32,
+}
+
+impl ThumbTransition {
+    fn sample(self, now: Instant) -> (f32, bool) {
+        let t = (now.duration_since(self.start).as_secs_f32() / self.seconds).min(1.0);
+        // ControlFastOutSlowInKeySpline (0, 0, 0, 1).
+        let u = t.cbrt();
+        (self.from + (self.to - self.from) * u * u * (3.0 - 2.0 * u), t < 1.0)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ThumbMotion {
+    hovered: bool,
+    transition: Cell<Option<ThumbTransition>>,
+}
+
+fn slider_thumb(
+    view: &MediaApp, index: usize, center: f32, enabled: bool, pressed: bool,
+    window: &Window, cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    let motion = &view.thumb_motion[index];
+    let (target, seconds) = if !enabled {
+        (14.0, 0.167)
+    } else if pressed {
+        (8.52, 0.250)
+    } else if motion.hovered {
+        (14.0, 0.250)
+    } else {
+        (10.32, 0.167)
+    };
+    let now = Instant::now();
+    let previous = motion.transition.get();
+    let transition = previous.filter(|s| s.to == target && !cx.reduce_motion()).unwrap_or_else(|| {
+        let from = if cx.reduce_motion() { target } else { previous.map_or(target, |s| s.sample(now).0) };
+        let next = ThumbTransition { start: now, from, to: target, seconds };
+        motion.transition.set(Some(next));
+        next
+    });
+    let (diameter, animating) = transition.sample(now);
+    if animating && transition.from != transition.to { window.request_animation_frame(); }
+    let fill = if !enabled {
+        if palette.light { 0x00000037 } else { 0xffffff28 }
+    } else {
+        (palette.accent << 8) | if pressed { 0xcc } else if motion.hovered { 0xe6 } else { 0xff }
+    };
+    div().id("slider-thumb").absolute().top(px(6.0)).left(px(center - 10.0))
+        .size(px(20.0)).rounded_full().bg(rgb(if palette.light { 0xffffff } else { 0x454545 }))
+        .flex().items_center().justify_center()
+        .child(div().size(px(diameter)).rounded_full().bg(rgba(fill)))
+        .when(enabled, |thumb| thumb.on_hover(cx.listener(move |view, over: &bool, _, cx| {
+            view.thumb_motion[index].hovered = *over;
+            cx.notify();
+        })))
+}
+
+fn slider_track(palette: Palette, enabled: bool) -> gpui::Rgba {
+    rgba(match (palette.light, enabled) {
+        (true, true) => 0x00000072,
+        (true, false) => 0x00000051,
+        (false, true) => 0xffffff8b,
+        (false, false) => 0xffffff3f,
+    })
+}
+
 fn timeline(
     view: &MediaApp,
     layout: &TransportLayout,
     width: f32,
+    window: &Window,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     let position = view.scrub_position.unwrap_or(view.state.position);
     let accent = view.palette().accent;
     let duration = view.state.duration;
     let seekable = view.state.can_seek() && (!view.now_playing || view.chrome.interactive());
-    let inset = layout.timeline_inset as f32;
-    let clock_width = layout.clock_width as f32;
+    let inset = if view.now_playing { layout.timeline_inset as f32 } else { 16.0 };
+    let clock_width = if view.now_playing { layout.clock_width as f32 } else { 59.0 };
     let left = inset + clock_width;
     let rail = (width - 2.0 * left).max(0.0);
     let progress = if duration > 0.0 {
@@ -428,9 +511,9 @@ fn timeline(
     } else {
         0.0
     };
-    let thumb = progress * rail;
+    let thumb = thumb_center(rail, progress);
     let seek_at =
-        move |x| (((f32::from(x) - left) / rail.max(1.0)).clamp(0.0, 1.0) as f64) * duration;
+        move |x| slider_fraction(rail, f32::from(x) - left) as f64 * duration;
     let mut slider = div()
         .id("seek-slider")
         .role(Role::Slider)
@@ -450,33 +533,19 @@ fn timeline(
                 .right(px(0.0))
                 .h(px(4.0))
                 .rounded_full()
-                .bg(rgb(0x989898)),
+                .bg(slider_track(view.palette(), view.state.can_seek())),
         )
         .child(
             div()
                 .absolute()
                 .top(px(14.0))
                 .left(px(0.0))
-                .w(px(thumb))
+                .w(px(if progress > 0.0 { thumb } else { 0.0 }))
                 .h(px(4.0))
                 .rounded_full()
                 .bg(rgb(accent)),
         )
-        .when(view.current.is_some(), |slider| {
-            slider.child(
-                div()
-                    .absolute()
-                    .top(px(6.0))
-                    .left(px((thumb - 10.0).clamp(-4.0, (rail - 16.0).max(-4.0))))
-                    .size(px(20.0))
-                    .rounded_full()
-                    .bg(rgb(0x484848))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(px(10.0)).rounded_full().bg(rgb(accent))),
-            )
-        });
+        .child(slider_thumb(view, 0, thumb, view.state.can_seek(), view.scrub_position.is_some(), window, cx));
     if seekable {
         slider = slider
             .focusable()
@@ -521,7 +590,7 @@ fn timeline(
     div()
         .id("timeline")
         .w_full()
-        .h(px(34.0))
+        .h(px(32.0))
         .flex_none()
         .flex()
         .items_center()
@@ -534,7 +603,7 @@ fn timeline(
                 .w(px(clock_width))
                 .flex_none()
                 .text_right()
-                .child(clock((duration - position).max(0.0))),
+                .when(duration > 0.0, |clock_box| clock_box.child(clock((duration - position).max(0.0)))),
         )
 }
 
@@ -599,6 +668,13 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
     } else {
         ring.background
     };
+    let argb = if has_media {
+        argb
+    } else if palette.light {
+        0x4df9f9f9
+    } else {
+        0x0bffffff
+    };
     let background = (argb << 8) | (argb >> 24);
     let playing = view.state.playing();
     let icon = if playing { "\u{e62e}" } else { "\u{f5b0}" };
@@ -615,13 +691,12 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
     .flex_none()
     .rounded_full()
     .when(!has_media, |item| {
-        item.opacity(1.0).text_color(rgba(if palette.light {
-            0x0000005c
-        } else {
-            0xffffff65
-        }))
+        item.opacity(1.0)
+            .text_color(rgba(if palette.light { 0x0000005c } else { 0xffffff5d }))
+            .border(px(border))
+            .border_color(rgba(if palette.light { 0x0000000f } else { 0xffffff14 }))
     })
-    .when(palette.system.is_none(), |button| {
+    .when(has_media && palette.system.is_none(), |button| {
         button.child(
             img(image.clone())
                 .absolute()
@@ -630,8 +705,9 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
                 .top(px(0.0)),
         )
     })
-    .when_some(palette.system, |button, color| {
-        button.border(px(border)).border_color(rgb(color))
+    .when_some(palette.system.filter(|_| has_media), |button, color| {
+        let alpha = [0xff, 0xe6, 0xcc][state];
+        button.border(px(border)).border_color(rgba((color << 8) | alpha))
     })
     .child(
         div()
@@ -821,7 +897,7 @@ fn transport(
             |row| {
                 row.child(
                     div()
-                        .max_w(px(310.0))
+                        .max_w_full()
                         .min_w(px(0.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(layout.title_size as f32))
@@ -928,6 +1004,8 @@ fn transport(
         .flex_col()
         .when(view.now_playing, |panel| {
             panel
+                .border_t_1()
+                .border_color(rgba(0x00000019))
                 .bg(chrome_fill(view, full))
                 .block_mouse_except_scroll()
         })
@@ -967,7 +1045,7 @@ fn transport(
                 )
         })
         .when(layout.shows(TransportLayout::PROGRESS), |panel| {
-            panel.child(timeline(view, layout, width, cx))
+            panel.child(timeline(view, layout, width, window, cx))
         })
         .child(
             div()
@@ -1797,6 +1875,12 @@ pub(crate) fn menu_rows(
                 !full,
             ),
             row("Playback engine", "›", C::Submenu(Menu::Engine), true),
+            row(
+                if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
+                "",
+                C::ToggleMenuBar,
+                !full,
+            ),
             row("Settings", "", C::Page(Page::Settings), true),
         ],
         Menu::Volume => Vec::new(),
@@ -1980,6 +2064,12 @@ pub(crate) fn menu_rows(
         Menu::TitleOverflow => TITLE_GROUPS
             .into_iter()
             .map(|(group, label, _)| row(label, "›", C::Submenu(group), true))
+            .chain([row(
+                if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
+                "",
+                C::ToggleMenuBar,
+                !full,
+            )])
             .collect(),
         Menu::Overflow => vec![
             row("Properties", "", C::Properties, has_media),
@@ -2168,7 +2258,16 @@ fn menu_popups(
                 | Menu::LibraryCard(_)
                 | Menu::Playlist(_)
         );
-    let menu_width = 250.0_f32.min(width - 2.0 * MENU_INSET).max(0.0);
+    // Leave room for the project-specific MPC text style command and longer
+    // track names. The grouped reference menu does not reserve an icon column.
+    let preferred_width: f32 = if anchor == Menu::Languages
+        && !view.menu_tracks.iter().any(|(_, track)| track.label.chars().count() > 23)
+    {
+        208.0
+    } else {
+        250.0
+    };
+    let menu_width = preferred_width.min(width - 2.0 * MENU_INSET).max(0.0);
     let full_height = (height - 2.0 * MENU_INSET).max(0.0);
     if menu_width == 0.0 || full_height == 0.0 {
         return Vec::new();
@@ -2177,7 +2276,12 @@ fn menu_popups(
         .iter()
         .take_while(|(group, _, _)| *group != anchor)
         .fold(164.0_f32, |x, (_, _, width)| x + width);
-    let trigger = menu_anchor_bounds(view, anchor, window);
+    // Alt accelerators can open an individual title menu with the bar collapsed.
+    let trigger = if title_menu && !(view.show_menu_bar && width >= 700.0) {
+        menu_anchor_bounds(view, Menu::TitleOverflow, window)
+    } else {
+        menu_anchor_bounds(view, anchor, window)
+    };
     if matches!(anchor, Menu::LibraryCard(_) | Menu::Playlist(_)) && trigger.is_none() {
         return Vec::new();
     }
@@ -2198,6 +2302,8 @@ fn menu_popups(
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
             if title_menu || matches!(anchor, Menu::LibraryCard(_)) {
                 f32::from(bounds.left())
+            } else if anchor == Menu::Languages {
+                f32::from(bounds.left()) + (f32::from(bounds.size.width) - menu_width) / 2.0
             } else {
                 f32::from(bounds.right()) - menu_width
             }
@@ -2211,7 +2317,7 @@ fn menu_popups(
     let mut panels = Vec::with_capacity(stack.len());
     for (depth, (group, selected, generation)) in stack.into_iter().enumerate() {
         let rows = menu_rows(view, group, window.is_fullscreen());
-        let icon_column = rows.iter().any(|(_, keys, command, _)| {
+        let icon_column = group != Menu::Languages && rows.iter().any(|(_, keys, command, _)| {
             *keys == "✓" || menu_icon(*command, view.state.playing()).is_some()
         });
         let row_height = if group == Menu::Open {
@@ -2405,6 +2511,7 @@ fn menu_popups(
                                             )
                                         })
                                         .h(px(row_height))
+                                        .relative()
                                         .w_full()
                                         .px(px(10.0))
                                         .gap(px(10.0))
@@ -2418,8 +2525,12 @@ fn menu_popups(
                                                     style.border_color(rgb(palette.text))
                                                 })
                                         })
-                                        .when(selected == Some(index), |row| {
+                                        .when(selected == Some(index) || (group == Menu::Languages && checked && choice), |row| {
                                             row.bg(rgba(palette.hover))
+                                        })
+                                        .when(group == Menu::Languages && checked && choice, |row| {
+                                            row.child(div().absolute().left(px(0.0)).top(px(8.0))
+                                                .w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(rgb(palette.accent)))
                                         })
                                         .when(opens_submenu && enabled, |row| {
                                             submenu_toggle(row, view, group, index, generation, cx)
@@ -2500,26 +2611,28 @@ fn volume_popup(
 ) -> Stateful<Div> {
     let palette = view.palette();
     let rail = 180.0_f32.min((width - 124.0).max(40.0));
-    let panel_width = rail + 106.0;
+    let panel_width = rail + 104.0;
     let anchor_right = if layout.shows(TransportLayout::WINDOW_BUTTONS) {
         84.0
     } else {
         12.0
     };
     let anchor = menu_anchor_bounds(view, Menu::Volume, window);
-    let right = anchor.map_or(width - anchor_right, |bounds| f32::from(bounds.right()));
-    let left = (right - panel_width).clamp(
+    let center = anchor.map_or(width - anchor_right, |bounds| {
+        f32::from(bounds.left()) + f32::from(bounds.size.width) / 2.0
+    });
+    let left = (center - panel_width / 2.0).clamp(
         MENU_INSET,
         (width - panel_width - MENU_INSET).max(MENU_INSET),
     );
     let above = anchor.map_or(height - layout.footer_height as f32, |bounds| {
         f32::from(bounds.top())
     });
-    let top = (above - 66.0).clamp(MENU_INSET, (height - 62.0 - MENU_INSET).max(MENU_INSET));
+    let top = (above - 62.0).clamp(MENU_INSET, (height - 60.0 - MENU_INSET).max(MENU_INSET));
     let at =
-        move |x| (((f32::from(x) - left - 61.0) / rail).clamp(0.0, 1.0) * 100.0).round() as i32;
+        move |x| (slider_fraction(rail, f32::from(x) - left - 61.0) * 100.0).round() as i32;
     let volume = view.state.volume.clamp(0, 100);
-    let played = volume as f32 * rail / 100.0;
+    let played = thumb_center(rail, volume as f32 / 100.0);
     let muted = view.state.muted();
     let slider = div()
         .id("volume-slider")
@@ -2542,30 +2655,18 @@ fn volume_popup(
                 .w_full()
                 .h(px(4.0))
                 .rounded_full()
-                .bg(rgb(0x9b9b9b)),
+                .bg(slider_track(palette, true)),
         )
         .child(
             div()
                 .absolute()
                 .top(px(14.0))
-                .w(px(played))
+                .w(px(if volume > 0 { played } else { 0.0 }))
                 .h(px(4.0))
                 .rounded_full()
                 .bg(rgb(palette.accent)),
         )
-        .child(
-            div()
-                .absolute()
-                .top(px(6.0))
-                .left(px(played - 10.0))
-                .size(px(20.0))
-                .rounded_full()
-                .bg(rgb(0x454545))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().size(px(10.0)).rounded_full().bg(rgb(palette.accent))),
-        )
+        .child(slider_thumb(view, 1, played, true, view.volume_drag, window, cx))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
@@ -2607,7 +2708,7 @@ fn volume_popup(
             .left(px(left))
             .top(px(top))
             .w(px(panel_width))
-            .h(px(62.0))
+            .h(px(60.0))
             .flex()
             .items_center()
             .child(
@@ -2621,7 +2722,7 @@ fn volume_popup(
                 .mx(px(12.0))
                 .size(px(36.0))
                 .flex_none()
-                .child(system_glyph(
+                .child(glyph(
                     if muted { "\u{e74f}" } else { "\u{e767}" },
                     16.0,
                 )),

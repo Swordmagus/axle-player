@@ -384,6 +384,7 @@ struct FullscreenProbe {
 #[derive(Clone, Copy)]
 enum Command {
     ToggleMenu(Menu),
+    ToggleMenuBar,
     Submenu(Menu),
     MenuItem(Menu, usize, u64),
     MenuHeading,
@@ -484,6 +485,7 @@ struct MediaApp {
     title_focus: FocusHandle,
     transport_focus: FocusHandle,
     menu: Option<Menu>,
+    show_menu_bar: bool,
     menu_parents: Vec<MenuParent>,
     menu_index: Option<usize>,
     menu_generation: u64,
@@ -501,6 +503,7 @@ struct MediaApp {
     audio_delay: Option<i32>,
     pinned: bool,
     volume_drag: bool,
+    thumb_motion: [controls::ThumbMotion; 2],
     loop_markers: LoopMarkers,
     bookmarks: std::collections::HashMap<PathBuf, Vec<f64>>,
     entry: Option<Entry>,
@@ -609,6 +612,7 @@ impl MediaApp {
             title_focus: cx.focus_handle(),
             transport_focus: cx.focus_handle(),
             menu: None,
+            show_menu_bar: false,
             menu_parents: Vec::new(),
             menu_index: None,
             menu_generation: 0,
@@ -626,6 +630,7 @@ impl MediaApp {
             audio_delay: None,
             pinned: false,
             volume_drag: false,
+            thumb_motion: Default::default(),
             loop_markers: LoopMarkers::default(),
             bookmarks: Default::default(),
             entry: None,
@@ -1512,6 +1517,7 @@ impl MediaApp {
             .borrow_mut()
             .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)));
         self.volume_drag = false;
+        self.thumb_motion[1] = Default::default();
     }
 
     fn back_menu(&mut self) {
@@ -1616,6 +1622,7 @@ impl MediaApp {
                 }
                 self.prepare_menu(menu);
             }
+            Command::ToggleMenuBar => self.show_menu_bar = !self.show_menu_bar,
             Command::BackMenu => self.back_menu(),
             Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
             Command::MenuHeading => return,
