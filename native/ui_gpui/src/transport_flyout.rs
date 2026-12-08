@@ -326,7 +326,7 @@ pub(super) fn width(view: &MediaApp, menu: Menu, window: &Window) -> f32 {
 }
 
 pub(super) fn hover(
-    view: &MediaApp,
+    view: &mut MediaApp,
     menu: Menu,
     row: usize,
     generation: u64,
@@ -334,9 +334,20 @@ pub(super) fn hover(
     window: &mut Window,
     cx: &mut Context<MediaApp>,
 ) {
-    if !view.menu_anchor().is_some_and(is_root) {
+    if view.menu_bar.hot_row == Some((menu, row)) {
         return;
     }
+    view.menu_bar.clear_row_hover();
+    view.menu_bar.hot_row = Some((menu, row));
+    if view.options.trace.is_some() {
+        let p = window.mouse_position();
+        view.options.record(&format!("menu-pointer enter {menu:?} {row} generation {generation} at {:.1},{:.1} dpi {:.2}",
+            f32::from(p.x), f32::from(p.y), window.scale_factor()));
+    }
+    if view.menu == Some(menu) {
+        view.menu_index = Some(row);
+    }
+    cx.notify();
     if view
         .menu_parents
         .iter()
@@ -354,13 +365,18 @@ pub(super) fn hover(
     else {
         return;
     };
-    cx.spawn(async move |_, cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(180))
-            .await;
+    // Respect the user's Windows submenu delay. The task belongs to this
+    // uninterrupted hover and is cancelled on exit, keyboard input or dismissal.
+    let mut milliseconds = 400u32;
+    unsafe { SystemParametersInfoW(0x006a, 0, &mut milliseconds, 0); }
+    view.menu_bar.hover_timer = Some(cx.spawn(async move |_, cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(milliseconds.into())).await;
         let _ = owner.update(cx, |view, window, cx| {
             if !view.menu_instance(menu, generation) || view.menu_bar.hot_row != Some((menu, row)) {
                 return;
+            }
+            if view.options.trace.is_some() {
+                view.options.record(&format!("menu-pointer dwell {menu:?} {row} generation {generation}"));
             }
             if branch {
                 view.activate_menu_item(menu, row, window, cx);
@@ -372,8 +388,18 @@ pub(super) fn hover(
                 cx.notify();
             }
         });
-    })
-    .detach();
+    }));
+}
+
+pub(super) fn pointer_left(view: &mut MediaApp, group: Option<Menu>, cx: &mut Context<MediaApp>) {
+    if let Some((menu, row)) = view.menu_bar.hot_row
+        && group.is_none_or(|group| group == menu) {
+        if view.options.trace.is_some() {
+            view.options.record(&format!("menu-pointer leave {menu:?} {row}"));
+        }
+        view.menu_bar.clear_row_hover();
+        cx.notify();
+    }
 }
 
 impl MediaApp {
@@ -503,6 +529,7 @@ struct MonitorInfo {
 }
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut u32, flags: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
     fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
@@ -764,6 +791,9 @@ impl MediaApp {
             };
             let x = x.clamp(work.left, work.right - w);
             let y = y.clamp(work.top, work.bottom - h);
+            // A long track list can grow above its selected row at the bottom
+            // of the monitor. Keep the stationary reveal edge nearest that row.
+            let below = if depth == 0 { below } else { y + h / 2 >= row_top + dp(16.0) };
             let rect = Rect {
                 left: x,
                 top: y,

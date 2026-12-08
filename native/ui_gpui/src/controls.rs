@@ -387,6 +387,13 @@ fn slider_fraction(width: f32, x: f32) -> f32 {
     ((x - width.min(20.0) / 2.0) / (width - 20.0).max(1.0)).clamp(0.0, 1.0)
 }
 
+pub(super) fn owns_mouse_capture(hwnd: usize) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" { fn GetCapture() -> isize; }
+    // Called on the GPUI window thread while its volume gesture is active.
+    unsafe { GetCapture() == hwnd as isize }
+}
+
 #[derive(Clone, Copy)]
 struct ThumbTransition {
     start: Instant,
@@ -2247,11 +2254,7 @@ fn menu_popups(
         return Vec::new();
     };
     if menu == Menu::Volume {
-        return vec![fade_in(
-            volume_popup(view, layout, width, height, window, cx),
-            ("volume-animation", view.menu_generation),
-            cx,
-        )];
+        return vec![volume_popup(view, layout, width, height, window, cx).into_any_element()];
     }
     let anchor = view.menu_anchor().unwrap_or(menu);
     if crate::transport_flyout::is_root(anchor) && !view.transport_windows.is_empty() {
@@ -2464,6 +2467,13 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
             .when_some(menu_name, |panel,name| panel.aria_label(name))
             .when(group == menu, |panel| panel.track_focus(&view.menu_focus))
             .block_mouse_except_scroll()
+            .on_mouse_move(cx.listener(move |app, _, _, cx| {
+                crate::transport_flyout::pointer_left(app, None, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_exit(cx.listener(move |app, _, _, cx| {
+                crate::transport_flyout::pointer_left(app, Some(group), cx);
+            }))
             .absolute()
             .w(px(menu_width))
             .h(px(panel_height))
@@ -2543,7 +2553,8 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                             };
                             let description =
                                 (group == Menu::Open).then(|| open_menu_help(command));
-                            let highlighted = selected == Some(index) || view.menu_bar.hot_row == Some((group,index));
+                            let hovered_in_group = view.menu_bar.hot_row.filter(|(menu, _)| *menu == group);
+                            let highlighted = hovered_in_group.map_or(selected == Some(index), |(_, row)| row == index);
                             div()
                                 .flex_none()
                                 .when(has_separator, |row| {
@@ -2584,15 +2595,11 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                     .gap(px(10.0))
                                     .justify_between()
                                     .when(enabled, |row| {
-                                        row.on_hover(cx.listener(move |app,over:&bool,window,cx| {
-                                            if !app.menu_instance(group,generation) { return }
-                                            if *over {
-                                                app.menu_bar.hot_row=Some((group,index));
-                                                crate::transport_flyout::hover(app,group,index,generation,opens_submenu,window,cx);
-                                            } else if app.menu_bar.hot_row==Some((group,index)) {
-                                                app.menu_bar.hot_row=None;
+                                        row.on_mouse_move(cx.listener(move |app, _, window, cx| {
+                                            if app.menu_instance(group, generation) {
+                                                crate::transport_flyout::hover(app, group, index, generation, opens_submenu, window, cx);
+                                                cx.stop_propagation();
                                             }
-                                            cx.notify();
                                         })).active(move |style| style.text_color(rgb(palette.muted)))
                                             .focus_visible(move |style| {
                                                 style.border_color(rgb(palette.text))
@@ -2702,27 +2709,92 @@ fn volume_popup(
         f32::from(bounds.top())
     });
     let top = (above - 62.0).clamp(MENU_INSET, (height - 60.0 - MENU_INSET).max(MENU_INSET));
+    // At 179.9–180.3 s the original 60 Hz recording shows the 60-DIP
+    // flyout rising from its button while the panel reaches full opacity.
+    // Keep the same opening clock through pointer, keyboard and media updates.
+    let (rise, opacity) = if cx.reduce_motion() {
+        (0.0, 1.0)
+    } else {
+        const RISE: [f32; 15] = [10.0, 8.0, 6.05, 4.8, 3.75, 2.1, 1.75, 1.15, 1.15, 1.0, 0.75, 0.5, 0.2, 0.1, 0.0];
+        const ALPHA: [f32; 6] = [0.0, 0.104, 0.412, 0.638, 0.809, 1.0];
+        let sample = view.menu_opened_at.elapsed().as_secs_f32() * 60.0;
+        let interp = |values: &[f32]| {
+            let index = (sample as usize).min(values.len() - 1);
+            let next = values[(index + 1).min(values.len() - 1)];
+            values[index] + (next - values[index]) * sample.fract()
+        };
+        if sample < (RISE.len() - 1) as f32 {
+            window.request_animation_frame();
+        }
+        (interp(&RISE), interp(&ALPHA))
+    };
     let zest_hdr = !view.appearance.system_accent && dark_linear_transport(view, palette);
     // In the 96 DPI reference, the rail starts one pixel later and the knob travels
     // 162 pixels across a 180-pixel slider between the recorded 0 and 100 positions.
     let offset = if zest_hdr { 1.0 } else { 0.0 };
     let inset = 10.0 - offset;
     let travel = rail - 2.0 * inset;
-    let slider_left = left + 61.0 + offset;
-    let at = move |x| {
-        let fraction = ((f32::from(x) - slider_left - inset) / travel).clamp(0.0, 1.0);
-        (fraction * 100.0).round() as i32
-    };
-    let volume = view.state.volume.clamp(0, 100);
+    let volume = view.displayed_volume().clamp(0, 100);
     let played = inset + volume as f32 / 100.0 * travel;
+    let dragging = view.volume_grab_offset.is_some();
     let muted = view.state.muted();
     // The recorded four-pixel rail has a slightly higher blue code than the solid Zest knob.
     // Pointer-over and pressed reveal the neutral track beneath the accent.
     let fill = if zest_hdr {
-        if view.volume_drag { rgba((palette.accent << 8) | 0xcc) } else { rgb(0xff8236) }
+        if dragging { rgba((palette.accent << 8) | 0xcc) } else { rgb(0xff8236) }
     } else {
         rgb(palette.accent)
     };
+    let handle = cx.weak_entity();
+    let gesture = gpui::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _| {
+            let travel = (f32::from(bounds.size.width) - 2.0 * inset).max(1.0);
+            let at = move |x: gpui::Pixels, grab_offset: f32| {
+                let fraction = (f32::from(x - bounds.left()) - grab_offset - inset) / travel;
+                (100.0 * fraction.clamp(0.0, 1.0)).round() as i32
+            };
+            let down = handle.clone();
+            window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window) {
+                    let _ = down.update(cx, |view, cx| {
+                        let thumb = inset + view.displayed_volume() as f32 * 0.01 * travel;
+                        let dx = f32::from(event.position.x - bounds.left()) - thumb;
+                        let dy = f32::from(event.position.y - bounds.center().y);
+                        // Grabbing the edge of the circular thumb keeps that
+                        // point under the mouse. A track press jumps directly.
+                        let offset = if dx * dx + dy * dy <= 100.0 { dx } else { 0.0 };
+                        view.volume_grab_offset = Some(offset);
+                        view.set_volume(at(event.position.x, offset), cx);
+                        cx.notify();
+                    });
+                }
+            });
+            // Windows already captures the button for this HWND. Follow its
+            // moves throughout the whole gesture, including outside the flyout.
+            let motion = handle.clone();
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                if phase.capture() {
+                    let _ = motion.update(cx, |view, cx| {
+                        if let Some(offset) = view.volume_grab_offset
+                            && event.pressed_button == Some(MouseButton::Left) {
+                            view.set_volume(at(event.position.x, offset), cx);
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                if phase.capture() && event.button == MouseButton::Left {
+                    let _ = handle.update(cx, |view, cx| {
+                        if let Some(offset) = view.volume_grab_offset {
+                            view.set_volume(at(event.position.x, offset), cx);
+                            view.finish_volume_drag(cx);
+                        }
+                    });
+                }
+            });
+        },
+    ).absolute().inset_0();
     let slider = div()
         .id("volume-slider")
         .group("volume-slider")
@@ -2758,41 +2830,12 @@ fn volume_popup(
                 .h(px(4.0))
                 .rounded_full()
                 .bg(fill)
-                .when(zest_hdr && !view.volume_drag, |track| {
+                .when(zest_hdr && !dragging, |track| {
                     track.group_hover("volume-slider", |style| style.bg(rgba((palette.accent << 8) | 0xe6)))
                 }),
         )
-        .child(slider_thumb(view, 1, played, true, view.volume_drag, window, cx))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                view.volume_drag = true;
-                view.set_volume(at(event.position.x), cx);
-            }),
-        )
-        .on_mouse_move(
-            cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
-                if view.volume_drag && event.pressed_button == Some(MouseButton::Left) {
-                    view.set_volume(at(event.position.x), cx);
-                }
-            }),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
-                if std::mem::take(&mut view.volume_drag) {
-                    view.set_volume(at(event.position.x), cx);
-                }
-            }),
-        )
-        .on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
-                if std::mem::take(&mut view.volume_drag) {
-                    view.set_volume(at(event.position.x), cx);
-                }
-            }),
-        );
+        .child(slider_thumb(view, 1, played, true, dragging, window, cx))
+        .child(gesture);
     flyout_surface(
         div()
             .id("volume-popup")
@@ -2802,7 +2845,7 @@ fn volume_popup(
             .block_mouse_except_scroll()
             .absolute()
             .left(px(left))
-            .top(px(top))
+            .top(px(top + rise))
             .w(px(panel_width))
             .h(px(60.0))
             .flex()
@@ -2833,6 +2876,7 @@ fn volume_popup(
         palette,
     )
     .when(dark_linear_transport(view, palette), |panel| panel.bg(rgb(0x2e2e2e)))
+    .opacity(opacity)
 }
 
 fn entry_dialog(
@@ -3427,7 +3471,10 @@ pub(crate) fn player(
         .text_color(rgb(view.palette().text))
         .text_size(px(14.0))
         .track_focus(&view.focus)
-        .on_mouse_move(cx.listener(|view, _, window, cx| view.pointer_activity(window, cx)))
+        .on_mouse_move(cx.listener(|view, _, window, cx| {
+            crate::transport_flyout::pointer_left(view, None, cx);
+            view.pointer_activity(window, cx);
+        }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|view, _, _, _| {

@@ -1,3 +1,44 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index ae10f6d..2bc7d67 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1371,6 +1371,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
+     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
++    /// Backends that receive an explicit hit-test coordinate pass it in window-local logical pixels.
++    fn on_hit_test_window_control_at(
++        &self,
++        mut callback: Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>,
++    ) {
++        self.on_hit_test_window_control(Box::new(move || callback(None)));
++    }
+     fn on_close(&self, callback: Box<dyn FnOnce()>);
+ 
+     /// Adds a platform view beneath the window's rendered content, hidden
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 0ff98bb..ae81c4a 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -2302,13 +2302,15 @@ impl Window {
+                     .unwrap_or(DispatchEventResult::default())
+             })
+         });
+-        platform_window.on_hit_test_window_control({
++        platform_window.on_hit_test_window_control_at({
+             let mut cx = cx.to_async();
+-            Box::new(move || {
++            Box::new(move |position| {
+                 handle
+                     .update(&mut cx, |_, window, _cx| {
++                        let query = position.map(|point| window.rendered_frame.hit_test(point));
++                        let hit = query.as_ref().unwrap_or(&window.mouse_hit_test);
+                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
+-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
++                            if hit.ids.contains(&hitbox.id) {
+                                 return Some(*area);
+                             }
+                         }
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
 index 4b5c3d6..cca572b 100644
 --- a/crates/gpui_windows/build.rs
@@ -996,7 +1037,7 @@ index ad733bd..9932041 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..a2cbd02 100644
+index d7511dc..fe3bcdb 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1071,7 +1112,7 @@ index d7511dc..a2cbd02 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +261,118 @@ impl WindowsWindowInner {
+@@ -228,52 +261,134 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -1131,12 +1172,10 @@ index d7511dc..a2cbd02 100644
 -                .callbacks
 -                .request_frame
 -                .set(Some(restore_from_minimized));
--        } else {
--            should_resize_renderer = true;
 +    pub(super) fn finish_client_resize(&self, handle: HWND, force: bool) -> Option<isize> {
 +        if self.state.changing_frame_style.get() {
 +            return Some(0);
-         }
++        }
 +        let prepared = self.state.preparing_client_resize.replace(false);
 +        let handled = self.sync_client_size(handle, force);
 +        if prepared {
@@ -1144,17 +1183,34 @@ index d7511dc..a2cbd02 100644
 +        }
 +        handled
 +    }
- 
--        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
--        Some(0)
++
 +    fn submit_prepared_resize(&self, handle: HWND) {
 +        if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
 +            let processed = self.state.moving_fullscreen_frame.get();
 +            renderer.submit_resize_composition(processed).log_err();
-+        } else {
+         } else {
+-            should_resize_renderer = true;
 +            self.state.preparing_client_resize.set(true);
 +            unsafe { PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(0), LPARAM(0)) }
 +                .log_err();
+         }
++    }
+ 
+-        self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+-        Some(0)
++    fn wait_for_resize_tick(&self, width: i32, height: i32) {
++        let size = (width as u32, height as u32);
++        let device = self
++            .state
++            .renderer
++            .try_borrow()
++            .ok()
++            .and_then(|renderer| renderer.prepared_resize_device(size));
++        if let Some(device) = device {
++            let timing = crate::video_plane::ResizeClockSample::wait(&device);
++            if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++                renderer.trace_resize_clock(size, timing);
++            }
 +        }
      }
  
@@ -1223,7 +1279,50 @@ index d7511dc..a2cbd02 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -780,21 +879,112 @@ impl WindowsWindowInner {
+@@ -350,6 +465,7 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
++        let entering = !self.state.hovered.get();
+         self.start_tracking_mouse(handle, TME_LEAVE);
+         self.restore_cursor_after_hide();
+ 
+@@ -375,7 +491,7 @@ impl WindowsWindowInner {
+         // repaints under the cursor (e.g. command palette opening). These are not
+         // real mouse movements and should not move the editor cursor or clobber
+         // selections. A real move always has a different position OR a button held.
+-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
++        if !entering && pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+             return Some(1);
+         }
+         self.state.mouse_position.set(new_position);
+@@ -396,6 +512,25 @@ impl WindowsWindowInner {
+ 
+     fn handle_mouse_leave_msg(&self) -> Option<isize> {
+         self.state.hovered.set(false);
++        // Win32 delivers no final move at the boundary. Give GPUI the same
++        // leave event its other desktop platforms use to cancel a row hover.
++        if let Some(mut input) = self.state.callbacks.input.take() {
++            let pressed_button = [
++                (VK_LBUTTON, MouseButton::Left),
++                (VK_RBUTTON, MouseButton::Right),
++                (VK_MBUTTON, MouseButton::Middle),
++                (VK_XBUTTON1, MouseButton::Navigate(NavigationDirection::Back)),
++                (VK_XBUTTON2, MouseButton::Navigate(NavigationDirection::Forward)),
++            ].into_iter().find_map(|(key, button)| {
++                (unsafe { GetKeyState(i32::from(key.0)) } < 0).then_some(button)
++            });
++            input(PlatformInput::MouseExited(MouseExitEvent {
++                position: self.state.mouse_position.get(),
++                modifiers: current_modifiers(),
++                pressed_button,
++            }));
++            self.state.callbacks.input.set(Some(input));
++        }
+         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
+         // the flag for tight `is_cursor_visible()` semantics.
+         self.state.cursor_visible.store(true, Ordering::Relaxed);
+@@ -780,21 +915,118 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -1303,37 +1402,43 @@ index d7511dc..a2cbd02 100644
 +                && (width > previous.size.width.0 || height > previous.size.height.0);
 +            let staged = self.state.preparing_client_resize.get();
 +            let interactive = self.state.in_size_move_loop.get();
-+            let hold = interactive || growing;
++            // WM_NCCALCSIZE still runs against the old visible rectangle.
++            // Prepare first on both F11 directions, including a two-axis
++            // shrink. The timed submission below pairs it with the new bounds.
++            let hold = interactive || growing || self.state.moving_fullscreen_frame.get();
 +            self.state.preparing_client_resize.set(staged || hold);
 +            self.apply_client_size(handle, client, false);
 +
-+            // A cross-axis proposal replaces pixels while exposing another edge.
-+            // Keep the old bounds and scene together through the compositor
-+            // tick, including during a native grip resize. WM_WINDOWPOSCHANGED
-+            // submits the prepared scene when the new bounds are accepted.
-+            if growing
++            // A native side drag can expose an entire column before the title
++            // and its three caption buttons move. A cross-axis proposal also
++            // replaces existing pixels. Hold the old bounds and scene together
++            // through the tick immediately preceding the bounds change.
++            let cross_axis = growing
 +                && (width < previous.size.width.0 || height < previous.size.height.0)
-+                && self.is_resizable
 +                && !previous.maximized
++                && !staged;
++            let grip_resized = interactive
++                && (width != previous.size.width.0 || height != previous.size.height.0);
++            // Changing a frame style may itself span a refresh. Align the
++            // actual bounds negotiation after that work, immediately before
++            // Windows accepts the new rect and the matching scene is committed.
++            if (cross_axis || grip_resized || self.state.moving_fullscreen_frame.get())
++                && self.is_resizable
 +                && previous.scale == self.state.scale_factor.get()
-+                && !staged
-+                && interactive == self.state.in_size_move_loop.get()
-+                && !self.state.moving_fullscreen_frame.get()
 +                && self.state.preparing_client_resize.get()
 +            {
-+                let size = (width as u32, height as u32);
-+                let device = self
-+                    .state
-+                    .renderer
-+                    .try_borrow()
-+                    .ok()
-+                    .and_then(|renderer| renderer.prepared_resize_device(size));
-+                if let Some(device) = device {
-+                    let timing = crate::video_plane::ResizeClockSample::wait(&device);
-+                    if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
-+                        renderer.trace_resize_clock(size, timing);
-+                    }
-+                }
++                self.wait_for_resize_tick(width, height);
++            }
++            // Both F11 dimensions and the screen origin change together. Queue
++            // the prepared tree at the end of the native proposal, then return
++            // immediately so DWM receives the HWND move in the same interval.
++            // Waiting for commit completion here would leave the old HWND on
++            // screen after the new tree became visible.
++            if self.state.moving_fullscreen_frame.get()
++                && self.state.preparing_client_resize.get()
++                && let Ok(mut renderer) = self.state.renderer.try_borrow_mut()
++            {
++                renderer.commit_prepared_composition().log_err();
 +            }
 +            if staged && !hold {
 +                self.state.preparing_client_resize.set(false);
@@ -1345,7 +1450,7 @@ index d7511dc..a2cbd02 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -805,7 +995,7 @@ impl WindowsWindowInner {
+@@ -805,7 +1037,7 @@ impl WindowsWindowInner {
              .a11y
              .try_borrow_mut()
              .ok()
@@ -1354,7 +1459,7 @@ index d7511dc..a2cbd02 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -883,7 +1073,9 @@ impl WindowsWindowInner {
+@@ -883,7 +1115,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -1365,7 +1470,7 @@ index d7511dc..a2cbd02 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1106,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1148,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -1377,7 +1482,7 @@ index d7511dc..a2cbd02 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,10 +1130,16 @@ impl WindowsWindowInner {
+@@ -943,10 +1172,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -1394,29 +1499,47 @@ index d7511dc..a2cbd02 100644
          let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
          if new_monitor.is_invalid() {
              log::error!("No monitor detected!");
-@@ -975,7 +1168,7 @@ impl WindowsWindowInner {
+@@ -975,12 +1210,25 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
--            return None;
 +            return self.hide_title_bar.then_some(HTCLIENT as _);
++        }
++
++        let mut cursor_point = POINT {
++            x: lparam.signed_loword().into(),
++            y: lparam.signed_hiword().into(),
++        };
++        if !unsafe { ScreenToClient(handle, &mut cursor_point) }.as_bool() {
+             return None;
          }
  
          let callback = self.state.callbacks.hit_test_window_control.take();
-@@ -1008,37 +1201,37 @@ impl WindowsWindowInner {
+         let drag_area = if let Some(mut callback) = callback {
+-            let area = callback();
++            let point = logical_point(
++                cursor_point.x as f32,
++                cursor_point.y as f32,
++                self.state.scale_factor.get(),
++            );
++            let area = callback(Some(point));
+             self.state
+                 .callbacks
+                 .hit_test_window_control
+@@ -1008,37 +1256,31 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
 -        let frame_y = get_frame_thicknessx(dpi);
 -        let frame_x = get_frame_thicknessy(dpi);
+-        let mut cursor_point = POINT {
+-            x: lparam.signed_loword().into(),
+-            y: lparam.signed_hiword().into(),
+-        };
+-
+-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
 +        let frame_y = get_frame_thicknessy(dpi);
 +        let frame_x = get_frame_thicknessx(dpi);
-         let mut cursor_point = POINT {
-             x: lparam.signed_loword().into(),
-             y: lparam.signed_hiword().into(),
-         };
- 
-         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
 +        let mut client = RECT::default();
          if self.is_resizable
              && !self.state.is_maximized()
@@ -1462,7 +1585,7 @@ index d7511dc..a2cbd02 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1228,7 +1421,9 @@ impl WindowsWindowInner {
+@@ -1228,7 +1470,9 @@ impl WindowsWindowInner {
      ) -> Option<isize> {
          if wparam.0 != 0 {
              self.state.click_state.system_update(wparam.0);
@@ -1473,7 +1596,7 @@ index d7511dc..a2cbd02 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1447,13 @@ impl WindowsWindowInner {
+@@ -1252,12 +1496,13 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1649,7 +1772,7 @@ index e849773..f6541c9 100644
 +    return ui_output(polychrome_sprite_paint(input));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 3418138..4752561 100644
+index 3418138..8905070 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -45,6 +45,11 @@ impl std::ops::Deref for WindowsWindow {
@@ -1717,7 +1840,17 @@ index 3418138..4752561 100644
              })
              .detach();
      }
-@@ -572,7 +600,9 @@ impl WindowsWindow {
+@@ -406,7 +434,8 @@ pub(crate) struct Callbacks {
+     pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
+     pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
+     pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
+-    pub(crate) hit_test_window_control: Cell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
++    pub(crate) hit_test_window_control:
++        Cell<Option<Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>>>,
+     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
+ }
+ 
+@@ -572,7 +601,9 @@ impl WindowsWindow {
          register_drag_drop(&this)?;
          set_non_rude_hwnd(hwnd, true);
          configure_dwm_dark_mode(hwnd, appearance);
@@ -1728,7 +1861,23 @@ index 3418138..4752561 100644
          let placement =
              retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
          if params.show {
-@@ -1037,7 +1067,11 @@ impl PlatformWindow for WindowsWindow {
+@@ -1017,7 +1048,14 @@ impl PlatformWindow for WindowsWindow {
+         self.state.callbacks.close.set(Some(callback));
+     }
+ 
+-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++    fn on_hit_test_window_control(&self, mut callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++        self.on_hit_test_window_control_at(Box::new(move |_| callback()));
++    }
++
++    fn on_hit_test_window_control_at(
++        &self,
++        callback: Box<dyn FnMut(Option<Point<Pixels>>) -> Option<WindowControlArea>>,
++    ) {
+         self.0
+             .state
+             .callbacks
+@@ -1037,7 +1075,11 @@ impl PlatformWindow for WindowsWindow {
          self.state
              .renderer
              .borrow_mut()
@@ -1741,7 +1890,7 @@ index 3418138..4752561 100644
              .log_err();
      }
  
-@@ -1079,7 +1113,7 @@ impl PlatformWindow for WindowsWindow {
+@@ -1079,7 +1121,7 @@ impl PlatformWindow for WindowsWindow {
  
      fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
          let action_handler = A11yActionHandler(callbacks.action);
@@ -1750,7 +1899,7 @@ index 3418138..4752561 100644
  
          let adapter = accesskit_windows::Adapter::new(
              accesskit_windows::HWND(self.0.hwnd.0),
-@@ -1094,20 +1128,29 @@ impl PlatformWindow for WindowsWindow {
+@@ -1094,20 +1136,29 @@ impl PlatformWindow for WindowsWindow {
          *self.state.a11y.borrow_mut() = Some(A11yState {
              adapter,
              activation_handler,
@@ -1784,7 +1933,7 @@ index 3418138..4752561 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -1121,6 +1164,24 @@ impl PlatformWindow for WindowsWindow {
+@@ -1121,6 +1172,24 @@ impl PlatformWindow for WindowsWindow {
  pub(crate) struct A11yState {
      pub(crate) adapter: accesskit_windows::Adapter,
      pub(crate) activation_handler: A11yActivationHandler,

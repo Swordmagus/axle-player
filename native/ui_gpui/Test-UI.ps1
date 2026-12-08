@@ -7,10 +7,14 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$LibraryCheckbox,
+    [ValidateSet('Physical','OwnedMessages')][string]$CheckboxInput='Physical',
     [switch]$Compact,
     [switch]$Menus,
     [switch]$Flyouts,
     [switch]$Properties,
+    [ValidateSet('Volume','Submenus')][string]$PointerCheck,
+    [switch]$PostedPointer,
     [switch]$Subtitled,
     [switch]$ComponentOnly,
     [string]$FrameTool,
@@ -18,8 +22,16 @@ param(
     [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
+if($PostedPointer -and $PointerCheck -ne 'Submenus'){throw '-PostedPointer applies to the Submenus pointer check.'}
+if(!$LibraryCheckbox -and $CheckboxInput -ne 'Physical'){throw '-CheckboxInput applies only to -LibraryCheckbox.'}
+if($LibraryCheckbox){
+    $Library=$true
+    if(!$DialogSampler){throw '-LibraryCheckbox requires the owned FP16 window sampler in -DialogSampler.'}
+    $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
+    Add-Type -AssemblyName System.Drawing.Common
+}
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
-if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties) -gt 1){throw 'Choose only one UI workflow.'}
+if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties+[int][bool]$PointerCheck) -gt 1){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -125,6 +137,122 @@ public static class GpuiWindowKeys {
         return GetWindowThreadProcessId(owner,out uint id)!=0 && id==pid && GetWindowRect(owner,out var r)&&x>=r.L&&x<r.R&&y>=r.T&&y<r.B?owner:IntPtr.Zero;
     }
     public static int[] Pointer(){if(!GetCursorPos(out var p))throw new InvalidOperationException("Cannot read pointer.");return new[]{p.X,p.Y};}
+    [StructLayout(LayoutKind.Sequential)] struct GuiThread {
+        public int cb,flags;public IntPtr active,focus,capture,menuOwner,moveSize,caret; public Rect caretRect;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread,ref GuiThread info);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",SetLastError=true)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint message,IntPtr wp,IntPtr lp,uint flags,uint ms,out IntPtr result);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
+    [DllImport("user32.dll")] static extern void SwitchToThisWindow(IntPtr hwnd,bool altTab);
+    public static bool PinForPointer(IntPtr hwnd,uint pid) {
+        if(!InOwnerChain(hwnd,hwnd,pid)||!IsWindowVisible(hwnd)) throw new InvalidOperationException("The test HWND is no longer visible.");
+        bool prior=(GetWindowLongPtr(hwnd,-20).ToInt64()&8)!=0;
+        if(!SetWindowPos(hwnd,(IntPtr)(-1),0,0,0,0,0x13)) throw new InvalidOperationException("Could not expose the test player.");
+        if(GetForegroundWindow()!=hwnd){SwitchToThisWindow(hwnd,true);SetForegroundWindow(hwnd);}
+        return prior;
+    }
+    public static void Unpin(IntPtr hwnd,uint pid,bool prior) {
+        if(!prior && InOwnerChain(hwnd,hwnd,pid))SetWindowPos(hwnd,(IntPtr)(-2),0,0,0,0,0x13);
+    }
+    public static long[] PointerHit(IntPtr main,uint pid,int x,int y){
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{
+            var point=new Point{X=x,Y=y};
+            var actual=GetAncestor(WindowFromPoint(point),2);
+            GetWindowThreadProcessId(actual,out uint hitPid);
+            return new[]{actual.ToInt64(),(long)hitPid,InOwnerChain(actual,main,pid)?1L:0L};
+        }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {public int dx,dy;public uint data,flags,time;public UIntPtr extra;}
+    [StructLayout(LayoutKind.Sequential)] struct Input {public uint type;public MouseInput mouse;}
+    [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint n,Input[] events,int bytes);
+    public static bool ClickVerifiedCaption(IntPtr main,uint pid,int x,int y){
+        var ctx=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{
+            var target=new Point{X=x,Y=y};
+            if(!InOwnerChain(main,main,pid)||!IsWindowVisible(main)||WindowFromPoint(target)!=main||!GetCursorPos(out var saved))return false;
+            var info=new GuiThread{cb=Marshal.SizeOf(typeof(GuiThread))};
+            if(!GetGUIThreadInfo(0,ref info)||info.capture!=IntPtr.Zero)return false;
+            foreach(var key in new[]{1,2,4,5,6})if((GetAsyncKeyState(key)&0x8000)!=0)return false;
+            if(!SetCursorPos(x,y))return false;
+            try{
+                var coords=(IntPtr)((y<<16)|(x&65535));
+                if(!GetCursorPos(out var at)||at.X!=x||at.Y!=y||WindowFromPoint(target)!=main||
+                    SendMessageTimeout(main,0x84,IntPtr.Zero,coords,2,700,out var hit)==IntPtr.Zero||
+                    hit.ToInt64()!=2||WindowFromPoint(target)!=main||!InOwnerChain(main,main,pid))return false;
+                // Inject the two halves of a single click as one input batch, only on HTCAPTION.
+                var input=new[]{new Input{mouse=new MouseInput{flags=2}},new Input{mouse=new MouseInput{flags=4}}};
+                if(SendInput(2,input,Marshal.SizeOf(typeof(Input)))!=2)throw new InvalidOperationException("Windows did not deliver a complete title activation click.");
+                for(int i=0;i<14&&GetForegroundWindow()!=main;i++)System.Threading.Thread.Sleep(10);
+                return true;
+            }finally{
+                if(GetCursorPos(out var now)&&now.X==x&&now.Y==y&&(GetAsyncKeyState(1)&0x8000)==0)SetCursorPos(saved.X,saved.Y);
+            }
+        }finally{if(ctx!=IntPtr.Zero)SetThreadDpiAwarenessContext(ctx);}
+    }
+    public static int[] PhysicalBox(IntPtr main,uint pid,bool work) {
+        if(!InOwnerChain(main,main,pid))throw new InvalidOperationException("The test owner changed.");
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{return work?Work(main):ClientBox(main);}finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static void KeepOnMonitor(IntPtr main,uint pid) {
+        if(!InOwnerChain(main,main,pid))throw new InvalidOperationException("The test owner changed.");
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var a=Work(main);
+            if(!GetWindowRect(main,out var b))throw new InvalidOperationException("Cannot read player bounds.");
+            int x=Math.Max(a[0],Math.Min(b.L,a[2]-(b.R-b.L))),y=Math.Max(a[1],Math.Min(b.T,a[3]-(b.B-b.T)));
+            if((x!=b.L || y!=b.T) && !SetWindowPos(main,IntPtr.Zero,x,y,0,0,0x215))throw new InvalidOperationException("Cannot fit the owned test window.");
+        }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static int[] PhysicalPointer(){
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{return Pointer();}finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static bool PhysicalLeft(){return (GetAsyncKeyState(1)&0x8000)!=0;}
+    public static void RestorePhysicalPointer(int x,int y,int oldX,int oldY){
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try{RestorePointer(x,y,oldX,oldY);}finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static IntPtr CaptureFor(IntPtr main,uint pid) {
+        var thread=GetWindowThreadProcessId(main,out uint actual);
+        var data=new GuiThread{cb=Marshal.SizeOf(typeof(GuiThread))};
+        if(thread==0 || actual!=pid || !GetGUIThreadInfo(thread,ref data))throw new InvalidOperationException("Cannot inspect owner thread capture.");
+        return data.capture;
+    }
+    public static int MenuDwell() {
+        if(!SystemParametersInfo(0x6a,0,out int ms,0))throw new InvalidOperationException("Cannot read menu dwell setting.");return ms;
+    }
+    public static bool OwnedMouse(IntPtr main,IntPtr target,uint pid,uint msg,bool held,int x,int y) {
+        if((msg!=0x200 && msg!=0x201 && msg!=0x202) || !InOwnerChain(target,main,pid))return false;
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var p=new Point{X=x,Y=y};
+            if(!ScreenToClient(target,ref p) || p.X<short.MinValue || p.X>short.MaxValue || p.Y<short.MinValue || p.Y>short.MaxValue)return false;
+            return SendMessageTimeout(target,msg,(IntPtr)(held?1:0),(IntPtr)((p.Y<<16)|(p.X&65535)),2,1000,out _)!=IntPtr.Zero;
+        }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static IntPtr HoverOwnedAt(IntPtr main,uint pid,int x,int y) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var p=new Point{X=x,Y=y};var hwnd=GetAncestor(WindowFromPoint(p),2);
+            return InOwnerChain(hwnd,main,pid)&&SetCursorPos(x,y)?hwnd:IntPtr.Zero;
+        }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static IntPtr PostedHoverAt(IntPtr main,uint pid,IntPtr previous,int x,int y) {
+        var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try {
+            var target=PanelAt(main,pid,x,y);
+            if(!InOwnerChain(target,main,pid))return IntPtr.Zero;
+            if(previous!=IntPtr.Zero && previous!=target && InOwnerChain(previous,main,pid))
+                SendMessageTimeout(previous,0x02a3,IntPtr.Zero,IntPtr.Zero,2,1000,out _);
+            return OwnedMouse(main,target,pid,0x200,false,x,y)?target:IntPtr.Zero;
+        }finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
     public static bool HoverPhysical(IntPtr hwnd,uint pid,int x,int y){
         var p=new Point{X=x,Y=y};return GetWindowThreadProcessId(hwnd,out uint id)!=0&&id==pid&&GetAncestor(WindowFromPoint(p),2)==hwnd&&SetCursorPos(x,y);
     }
@@ -167,12 +295,19 @@ if($ComponentOnly){
 }
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
+if($PointerCheck -and (Get-FileHash -LiteralPath $BoundsTool).Hash -eq '3E522C01C81371E09A2609F23B19213B1B6BE95847428EC556A18F33175C8C18'){
+    # The original bind/sample helper predates resize. Its published sibling supports it.
+    $BoundsTool=(Resolve-Path -LiteralPath (Join-Path (Split-Path $BoundsTool) 'GpuiBoundsTiming.exe')).Path
+    if((Get-FileHash -LiteralPath $BoundsTool).Hash -ne '3E3957BA94DEEE5D980A841F6CC59AA0F526E73C8379952CAE6EB93172F6FAFF'){
+        throw 'The legacy bounds helper has no resize command and its Timing sibling differs from the release.'
+    }
+}
 if($Flyouts){
     if(!$FrameTool){$FrameTool=Join-Path (Split-Path $BoundsTool) 'GpuiFramesAsync.exe'}
     Add-Type -AssemblyName System.Drawing.Common
 }
 if($FrameTool){
-    if(!$Library -and !$Menus -and !$Flyouts){throw 'The optional UI capture requires a library or menu workflow.'}
+    if(!$Library -and !$Menus -and !$Flyouts -and $PointerCheck -ne 'Volume'){throw 'The optional UI capture requires a library, menu or Volume workflow.'}
     $FrameTool=(Resolve-Path -LiteralPath $FrameTool).Path
 }
 $shell=(Resolve-Path -LiteralPath $build.shell).Path
@@ -181,9 +316,9 @@ if ((Get-FileHash -LiteralPath $shell).Hash -ne $build.shellSha256 -or
     (Get-FileHash -LiteralPath $bridge).Hash -ne $build.bridgeSha256) {
     throw 'The candidate does not match its build receipt.'
 }
-if($Menus -or $Flyouts){
+if($Menus -or $Flyouts -or $PointerCheck){
     $sources=@('controls.rs','main.rs','menu_bar.rs')
-    if($Flyouts){$sources+='transport_flyout.rs'}
+    if($Flyouts -or $PointerCheck){$sources+='transport_flyout.rs'}
     foreach($leaf in $sources){
         $inputs=@($build.inputHashes|Where-Object { $_.Path.Replace('\','/').EndsWith("/ui_gpui/src/$leaf") })
         if($inputs.Count -ne 1 -or (Get-FileHash -LiteralPath $inputs[0].Path).Hash -ne $inputs[0].Hash){
@@ -344,6 +479,269 @@ function Set-Client([int]$Width,[int]$Height) {
 
 function Send-OwnedKey([uint32]$Code) {
     if(![GpuiWindowKeys]::Press($handle,$player.Id,$Code)){throw 'Could not send a key to the owned player.'}
+}
+
+function Test-PointerInteraction {
+    $button=[System.Windows.Automation.ControlType]::Button
+    $item=[System.Windows.Automation.ControlType]::MenuItem
+    $menu=[System.Windows.Automation.ControlType]::Menu
+    $slider=[System.Windows.Automation.ControlType]::Slider
+    $scale=[GpuiWindowKeys]::GetDpiForWindow($handle)/96.0
+    $proof.dpiScale=$scale
+    $proof.pointerSamples=[Collections.Generic.List[object]]::new()
+    $traceName=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+    $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceName" -Quiet} 'playing picture' 19000
+    Send-OwnedKey 0x24
+    $root=Wait-AccessiblePlayer 'More options'
+    $proof.priorTopmost=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
+    $proof.foregroundBeforePointer=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)
+    $work=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$true)
+    $w=[int][Math]::Min(3840,[Math]::Min(920*$scale,$work[2]-$work[0]))
+    $h=[int][Math]::Min(2160,[Math]::Min(560*$scale,$work[3]-$work[1]))
+    if($w -lt 390 -or $h -lt 116 -or ($PointerCheck -eq 'Submenus' -and $w/$scale -lt 712)){throw 'The monitor work area cannot show this wide playback test.'}
+    Set-Client $w $h
+    [GpuiWindowKeys]::KeepOnMonitor($handle,$player.Id)
+    $client=Wait-For {
+        $b=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
+        if($b[2]-$b[0] -eq $w -and $b[3]-$b[1] -eq $h){,$b}
+    } 'the requested physical client size to settle'
+    $currentScale=[GpuiWindowKeys]::GetDpiForWindow($handle)/96.0
+    if($currentScale -ne $scale){throw "The monitor's scale changed during initial placement ($scale to $currentScale)."}
+    $proof.pointerWorkArea=$work;$proof.pointerClient=$client
+    if($PointerCheck -eq 'Submenus' -and !$PostedPointer){
+        $proof.titleActivationClick=$false
+        if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+            $viewHeading=Wait-For {Find-Control 'View' -Type $item -Enabled} 'last menu heading'
+            $minimize=Wait-For {Find-Control 'Minimize' -Type $button -Enabled} 'Minimize button'
+            $v=$viewHeading.Current.BoundingRectangle
+            $m=$minimize.Current.BoundingRectangle
+            if($m.Left-$v.Right -gt 8*$scale){
+                $tx=[int](($v.Right+$m.Left)/2)
+                $ty=[int]($m.Top+$m.Height/2)
+                $proof.activationPoint=@($tx,$ty)
+                $proof.activationHit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$tx,$ty)
+                if($proof.activationHit[0] -eq $handle.ToInt64()){
+                    $proof.titleActivationClick=[GpuiWindowKeys]::ClickVerifiedCaption($handle,$player.Id,$tx,$ty)
+                }
+            }
+        }
+        # Physical hover is also legitimate on an exposed inactive window. Each row
+        # subsequently verifies its actual foreground hit and stationary pointer.
+        $proof.foregroundAfterActivation=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)
+    }
+    $null=Invoke-Control 'Pause' $button
+    $null=Wait-For {Find-Control 'Play' -Type $button -Enabled} 'paused player'
+    function PointerMessage([IntPtr]$window,[int]$message,[bool]$held,[int]$x,[int]$y){
+        if(![GpuiWindowKeys]::OwnedMouse($handle,$window,$player.Id,$message,$held,$x,$y)){throw 'Owned physical-coordinate message failed.'}
+    }
+    if($PointerCheck -eq 'Volume'){
+        $anchor=Wait-For {Find-Control 'Volume' -Type $button -Enabled} 'Volume button'
+        $open=$anchor.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        if($FrameTool){
+            Mark-LibraryCapture 'volume-baseline'
+            Start-Sleep -Milliseconds 150
+            Mark-LibraryCapture 'volume-open'
+        }
+        $open.Invoke()
+        $volume=Wait-For {Find-Control 'Volume' -Type $slider} 'Volume slider'
+        Start-Sleep -Milliseconds 330
+        if($FrameTool){
+            $panel=(Find-Control 'Volume' -Type ([System.Windows.Automation.ControlType]::Group)).Current.BoundingRectangle
+            $proof.volumePopup=@([int]($panel.Left-$client[0]),[int]($panel.Top-$client[1]),[int]$panel.Width,[int]$panel.Height)
+            if([Math]::Abs($panel.Height/$scale-60) -gt 1){throw 'Unexpected settled Volume group bounds.'}
+            $proof.volumeClient=@($w,$h)
+            $proof.clientAnimations=[GpuiWindowKeys]::ClientAnimations()
+            Mark-LibraryCapture 'volume-settled'
+        }
+        function ReadNumber {
+            $node=Find-Control 'Volume' -Type $slider
+            if($node){return $node.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current.Value}
+        }
+        $bounds=$volume.Current.BoundingRectangle
+        if([Math]::Abs($bounds.Width/$scale-180) -gt 1 -or [Math]::Abs($bounds.Height/$scale-32) -gt 1){
+            throw "Unexpected physical UIA volume bounds at scale $scale : $bounds"
+        }
+        $proof.sliderScreen="$bounds"
+        $middle=[int]($bounds.Left+$bounds.Width/2)
+        $y=[int]($bounds.Top+$bounds.Height/2)
+        $above=[int]($bounds.Top-36*$scale)
+        $low=[int]($bounds.Left-14*$scale)
+        $high=[int]($bounds.Right+14*$scale)
+        $quarter=[int]($bounds.Left+$bounds.Width*.275)
+        $proof.sliderHit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$middle,$y)
+        if($proof.sliderHit[0] -ne $handle.ToInt64()){throw "The Volume slider is covered by HWND $($proof.sliderHit[0]) PID $($proof.sliderHit[1])."}
+        $fail=[Collections.Generic.List[string]]::new()
+        $park=[GpuiWindowKeys]::PhysicalPointer()
+        $proof.pointerMode='synchronous owned Win32 messages with native capture'
+        $proof.externalInput=[Collections.Generic.List[object]]::new()
+        function CheckPhysicalInput([string]$step) {
+            $p=[GpuiWindowKeys]::PhysicalPointer()
+            $dx=$p[0]-$park[0];$dy=$p[1]-$park[1]
+            $down=[GpuiWindowKeys]::PhysicalLeft()
+            $front=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)
+            if($down -or $dx -ne 0 -or $dy -ne 0){
+                $proof.externalInput.Add(@{step=$step;physicalLeft=$down;foregroundOwned=$front;displacement=@($dx,$dy)})
+                throw "Concurrent desktop input during '$step' (left=$down, foreground=$front, pointer delta=$dx,$dy)."
+            }
+        }
+        function Observe([string]$name,[int]$min,[int]$max,[bool]$held){
+            # Every sample spans multiple native polls; capture and UIA value belong to the same PID.
+            $seen=[Collections.Generic.List[double]]::new()
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            do {
+                CheckPhysicalInput $name
+                $capture=[GpuiWindowKeys]::CaptureFor($handle,$player.Id)
+                if(($held -and $capture -ne $handle) -or (!$held -and $capture -eq $handle)){throw "Unexpected capture during $name"}
+                $number=ReadNumber
+                if($null -eq $number){throw "Volume lost its accessible slider during $name"}
+                $seen.Add($number)
+                Start-Sleep -Milliseconds 24
+            } while($clock.ElapsedMilliseconds -lt 230)
+            $proof.pointerSamples.Add(@{step=$name;held=$held;expected=@($min,$max);values=$seen.ToArray();captureHwnd=$capture.ToInt64();foreground=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)})
+            if(@($seen | Select-Object -Skip 1 | Where-Object {$_ -lt $min -or $_ -gt $max}).Count){$fail.Add($name)}
+            else{$proof.checks.Add($name)}
+        }
+        $held=$false
+        try{
+            CheckPhysicalInput 'starting the pointer test'
+            Send-OwnedKey 0x23
+            $null=Wait-For {(ReadNumber) -eq 100} 'known upper endpoint'
+            PointerMessage $handle 0x201 $true $middle $y;$held=$true
+            $null=Wait-For {([GpuiWindowKeys]::CaptureFor($handle,$player.Id) -eq $handle) -and ((ReadNumber) -eq 50)} 'track press at its physical midpoint'
+            PointerMessage $handle 0x202 $false $middle $y;$held=$false
+            $null=Wait-For {[GpuiWindowKeys]::CaptureFor($handle,$player.Id) -ne $handle} 'first release'
+            $edge=[int]($middle+7*$scale)
+            PointerMessage $handle 0x201 $true $edge $y;$held=$true
+            $null=Wait-For {[GpuiWindowKeys]::CaptureFor($handle,$player.Id) -eq $handle} 'thumb capture'
+            Observe 'Grabbing the thumb edge preserves its value' 50 50 $true
+            PointerMessage $handle 0x202 $false $edge $y;$held=$false
+            $null=Wait-For {[GpuiWindowKeys]::CaptureFor($handle,$player.Id) -ne $handle} 'thumb release'
+            PointerMessage $handle 0x201 $true $quarter $y;$held=$true
+            $null=Wait-For {[GpuiWindowKeys]::CaptureFor($handle,$player.Id) -eq $handle} 'second track press'
+            Observe 'Track press moves the Volume immediately' 24 26 $true
+            foreach($s in @(@('Upper sweep to zero',$low,0,0),@('Upper sweep to 100',$high,100,100),@('Return through intermediate value',$middle,50,50))){
+                PointerMessage $handle 0x200 $true ([int]$s[1]) $above
+                Observe $s[0] $s[2] $s[3] $true
+            }
+            PointerMessage $handle 0x202 $false $middle $above;$held=$false
+            $null=Wait-For {[GpuiWindowKeys]::CaptureFor($handle,$player.Id) -ne $handle} 'capture released outside slider'
+            PointerMessage $handle 0x200 $false $low $above
+            Observe 'Released pointer leaves the committed center value' 50 50 $false
+            Send-OwnedKey 0x27
+            $null=Wait-For {(ReadNumber) -eq 55} 'keyboard increment after pointer release'
+            $proof.checks.Add('Keyboard resumes from the committed volume')
+        }finally{if($held){PointerMessage $handle 0x202 $false $middle $above}}
+        if($fail.Count){throw "Failed volume gestures: $($fail -join ', ')"}
+        return
+    }
+    $dwell=[GpuiWindowKeys]::MenuDwell()
+    $proof.menuShowDelayMs=$dwell
+    $proof.pointerMode=if($PostedPointer){'synthetic owned Win32 mouse move/leave (does not relocate physical cursor)'}else{'physical pointer verified over exposed, owned HWND'}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $origin=[GpuiWindowKeys]::PhysicalPointer()
+    $last=@{}
+    function PointAt([string]$name,[System.Windows.Automation.ControlType]$type){
+        $node=Wait-For {Find-Control $name -Type $type -Enabled} "visible $name"
+        $r=$node.Current.BoundingRectangle
+        # Generated popups can publish UIA rows before their opening translation settles.
+        $r=Wait-For {
+            $rect=$node.Current.BoundingRectangle
+            Start-Sleep -Milliseconds 25
+            $confirm=$node.Current.BoundingRectangle
+            if(!$confirm.IsEmpty -and $rect.Equals($confirm)){return $confirm}
+        } "stable physical bounds for $name" 850
+        if($r.IsEmpty -or ![double]::IsFinite($r.Left) -or ![double]::IsFinite($r.Top)){throw "Invalid accessible bounds for $name."}
+        $x=[int]($r.Left+$r.Width/2);$y=[int]($r.Top+$r.Height/2)
+        $previous=if($last.ContainsKey('hwnd')){$last.hwnd}else{[IntPtr]::Zero}
+        $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$x,$y)
+        if(!$PostedPointer -and !$hit[2]){throw "The physical point for $name is covered by HWND $($hit[0]) PID $($hit[1])."}
+        $p=if($PostedPointer){[GpuiWindowKeys]::PostedHoverAt($handle,$player.Id,$previous,$x,$y)}else{[GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$x,$y)}
+        if($p -eq [IntPtr]::Zero){throw "Point for $name is obscured by an unrelated window."}
+        $last.x=$x;$last.y=$y;$last.hwnd=$p;$last.bounds=$r;$last.row=$name
+        if(!$PostedPointer){
+            $physical=[GpuiWindowKeys]::PhysicalPointer()
+            $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$x,$y)
+            if($physical[0] -ne $x -or $physical[1] -ne $y -or $hit[0] -ne $p.ToInt64()){throw "The physical cursor did not reach the owned $name row."}
+        }
+        $proof.pointerSamples.Add(@{row=$name;x=$x;y=$y;hwnd=$p.ToInt64();hitWindow=$hit[0];hitPid=$hit[1];physicalPosition=[GpuiWindowKeys]::PhysicalPointer();elapsedMs=$clock.ElapsedMilliseconds})
+        return $p
+    }
+    function FindPanel([string]$name){Find-Control $name -Type $menu}
+    function Wait-PointerPanel([string]$name) {
+        Wait-For {
+            $opened=FindPanel $name
+            if(!$PostedPointer){
+                $physical=[GpuiWindowKeys]::PhysicalPointer()
+                $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,$physical[0],$physical[1])
+                $inside=$last.bounds.Contains([double]$physical[0],[double]$physical[1])
+                if(!$inside -or !$hit[2] -or (!$opened -and $hit[0] -ne $last.hwnd.ToInt64())){
+                    $proof.dwellInterrupted=@{row=$last.row;target=@($last.x,$last.y);actual=$physical;rowScreen=$last.bounds.ToString();hitWindow=$hit[0];hitPid=$hit[1];foreground=[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id);elapsedMs=$clock.ElapsedMilliseconds}
+                    throw "The physical cursor at [$($physical -join ',')] hit HWND $($hit[0]) PID $($hit[1]) during the $name dwell; target row $($last.bounds)."
+                }
+            }
+            $opened
+        } "$name after deliberate pointer dwell" ([Math]::Max(2500,$dwell+1200))
+    }
+    try{
+        $null=Invoke-Control 'Audio' $item
+        Start-Sleep -Milliseconds 300
+        $null=Wait-For {Find-Control 'Audio track' -Type $item -Enabled} 'first enabled Audio row'
+        Send-OwnedKey 0x24 # Home selects the first Audio row.
+        Send-OwnedKey 0x27
+        $null=Wait-For {FindPanel 'Audio track'} 'Right opens Audio track from its selected row'
+        Send-OwnedKey 0x25
+        $null=Wait-For {(FindPanel 'Audio') -and !(FindPanel 'Audio track')} 'Left returns to the Audio parent'
+        $proof.checks.Add('Home, Right and Left traverse the title Audio submenu')
+        Start-Sleep -Milliseconds 270
+        $node=Find-Control 'Audio track' -Type $item -Enabled
+        $rect=$node.Current.BoundingRectangle
+        $px=[int]($rect.Left+$rect.Width/2);$py=[int]($rect.Top+$rect.Height/2)
+        PointerMessage $handle 0x201 $true $px $py
+        PointerMessage $handle 0x202 $false $px $py
+        $null=Wait-For {FindPanel 'Audio track'} 'targeted press opens Audio track'
+        $proof.checks.Add('Pressing the Audio track row opens the submenu')
+        Send-OwnedKey 0x1b;Send-OwnedKey 0x1b
+        $null=Wait-For {!(FindPanel 'Audio track') -and !(FindPanel 'Audio')} 'keyboard and press checks dismissed'
+        $null=Invoke-Control 'Audio' $item
+        Start-Sleep -Milliseconds 300
+        $null=PointAt 'Audio track' $item
+        $null=Wait-PointerPanel 'Audio track'
+        $proof.checks.Add('Pointer opens the Audio track child in the title menu')
+        Send-OwnedKey 0x1b;Send-OwnedKey 0x1b
+        $null=Wait-For {!(FindPanel 'Audio track') -and !(FindPanel 'Audio')} 'title menus closed'
+        $null=Invoke-Control 'More options' $button
+        Start-Sleep -Milliseconds 300
+        $parent=PointAt 'Speed' $item
+        $null=Wait-PointerPanel 'Speed'
+        Start-Sleep -Milliseconds 300
+        $before=@(Select-String -LiteralPath $trace -Pattern '^menu Some\(Speed\)$').Count
+        PointerMessage $parent 0x201 $true $last.x $last.y
+        PointerMessage $parent 0x202 $false $last.x $last.y
+        Start-Sleep -Milliseconds 300
+        if(!(FindPanel 'Speed') -or @(Select-String -LiteralPath $trace -Pattern '^menu Some\(Speed\)$').Count -ne $before){throw 'Clicking the active parent restarted or closed its already-open child.'}
+        $proof.checks.Add('Clicking the active branch retains the existing Speed submenu')
+        if($dwell -ge 160){
+            $null=PointAt 'Advanced controls' $item
+            Start-Sleep -Milliseconds ([Math]::Min(50,[Math]::Floor($dwell/5)))
+        }
+        $child=PointAt '1.5×' $item
+        if($child -eq $parent -or $child -eq $handle){throw 'Expected two different owned popup windows.'}
+        Start-Sleep -Milliseconds ($dwell+100)
+        if(!(FindPanel 'Speed') -or (FindPanel 'Advanced controls')){throw 'Crossing into the nested pane replaced Speed with an abandoned sibling.'}
+        $proof.checks.Add('Speed survives pointer travel into its owned child')
+        $null=PointAt 'Advanced controls' $item
+        $null=Wait-PointerPanel 'Advanced controls'
+        Start-Sleep -Milliseconds 300
+        $null=PointAt 'Original player tools (separate window)' $item
+        $null=Wait-PointerPanel 'Original player tools (separate window)'
+        Send-OwnedKey 0x25
+        $null=Wait-For {!(FindPanel 'Original player tools (separate window)') -and (FindPanel 'Advanced controls')} 'Left returns one level'
+        Send-OwnedKey 0x1b;Send-OwnedKey 0x1b
+        $null=Wait-For {@([GpuiWindowKeys]::MenuWindows($handle,$player.Id)).Count -eq 0} 'owned panes dismissed'
+        $proof.checks.Add('Deliberate branch change, nested hover, Left and Escape traverse the same cascade')
+    }finally{
+        if(!$PostedPointer -and $last.ContainsKey('x')){[GpuiWindowKeys]::RestorePhysicalPointer($last.x,$last.y,$origin[0],$origin[1])}
+    }
 }
 
 function Test-Properties([string]$Title,[string]$Location,[switch]$Escape) {
@@ -1174,7 +1572,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($Flyouts){Test-TransportFlyouts}
+        if($PointerCheck){Test-PointerInteraction}
+        elseif($Flyouts){Test-TransportFlyouts}
         elseif($Properties){
             $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
             $null=Wait-For { if(Test-Path -LiteralPath $trace){Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet} } 'the playback picture' 19000
@@ -1187,6 +1586,7 @@ $results=@(foreach($backend in $Engine) {
         }
         elseif($Menus){Test-Menus}
         elseif($Compact){Test-Compact}
+        elseif($LibraryCheckbox){& (Join-Path $PSScriptRoot 'Test-LibraryCheckbox.ps1')}
         elseif($Library){Test-Library}
         else {
         $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
@@ -1424,6 +1824,7 @@ $results=@(foreach($backend in $Engine) {
             })
         }
     } finally {
+        if($PointerCheck -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
         if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
             & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
         }
@@ -1440,8 +1841,8 @@ $results=@(foreach($backend in $Engine) {
     $proof
     if($null -eq $proof.exit){break}
 })
-$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;flyouts=[bool]$Flyouts;
-    shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;
+$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;flyouts=[bool]$Flyouts;pointerCheck=$PointerCheck;
+    shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;libraryCheckbox=[bool]$LibraryCheckbox;checkboxInput=$CheckboxInput;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;

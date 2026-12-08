@@ -267,17 +267,47 @@ fn checkbox(
     palette: Palette,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
-    button(id, label, command, true, cx)
+    const CHECK: &str = "library-checkbox";
+    let accent = rgb(palette.accent);
+    let dark_art = over_art && !palette.light && !palette.high_contrast;
+    let focus = if over_art && !palette.high_contrast { rgb(0xffffff) } else { rgb(palette.text) };
+    let view = cx.weak_entity();
+    div()
+        .id(id)
+        .group(CHECK)
         .role(Role::CheckBox)
+        .aria_label(label)
         .aria_toggled(if checked {
             Toggled::True
         } else {
             Toggled::False
         })
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .rounded(px(4.0))
+        .focus_visible(move |style| style.opacity(1.0).border_1().border_color(focus))
         .size(px(26.0))
         .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(move |view, _, window, cx| view.command(command, window, cx)))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| view.command(command, window, cx));
+        })
+        .on_key_down(|event, _, cx| {
+            // GPUI activates a focused checkbox on key release. Keep Space
+            // from also reaching the player's play/pause shortcut.
+            if matches!(event.keystroke.key.as_str(), "space" | "enter")
+                && !event.keystroke.modifiers.modified()
+            {
+                cx.stop_propagation();
+            }
+        })
         .child(
             div()
+                .id("checkbox-face")
                 .size(px(20.0))
                 .rounded(px(4.0))
                 .border_1()
@@ -286,9 +316,30 @@ fn checkbox(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(!checked, |face| {
+                    // In the recording the unchecked face gains 1.96 nits on
+                    // hover, then 0.83 nits on press at 240-nit UI white.
+                    // Keep the existing transmission of the underlying art.
+                    face.group_hover(CHECK, move |style| {
+                        let style = style.border_color(rgb(palette.text));
+                        if dark_art { style.bg(rgb(0x202020).opacity(0.55)) } else { style }
+                    })
+                    .group_active(CHECK, move |style| {
+                        let style = style.border_color(rgb(palette.muted));
+                        if dark_art { style.bg(rgb(0x282828).opacity(0.55)) } else { style }
+                    })
+                })
                 .when(checked, |box_| {
-                    box_.bg(rgb(palette.accent))
-                        .border_color(rgb(palette.accent))
+                    box_.bg(accent)
+                        .border_color(accent)
+                        .when(!palette.high_contrast, |face| {
+                            face.group_hover(CHECK, move |style| {
+                                style.bg(accent.opacity(0.9)).border_color(accent.opacity(0.9))
+                            })
+                            .group_active(CHECK, move |style| {
+                                style.bg(accent.opacity(0.8)).border_color(accent.opacity(0.8))
+                            })
+                        })
                         .text_color(rgb(palette.accent_ink))
                         .child(glyph("\u{e73e}", 11.0))
                 }),
@@ -296,6 +347,17 @@ fn checkbox(
 }
 
 const CARD_HOVER: &str = "library-card-hover";
+
+// Child controls handle the click before their wrapper stops it reaching the
+// media button underneath. Normal hit-testing keeps the entire card hovered.
+fn gallery_overlay(button: Stateful<Div>, diameter: f32) -> Div {
+    div()
+        .absolute()
+        .size(px(diameter))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(button)
+}
 
 fn duration_caption(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
@@ -463,7 +525,6 @@ fn gallery_tile(
                 check
                     .opacity(0.0)
                     .group_hover(CARD_HOVER, |style| style.opacity(1.0))
-                    .focus_visible(move |style| style.opacity(1.0).border_color(rgb(palette.text)))
             }))
             .child(
                 button(
@@ -530,9 +591,7 @@ fn gallery_tile(
             });
     }
     let floating = |button: Stateful<Div>| {
-        button
-            .absolute()
-            .top(px(picture_height - 35.0))
+        let button = button
             .size(px(32.0))
             .rounded_full()
             .border_1()
@@ -540,7 +599,6 @@ fn gallery_tile(
             .text_color(rgb(0xffffff))
             .bg(rgba(0x171717da))
             .hover(|style| style.bg(rgb(0x333333)))
-            .block_mouse_except_scroll()
             .when(!menu_open, |button| {
                 button
                     // Hidden elements publish accessibility nodes but GPUI
@@ -548,7 +606,8 @@ fn gallery_tile(
                     .opacity(0.0)
                     .group_hover(CARD_HOVER, |style| style.opacity(1.0))
                     .focus_visible(|style| style.opacity(1.0).border_color(rgb(0xffffff)))
-            })
+            });
+        gallery_overlay(button, 32.0).top(px(picture_height - 35.0))
     };
     let more = ui_button(
         "card-options",
@@ -655,25 +714,23 @@ fn gallery_tile(
             }),
         )
         .child(
-            checkbox(
-                "select-library-item",
-                format!("Select {title}"),
-                selected,
-                true,
-                Command::ToggleSelected(card),
-                palette,
-                cx,
+            gallery_overlay(
+                checkbox(
+                    "select-library-item",
+                    format!("Select {title}"),
+                    selected,
+                    true,
+                    Command::ToggleSelected(card),
+                    palette,
+                    cx,
+                )
+                .when(!selection_mode && !menu_open, |button| {
+                    button.opacity(0.0).group_hover(CARD_HOVER, |style| style.opacity(1.0))
+                }),
+                26.0,
             )
-            .absolute()
             .top(px(12.0))
-            .left(px(12.0))
-            .block_mouse_except_scroll()
-            .when(!selection_mode && !menu_open, |button| {
-                button
-                    .opacity(0.0)
-                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
-                    .focus_visible(|style| style.opacity(1.0).border_color(rgb(0xffffff)))
-            }),
+            .left(px(12.0)),
         )
         .when(!selection_mode, |tile| {
             tile.child(

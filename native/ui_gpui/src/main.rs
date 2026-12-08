@@ -499,6 +499,18 @@ impl ThumbnailRequests {
     }
 }
 
+struct VolumeRequest {
+    percent: i32,
+    generation: u64,
+    deadline: Instant,
+}
+
+impl VolumeRequest {
+    // An asynchronous backend may report the preceding volume during a drag.
+    // After release, a missing acknowledgement yields to the actual backend.
+    const ACK_TIMEOUT: Duration = Duration::from_secs(1);
+}
+
 struct MediaApp {
     options: Arc<Options>,
     player: Option<Player>,
@@ -543,7 +555,8 @@ struct MediaApp {
     subtitle_delay: Option<i32>,
     audio_delay: Option<i32>,
     pinned: bool,
-    volume_drag: bool,
+    volume_grab_offset: Option<f32>,
+    volume_request: Option<VolumeRequest>,
     thumb_motion: [controls::ThumbMotion; 2],
     loop_markers: LoopMarkers,
     bookmarks: std::collections::HashMap<PathBuf, Vec<f64>>,
@@ -677,7 +690,8 @@ impl MediaApp {
             subtitle_delay: None,
             audio_delay: None,
             pinned: false,
-            volume_drag: false,
+            volume_grab_offset: None,
+            volume_request: None,
             thumb_motion: Default::default(),
             loop_markers: LoopMarkers::default(),
             bookmarks: Default::default(),
@@ -743,6 +757,9 @@ impl MediaApp {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        if self.volume_grab_offset.is_some() && !controls::owns_mouse_capture(self.hwnd) {
+            self.finish_volume_drag(cx);
+        }
         if !self.transport_windows.is_empty() && self.transport_windows.lost_activation(self.hwnd as isize) {
             self.dismiss_menu();
             self.transport_windows.close(cx);
@@ -753,6 +770,13 @@ impl MediaApp {
             return Duration::from_millis(250);
         };
         if let Some(state) = player.poll() {
+            if self.volume_request.as_ref().is_some_and(|request| {
+                request.generation != state.generation || (self.volume_grab_offset.is_none() &&
+                    (request.percent == state.volume || Instant::now() >= request.deadline))
+            }) {
+                self.volume_request = None;
+                cx.notify();
+            }
             if self.closing && state.retired() {
                 window.remove_window();
                 return Duration::from_millis(250);
@@ -1093,6 +1117,7 @@ impl MediaApp {
                 .as_ref()
                 .and_then(Player::poll)
                 .unwrap_or_default();
+            self.volume_request = None;
             self.end_of_item.opened(self.state.generation);
             self.error = None;
         } else {
@@ -1364,11 +1389,27 @@ impl MediaApp {
         entry.error = true;
     }
 
-    fn set_volume(&mut self, volume: i32, cx: &mut Context<Self>) {
-        let volume = volume.clamp(0, 100);
-        if self.state.volume != volume {
-            self.native(Action::Volume, volume.into());
-            self.state.volume = volume;
+    fn displayed_volume(&self) -> i32 {
+        self.volume_request.as_ref().map_or(self.state.volume, |request| request.percent)
+    }
+
+    fn set_volume(&mut self, percent: i32, cx: &mut Context<Self>) {
+        let percent = percent.clamp(0, 100);
+        if self.displayed_volume() != percent && self.submit_native(Action::Volume, percent.into()) {
+            self.volume_request = Some(VolumeRequest {
+                percent,
+                generation: self.state.generation,
+                deadline: Instant::now() + VolumeRequest::ACK_TIMEOUT,
+            });
+            cx.notify();
+        }
+    }
+
+    fn finish_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if self.volume_grab_offset.take().is_some() {
+            if let Some(request) = &mut self.volume_request {
+                request.deadline = Instant::now() + VolumeRequest::ACK_TIMEOUT;
+            }
             cx.notify();
         }
     }
@@ -1439,6 +1480,10 @@ impl MediaApp {
     }
 
     fn native(&mut self, action: Action, number: f64) {
+        self.submit_native(action, number);
+    }
+
+    fn submit_native(&mut self, action: Action, number: f64) -> bool {
         if let Some(player) = &self.player {
             let accepted = player.command(action, number);
             if accepted {
@@ -1458,7 +1503,9 @@ impl MediaApp {
                 self.options
                     .record(&format!("command {action:?} {number} accepted {accepted}"));
             }
+            return accepted;
         }
+        false
     }
 
     fn navigation_menu(menu: Menu) -> bool {
@@ -1470,7 +1517,7 @@ impl MediaApp {
 
     fn prepare_menu(&mut self, menu: Menu) {
         self.menu = Some(menu);
-        self.menu_bar.hot_row = None;
+        self.menu_bar.clear_row_hover();
         self.menu_index = None;
         self.menu_generation = self.menu_generation.wrapping_add(1);
         self.menu_opened_at = Instant::now();
@@ -1575,6 +1622,12 @@ impl MediaApp {
         else {
             return;
         };
+        // Pressing a branch that is already open keeps its child, scroll
+        // position and original animation clock.
+        if matches!(action, Command::Submenu(_)) &&
+            self.menu_parents.iter().any(|parent| parent.menu == menu && parent.row == index) {
+            return;
+        }
         if self.menu != Some(menu) {
             let Some(ancestor) = self.menu_parents.iter().position(|item| item.menu == menu) else {
                 return;
@@ -1590,14 +1643,14 @@ impl MediaApp {
 
     fn dismiss_menu(&mut self) {
         self.menu = None;
-        self.menu_bar.hot_row = None;
+        self.menu_bar.clear_row_hover();
         self.menu_parents.clear();
         self.menu_index = None;
         self.menu_scrolls.borrow_mut().clear();
         self.menu_anchors
             .borrow_mut()
             .retain(|menu, _| !matches!(menu, Menu::LibraryCard(_) | Menu::Playlist(_)));
-        self.volume_drag = false;
+        self.volume_grab_offset = None;
         self.thumb_motion[1] = Default::default();
     }
 
@@ -1771,7 +1824,7 @@ impl MediaApp {
                 }
             }
             Command::CloseProperties => self.close_properties(window, cx),
-            Command::VolumeDelta(delta) => self.set_volume(self.state.volume + delta, cx),
+            Command::VolumeDelta(delta) => self.set_volume(self.displayed_volume() + delta, cx),
             Command::PlayPause if self.current.is_none() => {
                 self.select_adjacent(Step::Next, cx);
             }
@@ -2131,14 +2184,15 @@ impl MediaApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(menu) = self.menu else { return false };
+        self.menu_bar.clear_row_hover();
         let key = event.keystroke.key.as_str();
         if matches!(key,"up"|"down"|"home"|"end") || (key.len()==1 && key.as_bytes()[0].is_ascii_alphanumeric()) {
             self.track_menu_navigated(menu);
         }
         if menu == Menu::Volume {
             match key {
-                "left" | "down" => self.set_volume(self.state.volume - 5, cx),
-                "right" | "up" => self.set_volume(self.state.volume + 5, cx),
+                "left" | "down" => self.set_volume(self.displayed_volume() - 5, cx),
+                "right" | "up" => self.set_volume(self.displayed_volume() + 5, cx),
                 "home" => self.set_volume(0, cx),
                 "end" => self.set_volume(100, cx),
                 "m" => self.native(Action::Mute, f64::from(!self.state.muted())),

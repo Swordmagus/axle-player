@@ -73,6 +73,7 @@ pub(super) struct BarState {
     return_to: Option<FocusHandle>,
     pub hot_heading: Option<Menu>,
     pub hot_row: Option<(Menu, usize)>,
+    pub hover_timer: Option<gpui::Task<()>>,
     pub alt_pending: bool,
 }
 
@@ -83,8 +84,14 @@ impl BarState {
             return_to: None,
             hot_heading: None,
             hot_row: None,
+            hover_timer: None,
             alt_pending: false,
         }
+    }
+
+    pub fn clear_row_hover(&mut self) {
+        self.hot_row = None;
+        self.hover_timer = None;
     }
 }
 
