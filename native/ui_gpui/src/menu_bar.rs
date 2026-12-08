@@ -428,7 +428,7 @@ pub(super) fn render(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -
             let marked = open
                 || view.menu_bar.hot_heading == Some(group)
                 || focus.is_focused(window) && view.chrome_keyboard;
-            let label = div().whitespace_nowrap().child(h.label);
+            let label = div().relative().top(px(1.0)).whitespace_nowrap().child(h.label);
             let button = div()
                 .id(h.label)
                 .role(Role::MenuItem)

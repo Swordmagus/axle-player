@@ -6,6 +6,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     sync::OnceLock,
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -17,13 +18,14 @@ use windows::Win32::{
             IDCompositionDevice, IDCompositionRectangleClip, IDCompositionSurface,
             IDCompositionVisual,
         },
+        Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo},
         Dxgi::Common::{
             DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
         },
     },
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        Performance::QueryPerformanceCounter,
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
     },
 };
 use windows_numerics::Matrix3x2;
@@ -131,6 +133,123 @@ pub(crate) struct ResizeClockSample {
     end: i64,
     timeout_ms: Option<u32>,
     status: Option<u32>,
+    fallback: Option<DwmClockSample>,
+}
+
+struct DwmClockSample {
+    source: &'static str,
+    hresult: i32,
+    before: (u64, u64),
+    after: (u64, u64),
+}
+
+fn desktop_timing() -> windows::core::Result<DWM_TIMING_INFO> {
+    let mut timing = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing) }?;
+    Ok(timing)
+}
+
+impl DwmClockSample {
+    fn wait(begin: i64) -> Self {
+        let mut sample = Self {
+            source: "dwm_unavailable",
+            hresult: 0,
+            before: (0, 0),
+            after: (0, 0),
+        };
+        let mut hz = 0;
+        if let Err(error) = unsafe { QueryPerformanceFrequency(&mut hz) } {
+            sample.hresult = error.code().0;
+            return sample;
+        }
+        let Ok(hz) = u64::try_from(hz) else {
+            return sample;
+        };
+        let timing = match desktop_timing() {
+            Ok(timing) => timing,
+            Err(error) => {
+                sample.hresult = error.code().0;
+                return sample;
+            }
+        };
+        if hz == 0 || begin <= 0 {
+            return sample;
+        }
+        let measured_period = |numerator: u32, denominator: u32| {
+            hz.saturating_mul(u64::from(denominator))
+                .checked_div(u64::from(numerator))
+                .unwrap_or(0)
+        };
+        let nominal = measured_period(
+            timing.rateRefresh.uiNumerator,
+            timing.rateRefresh.uiDenominator,
+        );
+        let mut refresh = timing.qpcRefreshPeriod;
+        if refresh < hz / 1000 || refresh > hz / 20 {
+            refresh = nominal;
+        }
+        let compose = measured_period(
+            timing.rateCompose.uiNumerator,
+            timing.rateCompose.uiDenominator,
+        );
+        if refresh == 0 || refresh > hz / 20 {
+            return sample;
+        }
+        let deadline =
+            (begin as u64).saturating_add(refresh.max(compose).saturating_mul(2).min(hz / 20));
+        let vblank = (timing.cRefresh, timing.qpcVBlank);
+        let frame = (timing.cFrame, timing.qpcCompose);
+        sample.before = vblank;
+        sample.after = vblank;
+        sample.source = "dwm_no_progress";
+        // Wake at the next estimated display phase, then require both an actual
+        // counter increment and a new QPC timestamp. An estimate alone never
+        // certifies synchronization. The total budget is two measured periods.
+        let origin = if vblank.1 > 0 { vblank.1 } else { frame.1 };
+        loop {
+            let now = ResizeTrace::stamp() as u64;
+            if now >= deadline {
+                break;
+            }
+            let phase = if origin > now {
+                (origin - now).min(refresh)
+            } else {
+                refresh - (now - origin) % refresh
+            };
+            let ticks = phase.min(deadline - now);
+            std::thread::sleep(Duration::from_nanos(
+                ticks.saturating_mul(1_000_000_000).div_ceil(hz),
+            ));
+            let next = match desktop_timing() {
+                Ok(timing) => timing,
+                Err(error) => {
+                    sample.source = "dwm_unavailable";
+                    sample.hresult = error.code().0;
+                    break;
+                }
+            };
+            let next_vblank = (next.cRefresh, next.qpcVBlank);
+            let next_frame = (next.cFrame, next.qpcCompose);
+            sample.after = next_vblank;
+            let advanced = |new: (u64, u64), old: (u64, u64)| {
+                new.0 > old.0 && new.1 > old.1 && new.1 >= begin as u64
+            };
+            if advanced(next_frame, frame) {
+                sample.source = "dwm_composition";
+                sample.before = frame;
+                sample.after = next_frame;
+                break;
+            }
+            if advanced(next_vblank, vblank) {
+                sample.source = "dwm_vblank";
+                break;
+            }
+        }
+        sample
+    }
 }
 
 impl ResizeClockSample {
@@ -153,18 +272,29 @@ impl ResizeClockSample {
         let status = timeout_ms
             .zip(compositor_clock())
             .map(|(timeout, wait)| unsafe { wait(0, std::ptr::null(), timeout) });
+        let fallback = (status != Some(0)).then(|| DwmClockSample::wait(begin));
         Self {
             begin,
             end: ResizeTrace::stamp(),
             timeout_ms,
             status,
+            fallback,
         }
     }
 
     fn csv(&self) -> String {
         let timeout = self.timeout_ms.map(|v| v.to_string()).unwrap_or_default();
         let status = self.status.map(|v| v.to_string()).unwrap_or_default();
-        format!("{},{},{timeout},{status}", self.begin, self.end)
+        let fallback = self.fallback.as_ref().map_or_else(
+            || "compositor_clock,,,,,".to_owned(),
+            |s| {
+                format!(
+                    "{},{},{},{},{},{}",
+                    s.source, s.hresult, s.before.0, s.before.1, s.after.0, s.after.1
+                )
+            },
+        );
+        format!("{},{},{timeout},{status},{fallback}", self.begin, self.end)
     }
 }
 
@@ -181,7 +311,7 @@ impl ResizeTrace {
         let mut log = BufWriter::new(File::create(path).ok()?);
         writeln!(
             log,
-            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels,clock_begin_qpc,clock_end_qpc,clock_timeout_ms,clock_status"
+            "width,height,begin_qpc,render_qpc,present_qpc,commit_qpc,copied_ui_pixels,clock_begin_qpc,clock_end_qpc,clock_timeout_ms,clock_status,clock_source,dwm_hresult,dwm_count_before,dwm_qpc_before,dwm_count_after,dwm_qpc_after"
         )
         .ok()?;
         Some(Self {
@@ -227,7 +357,7 @@ impl ResizeTrace {
     ) {
         let (width, height) = self.size;
         let clock = self.clock.take().map(|timing| timing.csv());
-        let clock = clock.as_deref().unwrap_or(",,,");
+        let clock = clock.as_deref().unwrap_or(",,,,,,,,,");
         let _ = writeln!(
             self.log,
             "{width},{height},{begin},{render},{present},{commit},{copied},{clock}"

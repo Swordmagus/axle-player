@@ -7,6 +7,7 @@ mod library_ui;
 mod menu_bar;
 mod playback;
 mod search;
+mod transport_flyout;
 
 use std::{
     borrow::Cow,
@@ -267,6 +268,8 @@ enum Menu {
     TitleOverflow,
     Volume,
     Languages,
+    TransportAdvanced,
+    OriginalTools,
     Speed,
     Engine,
     AudioTracks,
@@ -397,6 +400,8 @@ enum Command {
     OpenNetwork,
     OpenRecent(usize),
     SavePlaylist,
+    LaunchOriginalTool(transport_flyout::Tool),
+    CastUnavailable,
     GoTo,
     SubmitEntry,
     CancelEntry,
@@ -518,6 +523,7 @@ struct MediaApp {
     show_menu_bar: bool,
     menu_bar: menu_bar::BarState,
     menu_parents: Vec<MenuParent>,
+    transport_windows: transport_flyout::Windows,
     menu_index: Option<usize>,
     menu_generation: u64,
     menu_opened_at: Instant,
@@ -529,6 +535,7 @@ struct MediaApp {
     open_request: u64,
     picker_open: bool,
     menu_tracks: Vec<(bool, Track)>,
+    pending_tracks: [Option<transport_flyout::TrackChange>; 2],
     rendered_subtitle: SharedString,
     bitmap_subtitle: Option<CaptionPicture>,
     subtitle_delay: Option<i32>,
@@ -648,6 +655,7 @@ impl MediaApp {
             show_menu_bar: true,
             menu_bar: menu_bar::BarState::new(cx),
             menu_parents: Vec::new(),
+            transport_windows: Default::default(),
             menu_index: None,
             menu_generation: 0,
             menu_opened_at: Instant::now(),
@@ -659,6 +667,7 @@ impl MediaApp {
             open_request: 0,
             picker_open: false,
             menu_tracks: Vec::new(),
+            pending_tracks: [None; 2],
             rendered_subtitle: "".into(),
             bitmap_subtitle: None,
             subtitle_delay: None,
@@ -710,6 +719,7 @@ impl MediaApp {
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.transport_windows.close(cx);
         let Some(player) = &self.player else {
             return true;
         };
@@ -727,6 +737,12 @@ impl MediaApp {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        if !self.transport_windows.is_empty() && self.transport_windows.lost_activation(self.hwnd as isize) {
+            self.dismiss_menu();
+            self.transport_windows.close(cx);
+            self.sync_menu_focus(window, cx);
+            cx.notify();
+        }
         let Some(player) = &self.player else {
             return Duration::from_millis(250);
         };
@@ -826,7 +842,7 @@ impl MediaApp {
             }
         }
         if self.menu_session != self.state.generation
-            && self.menu.is_some_and(|menu| {
+            && (self.menu_anchor().is_some_and(transport_flyout::is_root) || self.menu.is_some_and(|menu| {
                 matches!(
                     menu,
                     Menu::Languages
@@ -836,13 +852,14 @@ impl MediaApp {
                         | Menu::AudioTiming
                         | Menu::SubtitleStyles
                 ) || Self::navigation_menu(menu)
-            })
+            }))
         {
             self.dismiss_menu();
             self.menu_tracks.clear();
             self.sync_menu_focus(window, cx);
             cx.notify();
         }
+        self.refresh_track_acknowledgements(cx);
         self.advance_fullscreen_probe(window, cx);
         let layout = self.transport_layout(window);
         if self.update_chrome(window, &layout, cx) {
@@ -1462,7 +1479,7 @@ impl MediaApp {
                 [true, false]
                     .into_iter()
                     .filter(|audio| {
-                        menu == Menu::Languages || *audio == (menu == Menu::AudioTracks)
+                        self.menu_anchor() == Some(Menu::Languages) || *audio == (menu == Menu::AudioTracks)
                     })
                     .flat_map(|audio| {
                         player
@@ -1472,6 +1489,14 @@ impl MediaApp {
                     })
                     .collect()
             });
+        }
+        if matches!(menu, Menu::AudioTracks | Menu::SubtitleTracks) {
+            let audio = menu == Menu::AudioTracks;
+            if let Some(index) = self.menu_tracks.iter().filter(|(kind, _)| *kind == audio)
+                .position(|(_, track)| track.selected) {
+                self.menu_index = Some(index);
+                self.menu_scroll(menu).scroll_to_item(index);
+            }
         }
         if Self::navigation_menu(menu) {
             self.navigation = self.player.as_ref().and_then(Player::navigation);
@@ -1495,6 +1520,10 @@ impl MediaApp {
     }
 
     fn sync_menu_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(owner) = self.transport_windows.owner_for(window) {
+            cx.defer(move |cx| { let _ = owner.update(cx, |view,window,cx| view.sync_menu_focus(window,cx)); });
+            return;
+        }
         if self.menu.is_some() {
             if self.menu_return_focus.is_none() {
                 self.menu_return_focus =
@@ -1610,6 +1639,10 @@ impl MediaApp {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(owner) = self.transport_windows.owner_for(window) {
+            cx.defer(move |cx| { let _ = owner.update(cx, |view,window,cx| view.command(command,window,cx)); });
+            return;
+        }
         if self.closing {
             return;
         }
@@ -1673,7 +1706,10 @@ impl MediaApp {
             Command::ToggleMenuBar => self.show_menu_bar = !self.show_menu_bar,
             Command::BackMenu => self.back_menu(),
             Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
-            Command::MenuHeading => return,
+            Command::CastUnavailable | Command::MenuHeading => return,
+            Command::LaunchOriginalTool(tool) => {
+                self.launch_original_tool(tool, window, cx);
+            }
             Command::SelectTrack(generation, action, id) => {
                 let accepted = self
                     .player
@@ -1681,7 +1717,9 @@ impl MediaApp {
                     .is_some_and(|player| player.session_command(generation, action, id.into()));
                 self.options
                     .record(&format!("command {action:?} {id} accepted {accepted}"));
-                if !accepted {
+                if accepted {
+                    self.watch_track_change(generation, action, id);
+                } else {
                     self.error = Some("That track is no longer available.".into());
                 }
             }
@@ -1722,13 +1760,14 @@ impl MediaApp {
                         self.state.extent >> 16,
                         self.state.extent & 0xffff
                     );
-                    drop(window.prompt(
+                    let dismissed = window.prompt(
                         PromptLevel::Info,
                         "Media properties",
                         Some(&details),
                         &["OK"],
                         cx,
-                    ));
+                    );
+                    cx.spawn(async move |_, _| { let _ = dismissed.await; }).detach();
                 }
             }
             Command::VolumeDelta(delta) => self.set_volume(self.state.volume + delta, cx),
@@ -2092,6 +2131,9 @@ impl MediaApp {
     ) -> bool {
         let Some(menu) = self.menu else { return false };
         let key = event.keystroke.key.as_str();
+        if matches!(key,"up"|"down"|"home"|"end") || (key.len()==1 && key.as_bytes()[0].is_ascii_alphanumeric()) {
+            self.track_menu_navigated(menu);
+        }
         if menu == Menu::Volume {
             match key {
                 "left" | "down" => self.set_volume(self.state.volume - 5, cx),
@@ -2154,7 +2196,7 @@ impl MediaApp {
                     let action = rows[row].2;
                     if key != "right" || matches!(action, Command::Submenu(_)) {
                         self.activate_menu_item(menu, row, window, cx);
-                        if matches!(action, Command::Submenu(_)) {
+                        if matches!(action, Command::Submenu(_)) && self.menu_index.is_none() {
                             self.select_menu_edge(false, window);
                         }
                     } else if self.menu_parents.is_empty() {
@@ -2551,6 +2593,9 @@ impl Render for MediaApp {
         let layout = self.transport_layout(window);
         self.update_chrome(window, &layout, cx);
         self.publish_picture(window, &layout);
+        if self.menu_anchor().is_some_and(transport_flyout::is_root) || !self.transport_windows.is_empty() {
+            cx.defer_in(window, |view,window,cx| view.sync_transport_windows(window,cx));
+        }
         // Gallery and queue rows publish their actual visible requests during
         // prepaint. Other pages, playback and empty searches retire old demand.
         self.thumbnail_requests.visible.clear();

@@ -322,12 +322,19 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 .when(playback, |identity| identity.flex_none().w(px(120.0)).whitespace_nowrap())
                 .window_control_area(WindowControlArea::Drag)
                 .child(img(view.options.assets.join("MediaPlayerAppList.png")).size(px(24.0)))
-                .child("Media Player"),
+                .child(div().when(playback, |name| name.relative().top(px(1.0))).child("Media Player")),
         )
         .when(playback && !window.is_fullscreen(), |bar| {
             let palette = view.palette();
-            bar.child(div().flex_none().w(px(1.0)).h(px(16.0)).mr(px(7.0))
-                .bg(if palette.high_contrast { rgb(palette.text) } else { rgba(palette.border) }))
+            let divider = if palette.high_contrast {
+                rgb(palette.text)
+            } else if !palette.light && gpui_windows::uses_linear_composition(view.hwnd) {
+                // Normalized to 240-nit UI white, the reference divider is sRGB 39 over 20.
+                gpui::Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.0191 }
+            } else {
+                rgba(palette.border)
+            };
+            bar.child(div().flex_none().w(px(1.0)).h(px(16.0)).mr(px(7.0)).bg(divider))
                 .when(expanded, |bar| bar.child(menu_bar::render(view, window, cx)))
                 .when(!expanded, |bar| bar.child(menu_bar::compact_button(view, cx)))
         })
@@ -507,6 +514,7 @@ fn timeline(
         .aria_max_numeric_value(duration.max(0.0))
         .aria_numeric_value(position)
         .relative()
+        .when(view.now_playing && !window.is_fullscreen() && !view.mini_player(false), |rail| rail.top(px(-1.0)))
         .h_full()
         .flex_1()
         .min_w(px(0.0))
@@ -1974,7 +1982,7 @@ pub(crate) fn menu_rows(
             row("Settings", "", C::Page(Page::Settings), true),
         ],
         Menu::Volume => Vec::new(),
-        Menu::Speed => [0.25, 0.5, 1.0, 1.5, 2.0]
+        Menu::Speed => [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0]
             .into_iter()
             .map(|rate| {
                 (
@@ -2092,65 +2100,8 @@ pub(crate) fn menu_rows(
                 ),
             ]
         }
-        Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks => {
-            let grouped = menu == Menu::Languages;
-            let live = ready && view.menu_session == view.state.generation;
-            let mut rows = Vec::new();
-            for audio in [false, true] {
-                if !grouped && audio != (menu == Menu::AudioTracks) {
-                    continue;
-                }
-                if grouped {
-                    rows.push(row(
-                        if audio { "Audio" } else { "Subtitles" },
-                        "",
-                        C::MenuHeading,
-                        false,
-                    ));
-                }
-                let start = rows.len();
-                let action = if audio {
-                    Action::AudioTrack
-                } else {
-                    Action::SubtitleTrack
-                };
-                for (_, track) in view.menu_tracks.iter().filter(|(kind, _)| *kind == audio) {
-                    let label = if !audio && track.id == -1 {
-                        "Off".into()
-                    } else {
-                        track.label.clone().into()
-                    };
-                    rows.push((
-                        label,
-                        if track.selected { "✓" } else { "" },
-                        C::SelectTrack(view.menu_session, action, track.id),
-                        live,
-                    ));
-                }
-                if rows.len() == start {
-                    rows.push(row(
-                        if audio {
-                            "No audio tracks"
-                        } else {
-                            "No subtitle tracks"
-                        },
-                        "",
-                        C::MenuHeading,
-                        false,
-                    ));
-                }
-                if grouped && !audio {
-                    rows.push(row(
-                        "Choose subtitle file",
-                        "",
-                        C::SubtitleFile,
-                        live && supports(Capability::ExternalSubtitles),
-                    ));
-                    rows.push(style_menu());
-                }
-            }
-            rows
-        }
+        Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks | Menu::Overflow
+        | Menu::TransportAdvanced | Menu::OriginalTools => crate::transport_flyout::rows(view, menu, full),
         Menu::TitleOverflow => menu_bar::HEADINGS
             .iter()
             .map(|h| row(h.label, "›", C::Submenu(h.menu), true))
@@ -2161,46 +2112,6 @@ pub(crate) fn menu_rows(
                 !full,
             )])
             .collect(),
-        Menu::Overflow => vec![
-            row("Properties", "", C::Properties, has_media),
-            row("Speed", "›", C::Submenu(Menu::Speed), has_media),
-            row(
-                "Equalizer",
-                "",
-                C::Equalizer,
-                ready && supports(Capability::Equalizer),
-            ),
-            row(
-                "Advanced controls",
-                "›",
-                C::Submenu(Menu::Advanced),
-                has_media,
-            ),
-            row(
-                "Shuffle",
-                if view.queue.shuffled() { "✓" } else { "" },
-                C::Shuffle,
-                can_play,
-            ),
-            row(
-                "Repeat",
-                if view.repeat != Repeat::Off {
-                    "✓"
-                } else {
-                    ""
-                },
-                C::Repeat,
-                can_play,
-            ),
-            row(full_label, "F11", C::Fullscreen, true),
-            row("Playback engine", "›", C::Submenu(Menu::Engine), true),
-            row(
-                "Languages and subtitles",
-                "›",
-                C::Submenu(Menu::Languages),
-                ready,
-            ),
-        ].into_iter().chain((full && view.now_playing).then(|| row("Menus", "›", C::Submenu(Menu::TitleOverflow), true))).collect(),
         Menu::Advanced => vec![
             row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
             row("Title", "›", C::Submenu(Menu::DiscTitles), ready),
@@ -2242,7 +2153,7 @@ const MENU_ROW: f32 = 32.0;
 const OPEN_MENU_ROW: f32 = 49.0;
 const MENU_SEPARATOR: f32 = 7.0;
 
-fn menu_anchor_bounds(
+pub(super) fn menu_anchor_bounds(
     view: &MediaApp,
     menu: Menu,
     window: &Window,
@@ -2254,10 +2165,12 @@ fn menu_anchor_bounds(
         .map(|(_, bounds)| *bounds)
 }
 
-fn menu_separator(menu: Menu, command: Command) -> bool {
+pub(super) fn menu_separator(menu: Menu, command: Command) -> bool {
     matches!(
         (menu, command),
-        (Menu::Media, Command::SavePlaylist | Command::Close)
+        (Menu::Languages, Command::SubtitleFile)
+            | (Menu::Overflow, Command::Equalizer | Command::Submenu(Menu::TransportAdvanced))
+            | (Menu::Media, Command::SavePlaylist | Command::Close)
             | (
                 Menu::Playback,
                 Command::Native(Action::Back10, _) | Command::Shuffle
@@ -2290,6 +2203,9 @@ fn open_menu_help(command: Command) -> &'static str {
 
 fn menu_icon(command: Command, playing: bool) -> Option<&'static str> {
     Some(match command {
+        Command::CastUnavailable => "\u{ec15}",
+        Command::Native(Action::RendererSettings, _) => "\u{e714}",
+        Command::Submenu(Menu::Speed) => "\u{ec57}",
         Command::OpenFiles => "\u{e8e5}",
         Command::OpenFolder => "\u{e8b7}",
         Command::OpenNetwork => "\u{e774}",
@@ -2336,9 +2252,13 @@ fn menu_popups(
         )];
     }
     let anchor = view.menu_anchor().unwrap_or(menu);
+    if crate::transport_flyout::is_root(anchor) && !view.transport_windows.is_empty() {
+        // The nonactivating popups leave keyboard focus on the player. Keep its
+        // focus handle in this window's dispatch tree while the rows live outside it.
+        return vec![div().id("owned-flyout-focus").track_focus(&view.menu_focus)
+            .absolute().size(px(0.0)).into_any_element()];
+    }
     let title_menu = anchor.in_titlebar() || anchor == Menu::TitleOverflow;
-    let palette = view.palette();
-    let material = menu_bar::Material::for_view(view, palette);
     let expanded = view.expanded_menu_bar(window);
     let bottom_anchor = title_menu && (window.is_fullscreen() || view.mini_player(false));
     let prefers_below = (title_menu && !bottom_anchor)
@@ -2352,15 +2272,10 @@ fn menu_popups(
                 | Menu::LibraryCard(_)
                 | Menu::Playlist(_)
         );
-    // Leave room for the project-specific MPC text style command and longer
-    // track names. The grouped reference menu does not reserve an icon column.
-    let preferred_width: f32 = if anchor == Menu::Languages
-        && !view.menu_tracks.iter().any(|(_, track)| track.label.chars().count() > 23)
-    {
-        208.0
-    } else {
-        250.0
-    };
+    let transport = crate::transport_flyout::is_root(anchor);
+    let vertical_inset = if transport { 2.0 } else { 5.0 };
+    let divider_height = if transport { 3.0 } else { MENU_SEPARATOR };
+    let preferred_width = if transport { crate::transport_flyout::width(view,anchor,window) } else { 250.0 };
     let menu_width = preferred_width.min(width - 2.0 * MENU_INSET).max(0.0);
     let full_height = (height - 2.0 * MENU_INSET).max(0.0);
     if menu_width == 0.0 || full_height == 0.0 {
@@ -2398,7 +2313,7 @@ fn menu_popups(
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
             if title_menu || matches!(anchor, Menu::LibraryCard(_)) {
                 f32::from(bounds.left())
-            } else if anchor == Menu::Languages {
+            } else if transport {
                 f32::from(bounds.left()) + (f32::from(bounds.size.width) - menu_width) / 2.0
             } else {
                 f32::from(bounds.right()) - menu_width
@@ -2412,10 +2327,10 @@ fn menu_popups(
     let mut previous_row_top = 0.0;
     let mut panels = Vec::with_capacity(stack.len());
     for (depth, (group, selected, generation, opened_at)) in stack.into_iter().enumerate() {
+        let menu_width = if transport { crate::transport_flyout::width(view,group,window)
+            .min(width - 2.0 * MENU_INSET).max(0.0) } else { menu_width };
+        let right_edge = width - menu_width - MENU_INSET;
         let rows = menu_rows(view, group, window.is_fullscreen());
-        let icon_column = group != Menu::Languages && rows.iter().any(|(_, keys, command, _)| {
-            *keys == "✓" || menu_icon(*command, view.state.playing()).is_some()
-        });
         let row_height = if group == Menu::Open {
             OPEN_MENU_ROW
         } else {
@@ -2426,7 +2341,7 @@ fn menu_popups(
             .filter(|(_, _, action, _)| menu_separator(group, *action))
             .count();
         let requested =
-            rows.len().max(1) as f32 * row_height + divider_count as f32 * MENU_SEPARATOR + 10.0;
+            rows.len().max(1) as f32 * row_height + divider_count as f32 * divider_height + 2.0 * vertical_inset;
         let panel_height;
         let below_anchor;
         let mut has_back_button = false;
@@ -2444,7 +2359,7 @@ fn menu_popups(
             } else {
                 available_above
             };
-            panel_height = requested.min(if space >= row_height + 10.0 {
+            panel_height = requested.min(if space >= row_height + 2.0 * vertical_inset {
                 space
             } else {
                 full_height
@@ -2471,6 +2386,7 @@ fn menu_popups(
                 // Keep the submenu inside narrow windows and give it its own
                 // explicit return action where two panels cannot sit abreast.
                 panels.clear();
+                left = left.clamp(MENU_INSET,right_edge.max(MENU_INSET));
                 used_left = left;
                 used_right = left + menu_width;
             }
@@ -2491,234 +2407,264 @@ fn menu_popups(
             .take(selected_row + 1)
             .filter(|(_, _, command, _)| menu_separator(group, *command))
             .count();
-        previous_row_top = (5.0
+        previous_row_top = (vertical_inset
             + selected_row as f32 * row_height
-            + dividers_before as f32 * MENU_SEPARATOR
+            + dividers_before as f32 * divider_height
             + f32::from(scroll.offset().y)
             + if has_back_button { MENU_ROW } else { 0.0 })
         .clamp(0.0, (panel_height - row_height).max(0.0));
-        let menu_name = if depth > 0 {
-            let parent = &view.menu_parents[depth-1];
-            menu_rows(view,parent.menu,window.is_fullscreen()).get(parent.row).map(|r|r.0.clone())
-        } else {
-            menu_bar::heading(group).map(|i| menu_bar::HEADINGS[i].label.into())
-        };
-        let panel = flyout_surface(
-            div()
-                .id(("popup", depth))
-                .role(Role::Menu)
-                .when_some(menu_name, |panel,name| panel.aria_label(name))
-                .when(group == menu, |panel| panel.track_focus(&view.menu_focus))
-                .block_mouse_except_scroll()
-                .absolute()
-                .w(px(menu_width))
-                .h(px(panel_height))
-                .p(px(4.0))
-                .flex()
-                .flex_col()
-                .text_size(px(14.0))
-                .when(has_back_button, |popup| {
-                    popup.child(
-                        ui_button("back-menu", "Back", Command::BackMenu, true, cx)
-                            .w_full()
-                            .flex_none()
-                            .px(px(10.0))
-                            .justify_start()
-                            .gap(px(8.0))
-                            .child(glyph("\u{e72b}", 12.0))
-                            .child("Back"),
-                    )
-                })
-                .when(rows.is_empty(), |popup| {
-                    popup.child(
-                        div()
-                            .p(px(8.0))
-                            .text_color(rgb(palette.muted))
-                            .child("No available tracks"),
-                    )
-                })
-                .child(
+        let rect = Bounds::new(point(px(left), px(top)), size(px(menu_width), px(panel_height)));
+        let spec = crate::transport_flyout::Panel { group, depth, generation, selected, opened_at,
+            below: below_anchor, back: has_back_button, full: window.is_fullscreen() };
+        panels.push(paint_flyout_panel(view, &spec, rect, window, cx));
+    }
+    panels
+}
+
+pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout::Panel,
+    rect: Bounds<gpui::Pixels>, window: &Window, cx: &Context<MediaApp>) -> AnyElement {
+    let group = spec.group;
+    let transport = view.menu_anchor().is_some_and(crate::transport_flyout::is_root);
+    let depth = spec.depth;
+    let generation = spec.generation;
+    let selected = spec.selected;
+    let has_back_button = spec.back;
+    let menu = view.menu.unwrap_or(group);
+    let palette = view.palette();
+    let material = menu_bar::Material::for_view(view, palette);
+    let rows = menu_rows(view, group, spec.full);
+    let icon_for = |command| match (group, command) {
+        // Media Player icon font bindings from the original native More flyout.
+        (Menu::Overflow, Command::Equalizer) => Some("\u{e9e9}"),
+        (Menu::Overflow, Command::Submenu(Menu::Speed)) => Some("\u{ec4a}"),
+        _ => menu_icon(command, view.state.playing()),
+    };
+    let icon_column = group != Menu::Languages && rows.iter().any(|(_, keys, command, _)| {
+        *keys == "✓" || icon_for(*command).is_some()
+    });
+    let row_height = if group == Menu::Open { OPEN_MENU_ROW } else { MENU_ROW };
+    let scroll = view.menu_scroll(group);
+    let menu_width = f32::from(rect.size.width);
+    let panel_height = f32::from(rect.size.height);
+    let menu_name = if depth > 0 {
+        let Some(parent) = view.menu_parents.get(depth-1) else { return div().into_any_element() };
+        menu_rows(view,parent.menu,spec.full).get(parent.row).map(|r|r.0.clone())
+    } else {
+        match group { Menu::Overflow => Some("More options".into()), Menu::Languages => Some("Languages and subtitles".into()),
+                _ => menu_bar::heading(group).map(|i| menu_bar::HEADINGS[i].label.into()) }
+    };
+    let panel = flyout_surface(
+        div()
+            .id(("popup", depth))
+            .role(Role::Menu)
+            .when_some(menu_name, |panel,name| panel.aria_label(name))
+            .when(group == menu, |panel| panel.track_focus(&view.menu_focus))
+            .block_mouse_except_scroll()
+            .absolute()
+            .w(px(menu_width))
+            .h(px(panel_height))
+            .px(px(4.0)).py(px(if transport {1.0} else {4.0}))
+            .flex()
+            .flex_col()
+            .text_size(px(14.0))
+            .when(has_back_button, |popup| {
+                popup.child(
+                    ui_button("back-menu", "Back", Command::BackMenu, true, cx)
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.0))
+                        .justify_start()
+                        .gap(px(8.0))
+                        .child(glyph("\u{e72b}", 12.0))
+                        .child("Back"),
+                )
+            })
+            .when(rows.is_empty(), |popup| {
+                popup.child(
                     div()
-                        .id("menu-rows")
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .flex()
-                        .flex_col()
-                        .children(rows.into_iter().enumerate().map(
-                            |(index, (label, keys, command, enabled))| {
-                                if matches!(command, Command::MenuHeading) {
-                                    return div()
-                                        .flex_none()
-                                        .h(px(row_height))
-                                        .px(px(12.0))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.muted))
-                                        .when(
-                                            group == Menu::Languages && label.as_ref() == "Audio",
-                                            |row| {
-                                                row.border_t_1().border_color(rgba(palette.border))
+                        .p(px(8.0))
+                        .text_color(rgb(palette.muted))
+                        .child("No available tracks"),
+                )
+            })
+            .child(
+                div()
+                    .id("menu-rows")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .when(matches!(group, Menu::AudioTracks|Menu::SubtitleTracks), |list| {
+                        list.on_scroll_wheel(cx.listener(move |view,_,_,_| view.track_menu_navigated(group)))
+                    })
+                    .flex()
+                    .flex_col()
+                    .children(rows.into_iter().enumerate().map(
+                        |(index, (label, keys, command, enabled))| {
+                            if matches!(command, Command::MenuHeading) {
+                                return div()
+                                    .flex_none()
+                                    .h(px(row_height))
+                                    .px(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.muted))
+                                    .when(
+                                        group == Menu::Languages && label.as_ref() == "Audio",
+                                        |row| {
+                                            row.border_t_1().border_color(rgba(palette.border))
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("menu-heading", index))
+                                            .role(Role::Label)
+                                            .aria_value(label.clone())
+                                            .child(label),
+                                    );
+                            }
+                            let opens_submenu = matches!(command, Command::Submenu(_));
+                            let has_separator = menu_separator(group, command);
+                            let checked = keys == "✓";
+                            let choice = matches!(
+                                command,
+                                Command::SelectTrack(..) | Command::CaptionStyle(_)
+                            );
+                            let icon = if checked && (!choice || matches!(group, Menu::AudioTracks | Menu::SubtitleTracks)) {
+                                Some("\u{e73e}")
+                            } else {
+                                icon_for(command)
+                            };
+                            let description =
+                                (group == Menu::Open).then(|| open_menu_help(command));
+                            let highlighted = selected == Some(index) || view.menu_bar.hot_row == Some((group,index));
+                            div()
+                                .flex_none()
+                                .when(has_separator, |row| {
+                                    row.child(
+                                        div()
+                                            .mx(px(6.0))
+                                            .my(px(if transport {1.0} else {3.0}))
+                                            .h(px(1.0))
+                                            .bg(material.divider),
+                                    )
+                                })
+                                .child(
+                                    button(
+                                        ("menu-command", index),
+                                        label.clone(),
+                                        Command::MenuItem(group, index, generation),
+                                        enabled,
+                                        cx,
+                                    )
+                                    .role(Role::MenuItem)
+                                    .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
+                                    .when(choice, |item| {
+                                        item.role(Role::MenuItemRadio).aria_toggled(
+                                            if checked {
+                                                gpui::Toggled::True
+                                            } else {
+                                                gpui::Toggled::False
                                             },
                                         )
-                                        .child(
-                                            div()
-                                                .id(("menu-heading", index))
-                                                .role(Role::Label)
-                                                .aria_value(label.clone())
-                                                .child(label),
-                                        );
-                                }
-                                let opens_submenu = matches!(command, Command::Submenu(_));
-                                let has_separator = menu_separator(group, command);
-                                let checked = keys == "✓";
-                                let choice = matches!(
-                                    command,
-                                    Command::SelectTrack(..) | Command::CaptionStyle(_)
-                                );
-                                let icon = if checked && !choice {
-                                    Some("\u{e73e}")
-                                } else {
-                                    menu_icon(command, view.state.playing())
-                                };
-                                let description =
-                                    (group == Menu::Open).then(|| open_menu_help(command));
-                                let highlighted = selected == Some(index) || view.menu_bar.hot_row == Some((group,index));
-                                div()
-                                    .flex_none()
-                                    .when(has_separator, |row| {
+                                    })
+                                    .h(px(row_height))
+                                    .relative()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .gap(px(10.0))
+                                    .justify_between()
+                                    .when(enabled, |row| {
+                                        row.on_hover(cx.listener(move |app,over:&bool,window,cx| {
+                                            if !app.menu_instance(group,generation) { return }
+                                            if *over {
+                                                app.menu_bar.hot_row=Some((group,index));
+                                                crate::transport_flyout::hover(app,group,index,generation,opens_submenu,window,cx);
+                                            } else if app.menu_bar.hot_row==Some((group,index)) {
+                                                app.menu_bar.hot_row=None;
+                                            }
+                                            cx.notify();
+                                        })).active(move |style| style.text_color(rgb(palette.muted)))
+                                            .focus_visible(move |style| {
+                                                style.border_color(rgb(palette.text))
+                                            })
+                                    })
+                                    .when(highlighted
+                                        || (group == Menu::Languages && checked && choice), |row| {
+                                        row.child(menu_bar::highlight(palette,material,cx))
+                                    })
+                                    .when(group == Menu::Languages && checked && choice, |row| {
+                                        row.child(div().absolute().left(px(0.0)).top(px(8.0))
+                                            .w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(rgb(palette.accent)))
+                                    })
+                                    .when(opens_submenu && enabled, |row| {
+                                        submenu_toggle(row, view, group, index, generation, cx)
+                                    })
+                                    .when_some(description, |button, text| {
+                                        button.aria_description(text)
+                                    })
+                                    .when(icon_column, |row| {
                                         row.child(
                                             div()
-                                                .mx(px(6.0))
-                                                .my(px(3.0))
-                                                .h(px(1.0))
-                                                .bg(material.divider),
+                                                .w(px(16.0))
+                                                .flex_none()
+                                                .when(checked && choice && !matches!(group, Menu::AudioTracks | Menu::SubtitleTracks), |column| {
+                                                    column.child(
+                                                        div()
+                                                            .w(px(3.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(rgb(palette.accent)),
+                                                    )
+                                                })
+                                                .when(checked, |icon| {
+                                                    icon.text_color(rgb(palette.accent))
+                                                })
+                                                .when_some(icon, |column, icon| {
+                                                    column.child(if group == Menu::Overflow { glyph(icon, 16.0) } else { system_glyph(icon, 16.0) })
+                                                }),
                                         )
                                     })
                                     .child(
-                                        button(
-                                            ("menu-command", index),
-                                            label.clone(),
-                                            Command::MenuItem(group, index, generation),
-                                            enabled,
-                                            cx,
-                                        )
-                                        .role(Role::MenuItem)
-                                        .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
-                                        .when(choice, |item| {
-                                            item.role(Role::MenuItemRadio).aria_toggled(
-                                                if checked {
-                                                    gpui::Toggled::True
-                                                } else {
-                                                    gpui::Toggled::False
-                                                },
-                                            )
-                                        })
-                                        .h(px(row_height))
-                                        .relative()
-                                        .w_full()
-                                        .px(px(10.0))
-                                        .gap(px(10.0))
-                                        .justify_between()
-                                        .when(enabled, |row| {
-                                            row.on_hover(cx.listener(move |app,over:&bool,_,cx| {
-                                                if !app.menu_instance(group,generation) { return }
-                                                if *over {
-                                                    app.menu_bar.hot_row=Some((group,index));
-                                                } else if app.menu_bar.hot_row==Some((group,index)) {
-                                                    app.menu_bar.hot_row=None;
-                                                }
-                                                cx.notify();
-                                            })).active(move |style| style.text_color(rgb(palette.muted)))
-                                                .focus_visible(move |style| {
-                                                    style.border_color(rgb(palette.text))
-                                                })
-                                        })
-                                        .when(highlighted
-                                            || (group == Menu::Languages && checked && choice), |row| {
-                                            row.child(menu_bar::highlight(palette,material,cx))
-                                        })
-                                        .when(group == Menu::Languages && checked && choice, |row| {
-                                            row.child(div().absolute().left(px(0.0)).top(px(8.0))
-                                                .w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(rgb(palette.accent)))
-                                        })
-                                        .when(opens_submenu && enabled, |row| {
-                                            submenu_toggle(row, view, group, index, generation, cx)
-                                        })
-                                        .when_some(description, |button, text| {
-                                            button.aria_description(text)
-                                        })
-                                        .when(icon_column, |row| {
-                                            row.child(
-                                                div()
-                                                    .w(px(16.0))
-                                                    .flex_none()
-                                                    .when(checked && choice, |column| {
-                                                        column.child(
-                                                            div()
-                                                                .w(px(3.0))
-                                                                .h(px(16.0))
-                                                                .rounded(px(2.0))
-                                                                .bg(rgb(palette.accent)),
-                                                        )
-                                                    })
-                                                    .when(checked, |icon| {
-                                                        icon.text_color(rgb(palette.accent))
-                                                    })
-                                                    .when_some(icon, |column, icon| {
-                                                        column.child(system_glyph(icon, 16.0))
-                                                    }),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .min_w(px(0.0))
-                                                .flex_1()
-                                                .flex()
-                                                .flex_col()
-                                                .child(menu_bar::label_ink(div().truncate().child(label), highlighted, cx))
-                                                .when_some(description, |content, text| {
-                                                    content.child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(12.0))
-                                                            .text_color(rgb(palette.muted))
-                                                            .child(text),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(palette.muted))
-                                                .when(
-                                                    !opens_submenu && !checked && !keys.is_empty(),
-                                                    |mark| mark.child(keys),
+                                        div()
+                                            .min_w(px(0.0))
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(menu_bar::label_ink(div().truncate().child(label), highlighted, cx))
+                                            .when_some(description, |content, text| {
+                                                content.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgb(palette.muted))
+                                                        .child(text),
                                                 )
-                                                .when(opens_submenu, |mark| {
-                                                    mark.child(system_glyph("\u{e76c}", 10.0))
-                                                }),
-                                        ),
+                                            }),
                                     )
-                            },
-                        )),
-                ),
-            palette,
-        );
-        panels.push(menu_bar::reveal(
-            panel.bg(material.panel).border_color(material.outline),
-            Bounds::new(point(px(left), px(top)), size(px(menu_width), px(panel_height))),
-            below_anchor,
-            opened_at,
-            window,
-            cx,
-        ));
-    }
-    panels
+                                    .when(group != Menu::Languages || opens_submenu, |row| row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(palette.muted))
+                                            .when(
+                                                !opens_submenu && !checked && !keys.is_empty(),
+                                                |mark| mark.child(keys),
+                                            )
+                                            .when(opens_submenu, |mark| {
+                                                mark.child(system_glyph("\u{e76c}", 10.0))
+                                            }),
+                                    )),
+                                )
+                        },
+                    )),
+            ),
+        palette,
+    );
+    menu_bar::reveal(panel.bg(material.panel).border_color(material.outline), rect, spec.below,
+        spec.opened_at, window, cx)
 }
 
 fn volume_popup(

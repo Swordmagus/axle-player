@@ -20,7 +20,8 @@ Run **Test-UI.ps1** with the release build receipt, a local video fixture longer
 
 - Wide playback windows show **Media**, **Playback**, **Audio**, **Video**, **Subtitle** and **View** beside the player name. Open **View → Tools** for the tools commands. In a narrow window, Mini or fullscreen, open **Menus**. Alt shows key tips. F10 focuses the menu bar, Left and Right move between headings, Down enters a menu, and Escape returns focus. The direct shortcuts are Alt+M, P, A, V, S and W respectively.
 - Double-click the shell for Home. Open files with Ctrl+O or drop local media into the window. The first item plays and the remaining files form the queue. The executable accepts multiple positional paths or repeated `--open` options. Use `--` before paths beginning with a hyphen. Open a DVD folder by itself with `--dvd`.
-- Use **Languages and subtitles** in playback or **More options** to choose tracks and subtitle files. Drop one SRT, SSA, ASS or VTT file to attach it to a ready engine that accepts external subtitles. Text styles apply to GPUI's native MPC text cues. Bitmap images and engine-rendered captions keep their own appearance.
+- Use **Languages and subtitles → Audio track** or **Subtitles** to choose a stream. Open a track list to see the current choice. Use Home and End on a long list, then Enter to select. **Open subtitle file…** accepts an external subtitle. You can also drop one SRT, SSA, ASS or VTT file into the player.
+- **More options** contains Properties, Equalizer, Speed and Advanced controls. **Advanced controls → Original player tools (separate window)** opens the tools available in this package. Each tool uses a private settings folder.
 - Use the playlist's **More options**, right-click or Shift+F10 for Play, Add to play queue and Add files. Search clears a selection when it becomes hidden. Saving or extending a queue preserves repeated items.
 - Supply `--profile-root <folder>` to separate settings, history, queue and playlists. Use a new private folder for tests.
 - The window can shrink to 390 × 300 logical pixels. Short pages and navigation scroll independently. View → Mini player starts at 450 × 300. Press F11 for fullscreen and again to return to Mini. Escape or Exit mini player restores the original window size.
@@ -36,8 +37,11 @@ $controls = @{ BuildReceipt = "$out/build-Release.json"; BoundsTool = $bounds }
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Compact -OutputDirectory "$out/compact"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $captioned -Subtitled -ComponentOnly -OutputDirectory "$out/components"
 & "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $smallVideo -Library -OutputDirectory "$out/library"
+& "$src/native/ui_gpui/Test-UI.ps1" @controls -Fixture $manyTracks -Flyouts -OutputDirectory "$out/flyouts"
 & "$src/native/ui_gpui/Test-Queue.ps1" -BuildReceipt "$out/build-Release.json" -FixtureA $a -FixtureB $b -Shuffle -OutputDirectory "$out/queue"
 & "$src/native/ui_gpui/Test-Session.ps1" -BuildReceipt "$out/build-Release.json" -Fixture $captioned -OutputDirectory "$out/session"
 ```
+
+For the flyout test, use the generated many-track fixture with three audio streams and 80 named subtitles. The test captures each owned popup and checks its placement, keyboard navigation and the actual selected stream.
 
 Run physical drags and F11 checks on the exact shell separately. Check video, captions, controls and window origin on the first acquired frame and through recovery. Following a failed run, preserve the report and use a fresh directory.

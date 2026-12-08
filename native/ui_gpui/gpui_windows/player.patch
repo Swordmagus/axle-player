@@ -996,7 +996,7 @@ index ad733bd..9932041 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..9cd48c8 100644
+index d7511dc..a2cbd02 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1307,17 +1307,17 @@ index d7511dc..9cd48c8 100644
 +            self.state.preparing_client_resize.set(staged || hold);
 +            self.apply_client_size(handle, client, false);
 +
-+            // Keep the old extent and committed scene together until the next
-+            // compositor tick. WM_WINDOWPOSCHANGED then submits the prepared
-+            // scene immediately after Windows accepts the new client.
++            // A cross-axis proposal replaces pixels while exposing another edge.
++            // Keep the old bounds and scene together through the compositor
++            // tick, including during a native grip resize. WM_WINDOWPOSCHANGED
++            // submits the prepared scene when the new bounds are accepted.
 +            if growing
 +                && (width < previous.size.width.0 || height < previous.size.height.0)
 +                && self.is_resizable
 +                && !previous.maximized
 +                && previous.scale == self.state.scale_factor.get()
 +                && !staged
-+                && !interactive
-+                && !self.state.in_size_move_loop.get()
++                && interactive == self.state.in_size_move_loop.get()
 +                && !self.state.moving_fullscreen_frame.get()
 +                && self.state.preparing_client_resize.get()
 +            {
@@ -1649,7 +1649,7 @@ index e849773..f6541c9 100644
 +    return ui_output(polychrome_sprite_paint(input));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 3418138..9e8e4c9 100644
+index 3418138..4752561 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
 @@ -45,6 +45,11 @@ impl std::ops::Deref for WindowsWindow {
@@ -1750,13 +1750,11 @@ index 3418138..9e8e4c9 100644
  
          let adapter = accesskit_windows::Adapter::new(
              accesskit_windows::HWND(self.0.hwnd.0),
-@@ -1094,20 +1128,42 @@ impl PlatformWindow for WindowsWindow {
+@@ -1094,20 +1128,29 @@ impl PlatformWindow for WindowsWindow {
          *self.state.a11y.borrow_mut() = Some(A11yState {
              adapter,
              activation_handler,
 +            host_focused: is_focused,
-+            focus_trace: std::env::var_os("MP_GPUI_FOCUS_TRACE").map(PathBuf::from),
-+            last_focus_trace: None,
          });
      }
  
@@ -1771,17 +1769,6 @@ index 3418138..9e8e4c9 100644
 +            let Some(state) = state.as_mut() else { return };
 +            // Activation and keyboard focus can arrive in different messages.
 +            // WM_GETOBJECT can also activate a provider during a nested WM_ACTIVATE.
-+            if state.last_focus_trace != Some((tree_update.focus, focused))
-+                && let Some(path) = state.focus_trace.as_ref()
-+            {
-+                use std::io::Write as _;
-+                let node = tree_update.nodes.iter().find(|(id, _)| *id == tree_update.focus);
-+                if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-+                    let _ = writeln!(out, "tree-focus {:?} role {:?} native {} recorded-host {}",
-+                        tree_update.focus, node.map(|(_, value)| value.role()), focused, state.host_focused);
-+                }
-+                state.last_focus_trace = Some((tree_update.focus, focused));
-+            }
 +            let focus_events = state.update_host_focus(focused);
 +            let tree_events = state.adapter.update_if_active(|| tree_update);
 +            (focus_events, tree_events)
@@ -1797,13 +1784,11 @@ index 3418138..9e8e4c9 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -1121,6 +1177,26 @@ impl PlatformWindow for WindowsWindow {
+@@ -1121,6 +1164,24 @@ impl PlatformWindow for WindowsWindow {
  pub(crate) struct A11yState {
      pub(crate) adapter: accesskit_windows::Adapter,
      pub(crate) activation_handler: A11yActivationHandler,
 +    host_focused: bool,
-+    focus_trace: Option<PathBuf>,
-+    last_focus_trace: Option<(accesskit::NodeId, bool)>,
 +}
 +
 +impl A11yState {

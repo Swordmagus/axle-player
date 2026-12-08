@@ -9,12 +9,13 @@ param(
     [switch]$Library,
     [switch]$Compact,
     [switch]$Menus,
+    [switch]$Flyouts,
     [switch]$Subtitled,
     [switch]$ComponentOnly,
     [string]$FrameTool
 )
 $ErrorActionPreference='Stop'
-if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus) -gt 1){throw 'Choose only one UI workflow.'}
+if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts) -gt 1){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -24,6 +25,8 @@ public static class GpuiWindowKeys {
     delegate bool WindowVisitor(IntPtr hwnd, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowVisitor visitor, IntPtr data);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd,StringBuilder title,int size);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll",EntryPoint="SystemParametersInfoW")] static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
     public static bool ClientAnimations() {
@@ -60,12 +63,75 @@ public static class GpuiWindowKeys {
         if (actual == 0 || actual != owner || !ScreenToClient(hwnd, ref point)) return false;
         return PostMessage(hwnd, 0x200, IntPtr.Zero, (IntPtr)((point.Y << 16) | (point.X & 65535)));
     }
-    public static IntPtr FindDialog(uint owner) {
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    static bool InOwnerChain(IntPtr window, IntPtr root, uint owner) {
+        if (root == IntPtr.Zero || owner == 0) return false;
+        for (int depth=0; window != IntPtr.Zero && depth<16; ++depth) {
+            if (GetWindowThreadProcessId(window,out uint actual)==0 || actual!=owner) return false;
+            if (window==root) return true;
+            window=GetWindow(window,4); // GW_OWNER
+        }
+        return false;
+    }
+    public static bool EnabledOwner(IntPtr hwnd,uint pid) {
+        return InOwnerChain(hwnd,hwnd,pid) && IsWindowEnabled(hwnd);
+    }
+    public static string[] NativeIdentity(IntPtr root,IntPtr hwnd,uint pid) {
+        if(!InOwnerChain(hwnd,root,pid))throw new InvalidOperationException("Native window is outside this test owner chain.");
+        var parent=GetWindow(hwnd,4);var cls=new StringBuilder(128);var title=new StringBuilder(256);
+        GetClassName(hwnd,cls,cls.Capacity);GetWindowText(hwnd,title,title.Capacity);
+        return new[]{hwnd.ToInt64().ToString(),GetWindowThreadProcessId(hwnd,out uint _).ToString(),
+            parent.ToInt64().ToString(),GetWindowThreadProcessId(root,out _).ToString(),cls.ToString(),title.ToString()};
+    }
+    public static IntPtr[] MenuWindows(IntPtr root, uint owner) {
+        var result=new System.Collections.Generic.List<IntPtr>();
+        var rootClass=new StringBuilder(128);
+        if (!InOwnerChain(root,root,owner) || GetClassName(root,rootClass,128)==0) return result.ToArray();
+        var name=new StringBuilder(128);
+        EnumWindows((w,_) => {
+            if (w==root || !IsWindowVisible(w) || !InOwnerChain(w,root,owner)) return true;
+            name.Clear();
+            if (GetClassName(w,name,128)!=0 && name.ToString()==rootClass.ToString()) result.Add(w);
+            return true;
+        },IntPtr.Zero);
+        return result.ToArray();
+    }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint kind);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int L,T,R,B; }
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int bytes; public Rect monitor,work; public int flags; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor,ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd,out Rect rect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd,ref Point point);
+    public static int[] ClientBox(IntPtr hwnd){
+        var p=new Point();if(!GetClientRect(hwnd,out var r)||!ClientToScreen(hwnd,ref p))throw new InvalidOperationException("Cannot inspect the popup client.");
+        return new[]{p.X,p.Y,p.X+r.R,p.Y+r.B};
+    }
+    public static int[] Work(IntPtr owner) {
+        var m=new MonitorInfo {bytes=Marshal.SizeOf(typeof(MonitorInfo))};
+        if(!GetMonitorInfoW(MonitorFromWindow(owner,2),ref m))throw new InvalidOperationException("Cannot inspect the monitor.");
+        return new[]{m.work.L,m.work.T,m.work.R,m.work.B};
+    }
+    public static IntPtr PanelAt(IntPtr owner,uint pid,int x,int y){
+        foreach(var hwnd in MenuWindows(owner,pid))if(GetWindowRect(hwnd,out var a)&&x>=a.L&&x<a.R&&y>=a.T&&y<a.B)return hwnd;
+        return GetWindowThreadProcessId(owner,out uint id)!=0 && id==pid && GetWindowRect(owner,out var r)&&x>=r.L&&x<r.R&&y>=r.T&&y<r.B?owner:IntPtr.Zero;
+    }
+    public static int[] Pointer(){if(!GetCursorPos(out var p))throw new InvalidOperationException("Cannot read pointer.");return new[]{p.X,p.Y};}
+    public static bool HoverPhysical(IntPtr hwnd,uint pid,int x,int y){
+        var p=new Point{X=x,Y=y};return GetWindowThreadProcessId(hwnd,out uint id)!=0&&id==pid&&GetAncestor(WindowFromPoint(p),2)==hwnd&&SetCursorPos(x,y);
+    }
+    public static void RestorePointer(int x,int y,int oldX,int oldY){if(GetCursorPos(out var p)&&p.X==x&&p.Y==y)SetCursorPos(oldX,oldY);}
+
+    public static IntPtr FindDialog(IntPtr root, uint owner) {
         IntPtr dialog = IntPtr.Zero;
         var name = new StringBuilder(64);
         EnumWindows((window, _) => {
             GetWindowThreadProcessId(window, out uint process);
-            if (process != owner || !IsWindowVisible(window)) return true;
+            if (process != owner || !IsWindowVisible(window) || !InOwnerChain(window,root,owner)) return true;
             name.Clear();
             if (GetClassName(window, name, name.Capacity) == 0 || name.ToString() != "#32770") return true;
             dialog = window;
@@ -97,8 +163,12 @@ if($ComponentOnly){
 }
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
+if($Flyouts){
+    if(!$FrameTool){$FrameTool=Join-Path (Split-Path $BoundsTool) 'GpuiFramesAsync.exe'}
+    Add-Type -AssemblyName System.Drawing.Common
+}
 if($FrameTool){
-    if(!$Library -and !$Menus){throw 'The optional UI capture requires the library or menu workflow.'}
+    if(!$Library -and !$Menus -and !$Flyouts){throw 'The optional UI capture requires a library or menu workflow.'}
     $FrameTool=(Resolve-Path -LiteralPath $FrameTool).Path
 }
 $shell=(Resolve-Path -LiteralPath $build.shell).Path
@@ -107,8 +177,10 @@ if ((Get-FileHash -LiteralPath $shell).Hash -ne $build.shellSha256 -or
     (Get-FileHash -LiteralPath $bridge).Hash -ne $build.bridgeSha256) {
     throw 'The candidate does not match its build receipt.'
 }
-if($Menus){
-    foreach($leaf in 'controls.rs','main.rs','menu_bar.rs'){
+if($Menus -or $Flyouts){
+    $sources=@('controls.rs','main.rs','menu_bar.rs')
+    if($Flyouts){$sources+='transport_flyout.rs'}
+    foreach($leaf in $sources){
         $inputs=@($build.inputHashes|Where-Object { $_.Path.Replace('\','/').EndsWith("/ui_gpui/src/$leaf") })
         if($inputs.Count -ne 1 -or (Get-FileHash -LiteralPath $inputs[0].Path).Hash -ne $inputs[0].Hash){
             throw "The linked menu source changed for $leaf."
@@ -128,14 +200,66 @@ function Wait-For([scriptblock]$Read, [string]$Description, [int]$Milliseconds=5
     throw "Timed out waiting for $Description."
 }
 
+function Get-PlayerTrees {
+    $root
+    foreach($hwnd in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
+        try {
+            $tree=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            if($tree -and $tree.Current.ProcessId -eq $player.Id -and $tree.Current.NativeWindowHandle -eq $hwnd.ToInt64()){$tree}
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+
+function Read-OwnedWindow([IntPtr]$Window){
+    $id=[GpuiWindowKeys]::NativeIdentity($handle,$Window,$player.Id)
+    [ordered]@{hwnd=$id[0];thread=$id[1];ownerHwnd=$id[2];rootThread=$id[3];class=$id[4];title=$id[5];pid=$player.Id}
+}
+
+function Expand-OwnedSubtitleBranch {
+    $state=[pscustomobject]@{sent=$false;attempts=0;last=$null}
+    $proof.subtitleExpansions.Add($state)
+    $nameMatch=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Subtitles')
+    Wait-For {
+        $open=Find-Control 'Subtitles' -Type $menuType
+        if($open){return $open}
+        if($state.sent){return}
+        foreach($hwnd in [GpuiWindowKeys]::MenuWindows($handle,$player.Id)){
+            try{
+                $pane=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                foreach($row in $pane.FindAll([System.Windows.Automation.TreeScope]::Descendants,$nameMatch)){
+                    if($row.Current.ProcessId -ne $player.Id -or $row.Current.ControlType -ne $menuItem -or $row.Current.IsOffscreen){continue}
+                    $method=$null
+                    $scope=[ordered]@{window=(Read-OwnedWindow $hwnd);runtimeId=@($row.GetRuntimeId());enabled=$row.Current.IsEnabled;state='Unavailable';hresult=$null;message=$null}
+                    $state.last=$scope
+                    if(!$scope.enabled -or !$row.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$method)){continue}
+                    $scope.state=$method.Current.ExpandCollapseState.ToString()
+                    if($scope.state -eq 'Expanded'){$state.sent=$true;return}
+                    if($scope.state -ne 'Collapsed'){continue}
+                    $state.attempts++
+                    try{$method.Expand();$state.sent=$true}
+                    catch {
+                        $failure=$_.Exception.GetBaseException()
+                        $scope.hresult=('0x{0:X8}' -f $failure.HResult);$scope.message=$failure.Message
+                        $proof.subtitleProviderErrors.Add($scope)
+                        if($state.attempts -ge 2){throw "Owned subtitle expansion failed ($($scope.hresult), $($scope.state), HWND $hwnd): $($failure.Message)"}
+                    }
+                    return
+                }
+            }catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+    } 'an expanded owned Subtitles submenu'
+}
+
 function Find-Control([string]$Name, [switch]$Enabled, [System.Windows.Automation.ControlType]$Type) {
     $match=[System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty,$Name)
-    foreach($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)){
+    foreach($tree in Get-PlayerTrees){
         try {
-            if($item.Current.ProcessId -eq $player.Id -and !$item.Current.IsOffscreen -and
-                (!$Type -or $item.Current.ControlType -eq $Type) -and
-                (!$Enabled -or $item.Current.IsEnabled)){return $item}
+            foreach($item in $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)){
+                if($item.Current.ProcessId -eq $player.Id -and !$item.Current.IsOffscreen -and
+                    (!$Type -or $item.Current.ControlType -eq $Type) -and
+                    (!$Enabled -or $item.Current.IsEnabled)){return $item}
+            }
         } catch [System.Windows.Automation.ElementNotAvailableException] {}
     }
     return $null
@@ -209,6 +333,251 @@ function Set-Client([int]$Width,[int]$Height) {
 
 function Send-OwnedKey([uint32]$Code) {
     if(![GpuiWindowKeys]::Press($handle,$player.Id,$Code)){throw 'Could not send a key to the owned player.'}
+}
+
+function Test-TransportFlyouts {
+    $button=[System.Windows.Automation.ControlType]::Button
+    $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+    $menuType=[System.Windows.Automation.ControlType]::Menu
+    $radio=[System.Windows.Automation.ControlType]::RadioButton
+    $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+    $scale=[GpuiWindowKeys]::GetDpiForWindow($handle)/96.0
+    $proof.flyouts=[Collections.Generic.List[object]]::new()
+    $proof.snapshots=[Collections.Generic.List[object]]::new()
+    $proof.confirmedSelections=[Collections.Generic.List[object]]::new()
+    $null=Wait-For {Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet} 'video readiness' 19000
+    Send-OwnedKey 0x24
+    $root=Wait-AccessiblePlayer 'More options'
+    $null=Invoke-Control 'Pause' -Type $button
+    $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} 'paused fixture'
+    $proof.checks.Add('Paused before selecting or measuring tracks')
+    function Read-Choices {
+        $condition=[System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,$radio)
+        foreach($tree in $(Get-PlayerTrees)){
+            foreach($item in $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)){
+                try {
+                    if($item.Current.ProcessId -eq $player.Id -and !$item.Current.IsOffscreen){ $item }
+                } catch [System.Windows.Automation.ElementNotAvailableException] {}
+            }
+        }
+    }
+    function Check-Pair([string]$parent,[string]$child){
+        Start-Sleep -Milliseconds 280
+        $a=(Wait-For {Find-Control $parent -Type $menuType} "parent '$parent'").Current.BoundingRectangle
+        $b=(Wait-For {Find-Control $child -Type $menuType} "child '$child'").Current.BoundingRectangle
+        $ownerFrame=$root.Current.BoundingRectangle
+        $work=[GpuiWindowKeys]::Work($handle)
+        $tolerance=3*$scale
+        $gap=[Math]::Min([Math]::Abs($a.Right-$b.Left),[Math]::Abs($a.Left-$b.Right))
+        if($gap -gt 12*$scale -or $a.Top -gt $b.Bottom -or $b.Top -gt $a.Bottom){throw "Panels do not sit next to each other: $a and $b."}
+        foreach($r in $a,$b) {
+            if($r.Width -le 0 -or $r.Height -le 0 -or $r.Left -lt $work[0]-$tolerance -or
+                $r.Top -lt $work[1]-$tolerance -or $r.Right -gt $work[2]+$tolerance -or $r.Bottom -gt $work[3]+$tolerance){throw "Menu outside monitor work area: $r. Work area: $work."}
+        }
+        $expected=@{'More options'=@(208,202);'Advanced controls'=@(308,36);'Languages and subtitles'=@(146,103)}
+        foreach($pair in @(@($parent,$a),@($child,$b))){
+            if(!$expected.ContainsKey($pair[0])){continue}
+            $target=$expected[$pair[0]];$actual=$pair[1]
+            if([Math]::Abs($actual.Width/$scale-$target[0]) -gt 1.5 -or [Math]::Abs($actual.Height/$scale-$target[1]) -gt 1.5){
+                throw "Unexpected native-equivalent menu dimensions for $($pair[0]): $actual at $scale."
+            }
+        }
+        $owned=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
+        if($owned.Count -lt 2){throw "Expected at least two visible player-owned menu windows. Got $($owned.Count)."}
+        $proof.flyouts.Add([ordered]@{parent=$parent;child=$child;parentRect="$a";childRect="$b";ownerRect="$ownerFrame";
+            work=$work;owned=@($owned|ForEach-Object {$_.ToInt64()});outsideClient=!$ownerFrame.Contains($a) -or !$ownerFrame.Contains($b)})
+    }
+    function Save-MenuWindows([string]$state) {
+        Start-Sleep -Milliseconds 320
+        $handles=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
+        if(!$handles.Count){throw "No visible owned menu windows for the $state capture."}
+        $observed=@()
+        foreach($paneHandle in $handles){
+            $line=Get-Content -LiteralPath $trace | Where-Object {$_ -match ('^transport-popup \d+ hwnd '+$paneHandle.ToInt64().ToString('x')+' owner '+$handle.ToInt64().ToString('x')+'$')} | Select-Object -Last 1
+            if(!$line){throw "Refusing an unrecorded menu HWND $paneHandle."}
+            $depth=[int](($line -split ' ')[1])
+            $box=[GpuiWindowKeys]::ClientBox($paneHandle)
+            $w=$box[2]-$box[0];$h=$box[3]-$box[1]
+            if($w -lt 8 -or $h -lt 8 -or $w -gt 4096 -or $h -gt 2160 -or $w*$h -gt 4000000){throw "Unexpected menu client $w x $h"}
+            $shot=[IO.Directory]::CreateDirectory((Join-Path $folder "screens/$state-$depth")).FullName
+            $temp=[IO.Directory]::CreateDirectory((Join-Path $shot 'capture')).FullName
+            $start=[Diagnostics.ProcessStartInfo]::new($FrameTool)
+            $start.CreateNoWindow=$true;$start.UseShellExecute=$false
+            foreach($arg in $player.Id,$paneHandle.ToInt64(),$temp,$w,$h){$start.ArgumentList.Add([string]$arg)}
+            $proc=[Diagnostics.Process]::Start($start)
+            try{
+                $image=Wait-For {
+                    if($proc.HasExited -and $proc.ExitCode){throw "WGC sampler exited $($proc.ExitCode)."}
+                    $files=@(Get-ChildItem -LiteralPath (Join-Path $temp 'wgc-frames') -File -Filter 'f*.bgra' -ErrorAction SilentlyContinue|
+                         Where-Object {$_.Length -eq [int64]$w*$h*4}|Sort-Object Name)
+                    if($files.Count){return $files[0]}
+                } "a complete $state menu frame from HWND $paneHandle" 6000
+                $after=[GpuiWindowKeys]::ClientBox($paneHandle)
+                if(($box -join ',') -ne ($after -join ',') -or !([GpuiWindowKeys]::MenuWindows($handle,$player.Id) -contains $paneHandle)){throw 'The captured menu changed owner or bounds.'}
+                $bytes=[IO.File]::ReadAllBytes($image.FullName)
+                $bitmap=[Drawing.Bitmap]::new($w,$h,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                try{
+                    $bits=$bitmap.LockBits([Drawing.Rectangle]::new(0,0,$w,$h),[Drawing.Imaging.ImageLockMode]::WriteOnly,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                    try{[Runtime.InteropServices.Marshal]::Copy($bytes,0,$bits.Scan0,$bytes.Length)}finally{$bitmap.UnlockBits($bits)}
+                    $png=Join-Path $shot 'panel.png'
+                    $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+                }finally{$bitmap.Dispose()}
+                $observed+=@([ordered]@{depth=$depth;hwnd=$paneHandle.ToInt64();pid=$player.Id;owner=$handle.ToInt64();screenClient=$box;png=$png;
+                     pngSHA256=(Get-FileHash -LiteralPath $png).Hash;frameSHA256=(Get-FileHash -LiteralPath $image.FullName).Hash;
+                     format='B8G8R8A8_UNORM WGC; SDR preview';sampler=(Get-FileHash -LiteralPath $FrameTool).Hash})
+            }finally{
+                # This short-lived capture helper normally follows the player until
+                # its window closes. Stop only the sampler this invocation just created.
+                if(!$proc.HasExited){$proc.Kill();$proc.WaitForExit()}
+                $proc.Dispose()
+                foreach($raw in @(Get-ChildItem -LiteralPath (Join-Path $temp 'wgc-frames') -File -Filter 'f*.bgra' -ErrorAction SilentlyContinue)){
+                    if($raw.Name -match '^f\d+\.bgra$'){Remove-Item -LiteralPath $raw.FullName}
+                }
+            }
+        }
+        $proof.snapshots.Add([ordered]@{state=$state;panels=$observed})
+    }
+
+    function Invoke-BranchHover([string]$Name,[scriptblock]$Check) {
+        # The UIA tree can expose menu names while Fluent reveal still clips a
+        # row away. Require two stable, finite bounds from the same verified HWND.
+        $condition=[System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$Name),
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$menuItem))
+        $probe=@{previous='';rows=@()}
+        try {
+            $target=Wait-For {
+                $seen=@()
+                $owners=@([GpuiWindowKeys]::MenuWindows($handle,$player.Id))
+                foreach($id in $owners){
+                    try{
+                        $tree=[System.Windows.Automation.AutomationElement]::FromHandle($id)
+                        foreach($item in $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)){
+                            $node=$item.Current;$r=$node.BoundingRectangle
+                            $seen+=@([ordered]@{hwnd=$id.ToInt64();root="$($tree.Current.BoundingRectangle)";row="$r";enabled=$node.IsEnabled;offscreen=$node.IsOffscreen})
+                            if(!$node.IsEnabled -or $node.IsOffscreen -or $r.IsEmpty -or $r.Width -lt 8 -or $r.Height -lt 8 -or
+                               ![double]::IsFinite($r.Left) -or ![double]::IsFinite($r.Top) -or ![double]::IsFinite($r.Right) -or ![double]::IsFinite($r.Bottom)){continue}
+                            $x=[int]($r.Left+$r.Width/2);$y=[int]($r.Top+$r.Height/2)
+                            $panel=[GpuiWindowKeys]::PanelAt($handle,$player.Id,$x,$y)
+                            if($id -ne $panel){continue}
+                            $key="$id/$x/$y/$r"
+                            $probe.rows=$seen
+                            if($probe.previous -eq $key){return [pscustomobject]@{x=$x;y=$y;panel=$panel}}
+                            $probe.previous=$key
+                        }
+                    }catch [System.Windows.Automation.ElementNotAvailableException] {}
+                }
+                $probe.rows=$seen
+            } "stable HWND/finite UIA rectangle for '$Name'" 5000
+        }catch{
+            $proof.hoverBounds=$probe.rows
+            throw
+        }
+        $x=$target.x;$y=$target.y;$panel=$target.panel
+        $old=[GpuiWindowKeys]::Pointer()
+        if(![GpuiWindowKeys]::HoverPhysical($panel,$player.Id,$x,$y)){throw "The verified '$Name' row is not on top at $x,$y."}
+        try {& $Check} finally {[GpuiWindowKeys]::RestorePointer($x,$y,$old[0],$old[1])}
+    }
+    function Open-Subtitles{
+        $null=Invoke-Control 'Languages and subtitles' -Type $button
+        $null=Invoke-Control 'Subtitles' -Type $menuItem
+        $null=Wait-For {Find-Control 'Subtitles' -Type $menuType} 'subtitle submenu'
+    }
+    function Close-TransportMenu{
+        for($i=0;$i -lt 5;$i++){
+            if(!(Find-Control 'More options' -Type $menuType) -and !(Find-Control 'Languages and subtitles' -Type $menuType)){break}
+            Send-OwnedKey 0x1b
+            Start-Sleep -Milliseconds 65
+        }
+        $null=Wait-For {!(Find-Control 'More options' -Type $menuType) -and !(Find-Control 'Languages and subtitles' -Type $menuType) -and
+            ![GpuiWindowKeys]::MenuWindows($handle,$player.Id).Length} 'all owned flyouts to close'
+    }
+    function Confirm-OpenSubtitle([string]$Name,[int]$PreviousAccepts) {
+        $accepted='^command SubtitleTrack (-?\d+) accepted true$'
+        $receipt=Wait-For {
+            $events=@(Select-String -LiteralPath $trace -Pattern $accepted)
+            if($events.Count -eq $PreviousAccepts+1){return $events[-1].Matches[0].Groups[1].Value}
+        } "the engine's new native track ID for '$Name'"
+        $prior=@(Select-String -LiteralPath $trace -Pattern '^menu Some\(SubtitleTracks\)$').Count
+        Open-Subtitles
+        $popup=Wait-For {
+            $tree=Find-Control 'Subtitles' -Type $menuType
+            if(!$tree){return}
+            $r=$tree.Current.BoundingRectangle
+            if($r.IsEmpty -or $r.Width -lt 8 -or ![double]::IsFinite($r.Top)){return}
+            $id=[GpuiWindowKeys]::PanelAt($handle,$player.Id,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+            if([GpuiWindowKeys]::MenuWindows($handle,$player.Id) -contains $id){return $id}
+        } 'the reopened subtitle HWND'
+        $null=Wait-For {
+            if(!([GpuiWindowKeys]::MenuWindows($handle,$player.Id) -contains $popup)){throw 'The open track menu was replaced during acknowledgement.'}
+            $row=Find-Control $Name -Enabled -Type $radio
+            if(!$row -or !(Test-Selected $Name $true $radio)){return $false}
+            $r=$row.Current.BoundingRectangle
+            $box=[GpuiWindowKeys]::ClientBox($popup)
+            !$r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and $r.Left -ge $box[0]-2 -and
+                $r.Top -ge $box[1]-2 -and $r.Right -le $box[2]+2 -and $r.Bottom -le $box[3]+2
+        } "one continuously open menu to check and reveal '$Name'" 6500
+        if(@(Select-String -LiteralPath $trace -Pattern '^menu Some\(SubtitleTracks\)$').Count -ne $prior+1){throw 'The subtitle menu was reopened during acknowledgement.'}
+        $proof.confirmedSelections.Add([ordered]@{name=$Name;nativeId=[int]$receipt;popup=$popup.ToInt64();opens=1})
+    }
+    $null=Invoke-Control 'More options' -Type $button
+    $null=Wait-For {Find-Control 'Properties' -Enabled -Type $menuItem} 'Properties'
+    foreach($name in 'Equalizer','Speed','Cast to device','Video settings','Advanced controls') {
+        $null=Wait-For {Find-Control $name -Type $menuItem} "More row '$name'"
+    }
+    Save-MenuWindows 'more'
+    $cast=Find-Control 'Cast to device' -Type $menuItem
+    $invoke=$null
+    if($cast.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){throw 'Unavailable cast advertises Invoke.'}
+    Invoke-BranchHover 'Advanced controls' {
+        $null=Wait-For {Find-Control 'Original player tools (separate window)' -Type $menuItem} 'hover on Advanced controls'
+        Check-Pair 'More options' 'Advanced controls'
+    }
+    $null=Invoke-Control 'Original player tools (separate window)' -Type $menuItem
+    foreach($name in 'VLC tools','MPC-HC tools') {$null=Wait-For {Find-Control $name -Type $menuItem} $name}
+    Check-Pair 'Advanced controls' 'Original player tools (separate window)'
+    Save-MenuWindows 'original-tools'
+    Close-TransportMenu
+    $proof.checks.Add('More exposes actual commands, disabled cast and both nested original-tool choices')
+    $null=Invoke-Control 'Languages and subtitles' -Type $button
+    $null=Wait-For {Find-Control 'Open subtitle file…' -Enabled -Type $menuItem} 'subtitle file choice'
+    Invoke-BranchHover 'Audio track' {
+        $null=Wait-For {@(Read-Choices).Count -ge 3} 'three audio tracks on hover'
+        Check-Pair 'Languages and subtitles' 'Audio track'
+    }
+    $audio=@(Read-Choices|ForEach-Object {$_.Current.Name})
+    foreach($label in 'English','French','Commentary'){if(!($audio -match $label)){throw "Missing $label audio track: $audio"}}
+    $proof.checks.Add('Hover opens Audio track with all three fixture stream names')
+    Send-OwnedKey 0x25
+    Send-OwnedKey 0x24
+    Send-OwnedKey 0x28
+    Send-OwnedKey 0x27
+    $null=Wait-For {Find-Control 'Subtitles' -Type $menuType} 'Right arrow to open subtitle tracks'
+    Check-Pair 'Languages and subtitles' 'Subtitles'
+    Save-MenuWindows 'subtitles'
+    $saved=Wait-For { @(Read-Choices|Where-Object {Test-Selected $_.Current.Name $true $radio}) | Select-Object -First 1 } 'original checked subtitle'
+    $savedName=$saved.Current.Name
+    Send-OwnedKey 0x23
+    $last=Wait-For { @(Read-Choices|Where-Object {$_.Current.Name -match 'Vietnamese 80'}) | Select-Object -First 1 } 'last fixture track visible after End'
+    $lastName=$last.Current.Name
+    Save-MenuWindows 'subtitle-80'
+    $rect=$last.Current.BoundingRectangle
+    $panel=(Find-Control 'Subtitles' -Type $menuType).Current.BoundingRectangle
+    if($rect.Height -le 0 -or $rect.Top -lt $panel.Top-2 -or $rect.Bottom -gt $panel.Bottom+2){throw "Last track was not scrolled inside the menu: $rect in $panel."}
+    $before=@(Select-String -LiteralPath $trace -Pattern '^command SubtitleTrack -?\d+ accepted true$').Count
+    Send-OwnedKey 0x0d
+    $null=Wait-For {!(Find-Control 'Subtitles' -Type $menuType)} 'selection to dismiss the hierarchy'
+    Confirm-OpenSubtitle $lastName $before
+    $proof.checks.Add("End and Enter selected [$lastName]. A fresh engine list confirmed and revealed it.")
+    Send-OwnedKey 0x24
+    $null=Wait-For {Find-Control $savedName -Type $radio -Enabled} 'original selection after Home'
+    $null=Invoke-Control $savedName -Type $radio
+    $null=Wait-For {!(Find-Control 'Subtitles' -Type $menuType)} 'restored selection to dismiss the hierarchy'
+    Confirm-OpenSubtitle $savedName ($before+1)
+    Close-TransportMenu
+    $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} 'still-paused transport'
+    $proof.checks.Add("Restored [$savedName], closed every flyout and preserved paused playback")
 }
 
 function Test-Menus {
@@ -316,9 +685,37 @@ function Test-Menus {
         $null=Wait-For {Find-Control $name -Type $menuItem} "the compact $name group"
     }
     $null=Invoke-Control 'View' $menuItem
+    Mark-LibraryCapture 'compact-tools-open'
+    $openClock=[Diagnostics.Stopwatch]::StartNew()
     $null=Invoke-Control 'Tools' $menuItem
     $item=Wait-For {Find-Control 'Media properties' -Type $menuItem} 'compact Tools panel'
-    if(!$root.Current.BoundingRectangle.Contains($item.Current.BoundingRectangle)){throw 'The nested Tools panel is clipped.'}
+    $proof.compactTools=[ordered]@{firstRow=$item.Current.BoundingRectangle.ToString();firstMs=$openClock.ElapsedMilliseconds}
+    $state=@{geometry='';since=0}
+    $null=Wait-For {
+        $panel=Find-Control 'Tools' -Type ([System.Windows.Automation.ControlType]::Menu)
+        $row=Find-Control 'Media properties' -Type $menuItem
+        if(!$panel -or !$row){return $false}
+        $client=$root.Current.BoundingRectangle
+        $bounds=$panel.Current.BoundingRectangle
+        $line=$row.Current.BoundingRectangle
+        $proof.compactTools.client=$client.ToString()
+        $proof.compactTools.panel=$bounds.ToString()
+        $proof.compactTools.row=$line.ToString()
+        $proof.compactTools.elapsedMs=$openClock.ElapsedMilliseconds
+        if($bounds.IsEmpty -or $line.IsEmpty -or !$client.Contains($bounds) -or !$bounds.Contains($line)){
+            $state.geometry=''
+            return $false
+        }
+        $current="$bounds|$line"
+        if($current -ne $state.geometry){
+            $state.geometry=$current
+            $state.since=$openClock.ElapsedMilliseconds
+            return $false
+        }
+        return $openClock.ElapsedMilliseconds-$state.since -ge 55 -and
+            (![GpuiWindowKeys]::ClientAnimations() -or $openClock.ElapsedMilliseconds -ge 250)
+    } 'the complete compact Tools panel and row to settle inside the client' 2000
+    Mark-LibraryCapture 'compact-tools-settled'
     Send-OwnedKey 0x1b
     Send-OwnedKey 0x1b
     $proof.checks.Add('The minimum-width menu exposes six groups and keeps nested commands in bounds')
@@ -606,11 +1003,11 @@ function Test-Library {
     $before=(Get-FileHash -LiteralPath "$profile/userdata/playlists/empty.m3u8").Hash
     $null=Invoke-Control 'Add files'
     $dialog=Wait-For {
-        $dialogWindow=[GpuiWindowKeys]::FindDialog($player.Id)
+        $dialogWindow=[GpuiWindowKeys]::FindDialog($handle,$player.Id)
         if($dialogWindow -ne [IntPtr]::Zero){$dialogWindow}
     } 'the owned playlist file picker'
     if(![GpuiWindowKeys]::Close($dialog,$player.Id)){throw 'Could not cancel the owned file picker.'}
-    $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the canceled file picker'
+    $null=Wait-For { [GpuiWindowKeys]::FindDialog($handle,$player.Id) -eq [IntPtr]::Zero } 'the canceled file picker'
     if((Get-FileHash -LiteralPath "$profile/userdata/playlists/empty.m3u8").Hash -ne $before){
         throw 'Canceling the picker changed the playlist.'
     }
@@ -657,13 +1054,13 @@ function Test-Library {
 
     $null=Invoke-Control 'Add video folder'
     $dialog=Wait-For {
-        $dialogWindow=[GpuiWindowKeys]::FindDialog($player.Id)
+        $dialogWindow=[GpuiWindowKeys]::FindDialog($handle,$player.Id)
         if($dialogWindow -ne [IntPtr]::Zero){$dialogWindow}
     } 'the owned Add folder picker'
     if(![GpuiWindowKeys]::Close($dialog,$player.Id)){
         throw 'Could not cancel the owned folder picker.'
     }
-    $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the canceled folder picker'
+    $null=Wait-For { [GpuiWindowKeys]::FindDialog($handle,$player.Id) -eq [IntPtr]::Zero } 'the canceled folder picker'
     $null=Invoke-Control 'Refresh'
     $null=Wait-For {Find-Control 'Refresh' -Enabled} 'the refreshed Settings action'
     $proof.checks.Add('Settings opens and cancels the native folder picker and refreshes folders')
@@ -725,7 +1122,7 @@ $results=@(foreach($backend in $Engine) {
                 Select-String -LiteralPath $trace -Pattern "^$($proof.window)$" -Quiet
             }
         } "the app's $($proof.window) record"
-        if($FrameTool){
+        if($FrameTool -and !$Flyouts){
             'label,qpc'|Set-Content -LiteralPath "$folder/capture-marks.csv"
             $frame=[Diagnostics.ProcessStartInfo]::new($FrameTool)
             $frame.UseShellExecute=$false
@@ -734,7 +1131,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($Menus){Test-Menus}
+        if($Flyouts){Test-TransportFlyouts}
+        elseif($Menus){Test-Menus}
         elseif($Compact){Test-Compact}
         elseif($Library){Test-Library}
         else {
@@ -749,63 +1147,98 @@ $results=@(foreach($backend in $Engine) {
         $proof.checks.Add('Pause reflects the backend state')
         Assert-MenuBar
 
-        $null=Invoke-Control 'Languages and subtitles'
-        $null=Wait-For { Find-Control 'Choose subtitle file' -Enabled } 'the subtitle file choice'
-        $null=Wait-For { Find-Control 'Subtitles' } 'the subtitle section'
-        $null=Wait-For { Find-Control 'Audio' -Type ([System.Windows.Automation.ControlType]::Text) } 'the audio section'
+        $button=[System.Windows.Automation.ControlType]::Button
+        $menuItem=[System.Windows.Automation.ControlType]::MenuItem
+        $menuType=[System.Windows.Automation.ControlType]::Menu
+        $radio=[System.Windows.Automation.ControlType]::RadioButton
+        $proof.subtitleExpansions=[System.Collections.Generic.List[object]]::new()
+        $proof.subtitleProviderErrors=[System.Collections.Generic.List[object]]::new()
+        function Open-SubtitleChoices {
+            $null=Invoke-Control 'Languages and subtitles' -Type $button
+            Expand-OwnedSubtitleBranch
+        }
         if($backend -eq 'mpc-native'){
-            $null=Invoke-Control 'Subtitle styles (MPC text)'
-            $null=Invoke-Control 'Yellow on black'
+            $null=Invoke-Control 'Subtitle' -Type $menuItem
+            $null=Invoke-Control 'Subtitle styles (MPC text)' -Type $menuItem
+            $null=Invoke-Control 'Yellow on black' -Type $radio
             $styleFile=Join-Path $profile 'userdata/caption-style.txt'
             $null=Wait-For { (Read-ProfileText $styleFile) -eq 'yellow' } 'the saved style'
-            $null=Invoke-Control 'Languages and subtitles'
-            $null=Invoke-Control 'Subtitle styles (MPC text)'
-            $null=Wait-For { Test-Selected 'Yellow on black' $true } 'the selected style'
-            $null=Invoke-Control 'Default'
+            $null=Invoke-Control 'Subtitle' -Type $menuItem
+            $null=Invoke-Control 'Subtitle styles (MPC text)' -Type $menuItem
+            $null=Wait-For { Test-Selected 'Yellow on black' $true $radio } 'the selected style'
+            $null=Invoke-Control 'Default' -Type $radio
             $null=Wait-For { (Read-ProfileText $styleFile) -eq 'default' } 'the restored style'
             $proof.checks.Add('Native MPC text styles save, expose the checked choice and reset')
-            $null=Invoke-Control 'Languages and subtitles'
         }
-        $null=Invoke-Control 'Choose subtitle file'
+        $null=Invoke-Control 'Languages and subtitles' -Type $button
+        $null=Wait-For { Find-Control 'Audio track' -Type $menuItem } 'the audio track branch'
+        $null=Wait-For { Find-Control 'Subtitles' -Type $menuItem } 'the subtitles branch'
+        $null=Invoke-Control 'Open subtitle file…' -Type $menuItem
         $dialog=Wait-For {
-            $picker=[GpuiWindowKeys]::FindDialog($player.Id)
+            $picker=[GpuiWindowKeys]::FindDialog($handle,$player.Id)
             if($picker -ne [IntPtr]::Zero){$picker}
         } 'the owned subtitle picker'
+        $proof.subtitlePicker=Read-OwnedWindow $dialog
         if(![GpuiWindowKeys]::Close($dialog,$player.Id)){throw 'Could not cancel the subtitle picker.'}
-        $null=Wait-For { [GpuiWindowKeys]::FindDialog($player.Id) -eq [IntPtr]::Zero } 'the dismissed subtitle picker'
-        $proof.checks.Add('Grouped language menu opens and cancels the subtitle picker while paused')
+        $null=Wait-For { [GpuiWindowKeys]::FindDialog($handle,$player.Id) -eq [IntPtr]::Zero -and [GpuiWindowKeys]::EnabledOwner($handle,$player.Id) } 'the dismissed subtitle picker and enabled owner'
+        $proof.checks.Add('Languages and subtitles opens its owned file picker and cancels while paused')
         if($Subtitled){
-            # Use a generated fixture with one embedded text track. Read its
-            # engine-specific name, switch away, and restore the original.
-            $radio=[System.Windows.Automation.ControlType]::RadioButton
-            $null=Invoke-Control 'Subtitle'
-            $null=Invoke-Control 'Subtitle track'
-            $null=Wait-For {Find-Control 'Off' -Type $radio} 'subtitle off choice'
-            $tracks=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-                [System.Windows.Automation.PropertyCondition]::new(
-                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,$radio))
-            $names=@($tracks | Where-Object { $_.Current.ProcessId -eq $player.Id -and
-                $_.Current.Name -ne 'Off' } | ForEach-Object {$_.Current.Name})
+            $submenu=Open-SubtitleChoices
+            $offName=Wait-For {
+                foreach($name in 'Off','Disable','Disabled','No subtitles'){
+                    if(Find-Control $name -Type $radio){return $name}
+                }
+            } 'the backend subtitle off choice'
+            $condition=[System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,$radio)
+            $names=@($submenu.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition) |
+                Where-Object { $_.Current.ProcessId -eq $player.Id -and $_.Current.IsEnabled -and $_.Current.Name -ne $offName } |
+                ForEach-Object {$_.Current.Name})
             if($names.Count -ne 1){throw 'Expected exactly one embedded subtitle choice.'}
-            $choices=if(Test-Selected 'Off' $true $radio){@($names[0],'Off')}else{@('Off',$names[0])}
+            $choices=if(Test-Selected $offName $true $radio){@($names[0],$offName)}else{@($offName,$names[0])}
             foreach($name in $choices){
                 $null=Invoke-Control $name -Type $radio
-                $null=Wait-For { !(Find-Control 'Off' -Type $radio) } 'dismissal after a change of track'
-                # Enumerate fresh choices after the asynchronous worker replies.
+                $null=Wait-For { !(Find-Control $offName -Type $radio) } 'dismissal after a change of track'
                 $confirmed=$false
                 for($attempt=0;$attempt -lt 12;$attempt++){
                     Start-Sleep -Milliseconds 125
-                    $null=Invoke-Control 'Languages and subtitles'
-                    $null=Wait-For {Find-Control 'Off' -Type $radio} 'refreshed track menu'
+                    $null=Open-SubtitleChoices
+                    $null=Wait-For {Find-Control $offName -Type $radio} 'fresh backend track list'
                     if(Test-Selected $name $true $radio){$confirmed=$true;break}
-                    $null=Invoke-Control 'Languages and subtitles'
-                    $null=Wait-For { !(Find-Control 'Off' -Type $radio) } 'dismissal before retry'
+                    $null=Invoke-Control 'Languages and subtitles' -Type $button
+                    $null=Wait-For { !(Find-Control $offName -Type $radio) } 'dismissal before retry'
                 }
                 if(!$confirmed){throw "The backend did not confirm the requested subtitle $name."}
             }
-            $null=Invoke-Control 'Languages and subtitles'
-            $proof.checks.Add('Embedded track and Off both confirmed by a fresh engine track list')
+            $null=Invoke-Control 'Languages and subtitles' -Type $button
+            $proof.checks.Add('Owned subtitle choices switch the embedded stream and restore the original engine selection')
         }
+
+        $null=Invoke-Control 'More options' -Type $button
+        $null=Wait-For {Find-Control 'Speed' -Type $menuItem -Enabled} 'available transport speed'
+        $equalizer=Wait-For {Find-Control 'Equalizer' -Type $menuItem} 'transport equalizer capability'
+        $proof.transportEqualizerEnabled=$equalizer.Current.IsEnabled
+        if($backend -eq 'vlc' -and !$proof.transportEqualizerEnabled){throw 'VLC did not expose its working equalizer.'}
+        $null=Invoke-Control 'Properties' -Type $menuItem
+        $info=Wait-For {
+            $hwnd=[GpuiWindowKeys]::FindDialog($handle,$player.Id)
+            if($hwnd -ne [IntPtr]::Zero){$hwnd}
+        } 'the owned media properties dialog'
+        $proof.propertiesDialog=Read-OwnedWindow $info
+        $dialogTree=[System.Windows.Automation.AutomationElement]::FromHandle($info)
+        $mediaCaption=[System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,'Media properties')
+        $null=Wait-For { $dialogTree.FindFirst([System.Windows.Automation.TreeScope]::Subtree,$mediaCaption) } 'media properties dialog content'
+        $confirm=[System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$button),
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'OK'))
+        $ok=Wait-For {
+            $control=$dialogTree.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$confirm)
+            if($control -and $control.Current.ProcessId -eq $player.Id -and $control.Current.IsEnabled){$control}
+        } 'the actual OK button in the owned properties dialog'
+        $ok.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null=Wait-For { [GpuiWindowKeys]::FindDialog($handle,$player.Id) -eq [IntPtr]::Zero } 'the dismissed properties dialog'
+        $proof.checks.Add('More options opens the verified media properties dialog')
 
         foreach($menu in @(
             @('Media','Open file(s)…'),
@@ -849,8 +1282,8 @@ $results=@(foreach($backend in $Engine) {
         $null=Wait-For { [Math]::Abs((Read-Position)-($forward-10)) -lt 1.1 } 'backward skip position'
         $proof.checks.Add('Forward 30 and back 10 update the paused position')
 
-        $null=Invoke-Control 'Playback'
-        $speed=Invoke-Control 'Speed'
+        $null=Invoke-Control 'More options' -Type $button
+        $speed=Invoke-Control 'Speed' -Type $menuItem
         $rate=Wait-For { Find-Control '1.5×' -Enabled } 'the speed submenu'
         $anchor=$speed.Current.BoundingRectangle
         $option=$rate.Current.BoundingRectangle
@@ -880,8 +1313,8 @@ $results=@(foreach($backend in $Engine) {
         $proof.checks.Add('Audio options change and restore mute')
 
         if($backend -eq 'vlc') {
-            $null=Invoke-Control 'Audio'
-            $null=Invoke-Control 'Equalizer'
+            $null=Invoke-Control 'More options' -Type $button
+            $null=Invoke-Control 'Equalizer' -Type $menuItem
             $null=Invoke-Control 'Enable equalizer'
             $null=Invoke-Control 'Apply'
             $null=Wait-For { (-not (Find-Control 'Apply')) } 'equalizer acknowledgement'
@@ -953,7 +1386,7 @@ $results=@(foreach($backend in $Engine) {
     $proof
     if($null -eq $proof.exit){break}
 })
-$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;
+$report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;flyouts=[bool]$Flyouts;
     shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;

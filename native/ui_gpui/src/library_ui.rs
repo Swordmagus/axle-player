@@ -731,13 +731,14 @@ pub(crate) fn show_properties(
             }
         }
     }
-    drop(window.prompt(
+    let dismissed = window.prompt(
         gpui::PromptLevel::Info,
         "Properties",
         Some(&detail),
         &["OK"],
         cx,
-    ));
+    );
+    cx.spawn(async move |_, _| { let _ = dismissed.await; }).detach();
 }
 
 fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
