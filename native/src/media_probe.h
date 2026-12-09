@@ -10,7 +10,15 @@ struct FileChapter { double seconds; std::wstring name; };
 struct VideoStreamDetails {
     size_t index=0; // MediaInfo video-stream index, not a backend playback-track ID.
     std::wstring id,title,codec,width,height,bitDepth,transfer,primaries,hdrFormat,dolbyVisionProfile;
-    bool pq=false,hlg=false,dolbyVision=false;
+    bool pq=false,hlg=false,dolbyVision=false,defaultTrack=false,encrypted=false;
+    std::wstring hdrCompatibility;
+};
+struct ProbeBudget {
+    static constexpr unsigned maxBytes=1024*1024;
+    static constexpr unsigned maxReads=16;
+    static constexpr unsigned maxMilliseconds=80;
+    unsigned bytesRead=0, reads=0;
+    bool limited=false;
 };
 struct MediaDetails {
     bool available=false;
@@ -24,6 +32,7 @@ struct MediaDetails {
     // Legacy fields above remain stream zero; flags never imply display output.
     std::vector<VideoStreamDetails> videoDetails;
     bool videoDetailsTruncated=false;
+    bool encrypted=false;
     std::vector<FileChapter> chapters;
 };
 // Blocking, read-only local-file probe. Run on a worker, never in the UI event handler.
@@ -35,7 +44,7 @@ public:
     ~MediaProbe();
     MediaProbe(const MediaProbe&)=delete;
     MediaProbe& operator=(const MediaProbe&)=delete;
-    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false);
+    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false, ProbeBudget* budget=nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

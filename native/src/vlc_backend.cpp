@@ -339,7 +339,7 @@ bool VlcBackend::open(const std::wstring& path, HWND video, HWND, std::wstring& 
     if (!std::filesystem::exists(impl_->runtime / L"libvlc.dll") ||
         !std::filesystem::exists(impl_->runtime / L"libvlccore.dll") ||
         !std::filesystem::exists(impl_->runtime / L"plugins")) {
-        error = L"The app-local VLC runtime or its plugins are missing."; return false;
+        openingOrigin_=MEDIA_ORIGIN(runtimeMissing); error = L"The app-local VLC runtime or its plugins are missing."; return false;
     }
     if (path.empty() || path.find(L'\0') != std::wstring::npos) {
         error = L"Choose a valid media file or network location.";
@@ -349,7 +349,7 @@ bool VlcBackend::open(const std::wstring& path, HWND video, HWND, std::wstring& 
     try {
         if (!isLocation(path)) {
             source = std::filesystem::absolute(path).wstring();
-            if (!std::filesystem::exists(source)) { error = L"The selected media could not be found."; return false; }
+            if (!std::filesystem::exists(source)) { openingOrigin_=MEDIA_ORIGIN(sourceUnavailable); error = L"The selected media could not be found."; return false; }
         }
     } catch (const std::exception& exception) { error = wide(exception.what()); return false; }
     shutdown();
@@ -393,7 +393,11 @@ Snapshot VlcBackend::poll() {
     case libvlc_Playing: state.status = Status::playing; break;
     case libvlc_Paused: state.status = Status::paused; break;
     case libvlc_Ended: state.status = Status::ended; break;
-    case libvlc_Error: state.status = Status::error; break;
+    case libvlc_Error:
+        state.status = Status::error;
+        state.origin=MEDIA_ORIGIN(decoderOrOutput);
+        diagnosticSink_.publish(state.origin);
+        break;
     case libvlc_Stopped: state.status = Status::stopped; break;
     default: break;
     }

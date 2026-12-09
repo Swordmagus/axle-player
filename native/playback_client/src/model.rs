@@ -179,7 +179,7 @@ impl PlaybackState {
     pub fn video_source(&self) -> Option<Surface> {
         let width = self.extent >> 16;
         let height = self.extent & 0xffff;
-        (self.ready() && !self.retired() && self.surface != 0 && width != 0 && height != 0)
+        ((self.ready() || self.opening()) && !self.retired() && self.surface != 0 && width != 0 && height != 0)
             .then_some(Surface {
                 handle: self.surface,
                 generation: self.surface_generation,

@@ -309,8 +309,10 @@ class IsolatedVlcBackend final:public Backend {
             }
             if(packet->op==wire::Op::status) {
                 auto observed=wire::readStatus(packet->payload);
+                if (observed.status==Status::error) observed.origin=MEDIA_ORIGIN(workerReported);
                 std::lock_guard lock(mutex_);
                 if(!closing_.load()) {
+                    if (observed.origin) diagnosticSink_.publish(observed.origin);
                     notificationPending_=notificationPending_ || meaningfulStatusChange(state_,observed);
                     state_=std::move(observed);
                 }
@@ -347,7 +349,15 @@ class IsolatedVlcBackend final:public Backend {
                 if(recent.size()==acknowledgementBound) recent.erase(recent.begin());
                 recent.push_back({packet->request,static_cast<std::uint32_t>(ack.command),ack.result});
                 if(ack.command==wire::Op::open && ack.result!=wire::ackBooleanTrue && !closing_.load()) {
-                    state_.status=Status::error;if(state_.error.empty())state_.error=L"The isolated VLC worker rejected the media source.";
+                    state_.status=Status::error;
+                    if (!state_.origin) state_.origin=MEDIA_ORIGIN(sourceRejected);
+                    diagnosticSink_.publish(state_.origin);
+                    if (state_.error.empty()) state_.error=L"The isolated VLC worker rejected the media source.";
+                }
+                if (!closing_.load() && ack.result==wire::ackBooleanFalse &&
+                    (ack.command==wire::Op::chooseNavigation || ack.command==wire::Op::setEqualizer)) {
+                    auto origin=MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected);
+                    diagnosticSink_.publish(origin);
                 }
                 SetEvent(acknowledged_);
                 return TRUE;
@@ -355,7 +365,13 @@ class IsolatedVlcBackend final:public Backend {
             if(packet->op==wire::Op::error) {
                 wire::Reader in(packet->payload);auto error=in.string();in.done();
                 std::lock_guard lock(mutex_);
-                if(!closing_.load()) {state_.status=Status::error;state_.error=std::move(error);notificationPending_=true;}
+                if (!closing_.load()) {
+                    state_.status=Status::error;
+                    state_.origin=MEDIA_ORIGIN(workerReported);
+                    diagnosticSink_.publish(state_.origin);
+                    state_.error=std::move(error);
+                    notificationPending_=true;
+                }
                 return TRUE;
             }
             rejectProtocol();return FALSE;
@@ -442,8 +458,15 @@ class IsolatedVlcBackend final:public Backend {
         auto result=waitOptional(*request,operation);
         return result && result->op==operation && result->result==wire::ackBooleanTrue;
     }
-    void failure(std::wstring error) noexcept {
-        try {std::lock_guard lock(mutex_);state_.status=Status::error;state_.error=std::move(error);notificationPending_=true;}catch(...){}
+    void failure(std::wstring error, diagnostic::Origin origin) noexcept {
+        try {
+            std::lock_guard lock(mutex_);
+            state_.status=Status::error;
+            state_.origin=origin;
+            diagnosticSink_.publish(state_.origin);
+            state_.error=std::move(error);
+            notificationPending_=true;
+        } catch (...) {}
     }
     enum class Delivery { accepted, refused, unknown };
     Delivery send(wire::Packet const& packet, bool retry=false) {
@@ -537,7 +560,8 @@ class IsolatedVlcBackend final:public Backend {
         PROCESS_INFORMATION child{};
         if(!CreateProcessW(executable_.c_str(),line.data(),nullptr,nullptr,FALSE,
             CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT,nullptr,executable_.parent_path().c_str(),&startup,&child)) {
-            failure(L"Cannot launch the isolated VLC worker ("+std::to_wstring(GetLastError())+L").");return false;
+            const auto code=GetLastError();
+            failure(L"Cannot launch the isolated VLC worker ("+std::to_wstring(code)+L").",MEDIA_ORIGIN(workerLaunch).with(diagnostic::Code::win32,code));return false;
         }
         process_=child.hProcess;pid_=child.dwProcessId;job_=CreateJobObjectW(nullptr,nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -545,7 +569,7 @@ class IsolatedVlcBackend final:public Backend {
         {std::lock_guard lock(mutex_);diagnostics_.processId=pid_;}
         if(!jobAssigned_) {
             const auto code=GetLastError();terminationSent_=TerminateProcess(process_,ERROR_PROCESS_ABORTED)!=FALSE;CloseHandle(child.hThread);
-            failure(L"Cannot establish exclusive VLC worker job ownership ("+std::to_wstring(code)+L").");
+            failure(L"Cannot establish exclusive VLC worker job ownership ("+std::to_wstring(code)+L").",MEDIA_ORIGIN(workerLaunch).with(diagnostic::Code::win32,code));
             closing_.store(true);closeAt_=GetTickCount64();return true;
         }
         if (surface_ && (!DuplicateHandle(GetCurrentProcess(),surface_,process_,&childSurface_,0,FALSE,DUPLICATE_SAME_ACCESS) ||
@@ -553,12 +577,12 @@ class IsolatedVlcBackend final:public Backend {
                          !DuplicateHandle(GetCurrentProcess(),surfaceExtent_,process_,&childExtent_,FILE_MAP_WRITE,FALSE,0))) {
             terminationSent_=TerminateProcess(process_,ERROR_PROCESS_ABORTED)!=FALSE;
             CloseHandle(child.hThread);
-            failure(L"Cannot transfer the private video composition surface to the VLC worker.");
+            failure(L"Cannot transfer the private video composition surface to the VLC worker.",MEDIA_ORIGIN(workerLaunch));
             closing_.store(true);closeAt_=GetTickCount64();return true;
         }
         auto resumed=ResumeThread(child.hThread);CloseHandle(child.hThread);
         if(resumed==DWORD(-1)) {
-            failure(L"Cannot resume the owned VLC worker.");
+            failure(L"Cannot resume the owned VLC worker.",MEDIA_ORIGIN(workerLaunch));
             closing_.store(true);
             closeAt_=GetTickCount64();
             terminateOwnedWorker(closeAt_);
@@ -567,7 +591,7 @@ class IsolatedVlcBackend final:public Backend {
     }
     bool recordWorkerExit() {
         DWORD exitCode{};
-        GetExitCodeProcess(process_,&exitCode);
+        const bool hasExitCode=GetExitCodeProcess(process_,&exitCode)!=FALSE;
         std::lock_guard lock(mutex_);
         diagnostics_.exitConfirmed=true;
         diagnostics_.processExitCode=exitCode;
@@ -576,6 +600,9 @@ class IsolatedVlcBackend final:public Backend {
         for(auto& unknown:diagnostics_.outcomeUnknown) unknown.workerExited=true;
         if(!closing_.load()) {
             state_.status=Status::error;
+            const auto origin=MEDIA_ORIGIN(workerExit);
+            state_.origin=hasExitCode ? origin.with(diagnostic::Code::processExit,exitCode) : origin;
+            diagnosticSink_.publish(state_.origin);
             state_.error=L"The isolated VLC worker exited ("+std::to_wstring(exitCode)+L").";
         } else if(state_.status!=Status::error) {
             state_.status=Status::stopped;
@@ -595,7 +622,7 @@ class IsolatedVlcBackend final:public Backend {
             std::lock_guard lock(mutex_);
             diagnostics_.forcedTermination=true;
         } else {
-            if(!nextTerminationRetry_) failure(L"The owned VLC worker could not finish cleanup; ownership is retained.");
+            if(!nextTerminationRetry_) failure(L"The owned VLC worker could not finish cleanup; ownership is retained.",MEDIA_ORIGIN(retirement));
             nextTerminationRetry_=now+1000;
         }
     }
@@ -630,9 +657,9 @@ class IsolatedVlcBackend final:public Backend {
         try {
             WNDCLASSW type{};type.lpfnWndProc=windowProc;type.hInstance=GetModuleHandleW(nullptr);
             type.lpszClassName=L"MediaPlayer.IsolatedVlc.Ipc.v1";
-            if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) {failure(L"Cannot register the VLC IPC window.");finish();return;}
+            if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) {failure(L"Cannot register the VLC IPC window.",MEDIA_ORIGIN(workerLaunch));finish();return;}
             endpoint_.store(CreateWindowExW(0,type.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,type.hInstance,this));
-            if(!endpoint_.load()) {failure(L"Cannot create the VLC IPC window.");finish();return;}
+            if(!endpoint_.load()) {failure(L"Cannot create the VLC IPC window.",MEDIA_ORIGIN(workerLaunch));finish();return;}
             if(!launch()) {
                 if(closing_.load()) {std::lock_guard lock(mutex_);state_.status=Status::stopped;diagnostics_.exitConfirmed=true;}
                 finish();return;
@@ -646,14 +673,14 @@ class IsolatedVlcBackend final:public Backend {
                     break;
                 }
                 if(waited==WAIT_FAILED) {
-                    failure(L"The owned VLC worker process wait failed.");
+                    failure(L"The owned VLC worker process wait failed.",MEDIA_ORIGIN(workerTransport));
                     closing_.store(true);
                     retainFaultedWorker(finalDestruction);
                     break;
                 }
                 auto now=GetTickCount64();
                 if(!closing_.load() && !worker_ && now-launched_>=startupBudgetMs) {
-                    failure(L"The isolated VLC worker did not connect within the startup budget.");closing_.store(true);
+                    failure(L"The isolated VLC worker did not connect within the startup budget.",MEDIA_ORIGIN(workerTimeout));closing_.store(true);
                 }
                 if(closing_.load()) {
                     {std::lock_guard lock(mutex_);diagnostics_.closing=true;expireEqualizerLocked(UINT64_MAX);}
@@ -714,7 +741,7 @@ class IsolatedVlcBackend final:public Backend {
                                 SetEvent(acknowledged_);
                                 break;
                             }
-                            if (packet.op==wire::Op::open) failure(L"The VLC worker rejected the open request.");
+                            if (packet.op==wire::Op::open) failure(L"The VLC worker rejected the open request.",MEDIA_ORIGIN(sourceRejected));
                             {std::lock_guard lock(mutex_);++diagnostics_.rejected;}
                             break;
                         }
@@ -727,7 +754,7 @@ class IsolatedVlcBackend final:public Backend {
             }
         } catch(...) {
             debugCaughtBackendException("VLC transport: ");
-            failure(L"An isolated VLC transport error occurred.");
+            failure(L"An isolated VLC transport error occurred.",MEDIA_ORIGIN(workerTransport));
             closing_.store(true);
             {std::lock_guard lock(mutex_);diagnostics_.closing=true;expireEqualizerLocked(UINT64_MAX);}
             retainFaultedWorker(finalDestruction);
@@ -765,7 +792,9 @@ public:
             error=L"A source and parent-owned video/controller windows are required.";return false;
         }
         std::error_code ec;
-        if(!std::filesystem::is_regular_file(executable_,ec) || ec) {error=L"The app-local VLC worker executable is missing.";return false;}
+        if(!std::filesystem::is_regular_file(executable_,ec) || ec) {openingOrigin_=MEDIA_ORIGIN(runtimeMissing);
+            if (ec && ec.category()==std::system_category()) openingOrigin_=openingOrigin_.with(diagnostic::Code::win32,ec.value());
+            error=L"The app-local VLC worker executable is missing.";return false;}
         for (unsigned attempt=0; attempt<3; ++attempt) {
             GUID nonce{};
             if (FAILED(CoCreateGuid(&nonce))) break;

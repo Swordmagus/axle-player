@@ -1097,18 +1097,21 @@ index ad733bd..47a7a69 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..1026be2 100644
+index d7511dc..d9d197e 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
-@@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+@@ -29,8 +29,10 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
  pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
  pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
  pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
 +const WM_GPUI_SYNC_CLIENT_SIZE: u32 = WM_USER + 12;
  
  const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
++pub(crate) const FRAME_DEMAND_TIMER_ID: usize = 2;
  
-@@ -93,14 +94,50 @@ impl WindowsWindowInner {
+ /// Coordinates window draws on the UI thread. Owned by the platform and
+ /// shared with every window (like `WindowsPlatformState::cursor_visible`),
+@@ -93,14 +95,50 @@ impl WindowsWindowInner {
              // whichever window was active before the click. If that handler consumes the
              // press, `DefWindowProc` never sees it, so the window is never activated at all.
              // So, let's eagerly activate the window.
@@ -1163,7 +1166,7 @@ index d7511dc..1026be2 100644
              WM_TIMER => self.handle_timer_msg(handle, wparam),
              WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
              WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-@@ -153,7 +190,19 @@ impl WindowsWindowInner {
+@@ -153,7 +191,19 @@ impl WindowsWindowInner {
              WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
              WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
              WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -1184,7 +1187,7 @@ index d7511dc..1026be2 100644
              WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
              WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
              DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
-@@ -220,7 +269,7 @@ impl WindowsWindowInner {
+@@ -220,7 +270,7 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -1193,7 +1196,7 @@ index d7511dc..1026be2 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +277,134 @@ impl WindowsWindowInner {
+@@ -228,52 +278,134 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -1360,7 +1363,22 @@ index d7511dc..1026be2 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -325,6 +456,17 @@ impl WindowsWindowInner {
+@@ -302,7 +434,13 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+-        if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
++        if wparam.0 == FRAME_DEMAND_TIMER_ID {
++            unsafe { KillTimer(Some(handle), FRAME_DEMAND_TIMER_ID) }.log_err();
++            if self.state.frame_wake.take_timer() && is_window_presentable(handle) {
++                self.draw_requested_window(handle, false, FrameRequestSource::LocalSchedule);
++            }
++            Some(0)
++        } else if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
+             let mut runnables = self.main_receiver.clone().try_iter();
+             while let Some(Ok(runnable)) = runnables.next() {
+                 WindowsDispatcher::execute_runnable(runnable);
+@@ -325,6 +463,17 @@ impl WindowsWindowInner {
      }
  
      fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
@@ -1378,7 +1396,7 @@ index d7511dc..1026be2 100644
          let callback = { self.state.callbacks.close.take() };
          // Re-enable parent window if this was a modal dialog
          if let Some(parent_hwnd) = self.parent_hwnd {
-@@ -350,6 +492,7 @@ impl WindowsWindowInner {
+@@ -350,6 +499,7 @@ impl WindowsWindowInner {
      }
  
      fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
@@ -1386,7 +1404,7 @@ index d7511dc..1026be2 100644
          self.start_tracking_mouse(handle, TME_LEAVE);
          self.restore_cursor_after_hide();
  
-@@ -375,7 +518,7 @@ impl WindowsWindowInner {
+@@ -375,7 +525,7 @@ impl WindowsWindowInner {
          // repaints under the cursor (e.g. command palette opening). These are not
          // real mouse movements and should not move the editor cursor or clobber
          // selections. A real move always has a different position OR a button held.
@@ -1395,7 +1413,7 @@ index d7511dc..1026be2 100644
              return Some(1);
          }
          self.state.mouse_position.set(new_position);
-@@ -396,6 +539,25 @@ impl WindowsWindowInner {
+@@ -396,6 +546,25 @@ impl WindowsWindowInner {
  
      fn handle_mouse_leave_msg(&self) -> Option<isize> {
          self.state.hovered.set(false);
@@ -1421,7 +1439,7 @@ index d7511dc..1026be2 100644
          // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
          // the flag for tight `is_cursor_visible()` semantics.
          self.state.cursor_visible.store(true, Ordering::Relaxed);
-@@ -780,21 +942,118 @@ impl WindowsWindowInner {
+@@ -780,21 +949,118 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -1549,7 +1567,7 @@ index d7511dc..1026be2 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -805,7 +1064,7 @@ impl WindowsWindowInner {
+@@ -805,7 +1071,7 @@ impl WindowsWindowInner {
              .a11y
              .try_borrow_mut()
              .ok()
@@ -1558,7 +1576,15 @@ index d7511dc..1026be2 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -883,7 +1142,9 @@ impl WindowsWindowInner {
+@@ -821,6 +1087,7 @@ impl WindowsWindowInner {
+         // (especially the Alt key) because Windows doesn't always send key-up events to
+         // windows that have lost focus.
+         if activated {
++            self.report_visibility();
+             this.state.last_reported_modifiers.set(None);
+             this.state.last_reported_capslock.set(None);
+ 
+@@ -883,7 +1150,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -1569,7 +1595,7 @@ index d7511dc..1026be2 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1175,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1183,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -1581,7 +1607,7 @@ index d7511dc..1026be2 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,10 +1199,16 @@ impl WindowsWindowInner {
+@@ -943,10 +1207,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -1598,7 +1624,17 @@ index d7511dc..1026be2 100644
          let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
          if new_monitor.is_invalid() {
              log::error!("No monitor detected!");
-@@ -975,12 +1237,25 @@ impl WindowsWindowInner {
+@@ -961,6 +1231,9 @@ impl WindowsWindowInner {
+     // updating a window (e.g. a clipboard read during a draw pumps sent
+     // messages), so report the change after that update completes.
+     fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
++        self.state.frame_wake_delay.set(crate::frame_wake::FrameWake::delay_ms(
++            display.refresh_interval(),
++        ));
+         self.state.display.set(display);
+         let this = self.clone();
+         self.executor
+@@ -975,12 +1248,25 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
@@ -1625,7 +1661,7 @@ index d7511dc..1026be2 100644
              self.state
                  .callbacks
                  .hit_test_window_control
-@@ -1008,37 +1283,31 @@ impl WindowsWindowInner {
+@@ -1008,37 +1294,31 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -1684,7 +1720,7 @@ index d7511dc..1026be2 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1227,8 +1496,13 @@ impl WindowsWindowInner {
+@@ -1227,8 +1507,13 @@ impl WindowsWindowInner {
          lparam: LPARAM,
      ) -> Option<isize> {
          if wparam.0 != 0 {
@@ -1699,7 +1735,7 @@ index d7511dc..1026be2 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1526,10 @@ impl WindowsWindowInner {
+@@ -1252,12 +1537,10 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1716,7 +1752,7 @@ index d7511dc..1026be2 100644
                      configure_dwm_dark_mode(handle, new_appearance);
                  }
              }
-@@ -1265,6 +1537,13 @@ impl WindowsWindowInner {
+@@ -1265,6 +1548,13 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -1730,22 +1766,142 @@ index d7511dc..1026be2 100644
      fn handle_input_language_changed(&self) -> Option<isize> {
          unsafe {
              PostMessageW(
-@@ -1317,6 +1596,10 @@ impl WindowsWindowInner {
+@@ -1317,6 +1607,11 @@ impl WindowsWindowInner {
                      return;
                  }
                  this.state.last_visibility.set(Some(visibility));
 +                if visibility == WindowVisibility::Visible {
 +                    // Uncloaking does not require a WM_ACTIVATE or a layout change.
 +                    this.state.force_render_pending.set(true);
++                    this.wake_frame();
 +                }
                  if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
                      callback(visibility);
                      this.state.callbacks.visibility_change.set(Some(callback));
+@@ -1372,6 +1667,10 @@ impl WindowsWindowInner {
+ 
+     #[inline]
+     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
++        self.draw_requested_window(handle, force_render, FrameRequestSource::NativeCallback)
++    }
++
++    fn draw_requested_window(&self, handle: HWND, force_render: bool, source: FrameRequestSource) -> Option<isize> {
+         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
+             log::debug!("deferring re-entrant draw of window {handle:?}");
+             if force_render {
+@@ -1387,6 +1686,7 @@ impl WindowsWindowInner {
+             return Some(0);
+         };
+         let mut request_frame = self.state.callbacks.request_frame.take()?;
++        self.state.frame_wake.paint_started();
+ 
+         self.state.direct_manipulation.update();
+ 
+@@ -1406,10 +1706,12 @@ impl WindowsWindowInner {
+             // will rebuild the scene with fresh atlas textures.
+             self.state.renderer.borrow_mut().mark_drawable();
+         }
+-        let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
+-            (None, FrameRequestSource::NativeCallback),
+-            |(at, source)| (Some(at), source),
+-        );
++        let signal = self.state.frame_signal.take();
++        let (signal_at, signal_source) = if source == FrameRequestSource::LocalSchedule {
++            (None, source)
++        } else {
++            signal.map_or((None, source), |(at, source)| (Some(at), source))
++        };
+         request_frame(RequestFrameOptions {
+             require_presentation: false,
+             force_render,
+diff --git a/crates/gpui_windows/src/frame_wake.rs b/crates/gpui_windows/src/frame_wake.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/gpui_windows/src/frame_wake.rs
+@@ -0,0 +1,73 @@
++use std::{cell::Cell, time::Duration};
++
++/// One backup timer can cover multiple requests. A normal paint satisfies
++/// every request made before the callback, without scheduling another frame.
++#[derive(Default)]
++pub(crate) struct FrameWake {
++    timer_armed: Cell<bool>,
++    requested: Cell<bool>,
++}
++
++impl FrameWake {
++    pub(crate) fn request(&self) -> bool {
++        self.requested.set(true);
++        !self.timer_armed.replace(true)
++    }
++
++    pub(crate) fn paint_started(&self) {
++        self.requested.set(false);
++    }
++
++    pub(crate) fn take_timer(&self) -> bool {
++        self.timer_armed.set(false);
++        self.requested.replace(false)
++    }
++
++    pub(crate) fn delay_ms(refresh: Option<Duration>) -> u32 {
++        let refresh = refresh.unwrap_or(Duration::from_nanos(16_666_667));
++        // Let the ordinary compositor paint win. Windows enforces the minimum
++        // interval for a user timer; round up to avoid waking before two periods.
++        refresh
++            .saturating_mul(2)
++            .as_nanos()
++            .div_ceil(1_000_000)
++            .clamp(1, u128::from(u32::MAX)) as u32
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn missed_display_ticks_deliver_one_requested_frame_then_stop() {
++        let wake = FrameWake::default();
++        assert!(!wake.take_timer());
++        assert!(wake.request());
++        assert!(!wake.request());
++        assert!(wake.take_timer());
++        assert!(!wake.take_timer());
++    }
++
++    #[test]
++    fn native_paint_satisfies_demand_but_keeps_work_queued_during_paint() {
++        let wake = FrameWake::default();
++        assert!(wake.request());
++        wake.paint_started();
++        assert!(!wake.take_timer());
++        assert!(wake.request());
++        wake.paint_started();
++        assert!(!wake.request());
++        assert!(wake.take_timer());
++        assert!(!wake.take_timer());
++    }
++
++    #[test]
++    fn backup_uses_the_displays_refresh_period() {
++        assert_eq!(
++            FrameWake::delay_ms(Some(Duration::from_nanos(4_166_667))),
++            9
++        );
++        assert_eq!(FrameWake::delay_ms(None), 34);
++    }
++}
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
-index e7a45a0..4adea4a 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
-@@ -16,6 +16,8 @@ mod platform;
+@@ -11,11 +11,14 @@
+ mod dispatcher;
+ mod display;
+ mod events;
++mod frame_wake;
+ mod keyboard;
+ mod platform;
  mod system_notifications;
  mod system_settings;
  mod util;
@@ -1754,12 +1910,12 @@ index e7a45a0..4adea4a 100644
  mod vsync;
  mod window;
  mod wrapper;
-@@ -39,5 +41,7 @@ pub(crate) use window::*;
+@@ -39,5 +42,7 @@
  pub(crate) use wrapper::*;
  
  pub use platform::WindowsPlatform;
 +pub use display_color::uses_linear_composition;
-+pub use video_plane::{LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
++pub use video_plane::{PresentationProbe, PresentationStats, LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
  
  pub(crate) use windows::Win32::Foundation::HWND;
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
@@ -2008,10 +2164,9 @@ index e849773..f6541c9 100644
 +    return ui_output(polychrome_sprite_paint(input));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index 3418138..8c06471 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
-@@ -45,6 +45,11 @@ impl std::ops::Deref for WindowsWindow {
+@@ -45,6 +45,11 @@
  pub struct WindowsWindowState {
      pub origin: Cell<Point<Pixels>>,
      pub logical_size: Cell<Size<Pixels>>,
@@ -2023,7 +2178,16 @@ index 3418138..8c06471 100644
      pub min_size: Option<Size<Pixels>>,
      pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
      pub border_offset: WindowBorderOffset,
-@@ -73,6 +78,8 @@ pub struct WindowsWindowState {
+@@ -55,6 +60,8 @@
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    pub(crate) frame_wake: crate::frame_wake::FrameWake,
++    pub(crate) frame_wake_delay: Cell<u32>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -73,6 +80,8 @@
      /// and when a forced render was requested while another draw was in
      /// progress and had to be deferred.
      pub force_render_pending: Cell<bool>,
@@ -2032,22 +2196,22 @@ index 3418138..8c06471 100644
  
      pub click_state: ClickState,
      pub current_cursor: Cell<Option<HCURSOR>>,
-@@ -93,6 +100,14 @@ pub struct WindowsWindowState {
+@@ -91,6 +100,14 @@
+     hwnd: HWND,
+     pub(crate) a11y: RefCell<Option<A11yState>>,
      pub mouse_position: Cell<Point<Pixels>>,
- }
- 
++}
++
 +#[derive(Clone, Copy, PartialEq)]
 +pub(crate) struct ClientGeometry {
 +    pub(crate) size: Size<DevicePixels>,
 +    pub(crate) scale: f32,
 +    pub(crate) maximized: bool,
 +    pub(crate) fullscreen: bool,
-+}
-+
+ }
+ 
  pub(crate) struct WindowsWindowInner {
-     hwnd: HWND,
-     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
-@@ -162,6 +177,11 @@ impl WindowsWindowState {
+@@ -162,6 +179,11 @@
          Ok(Self {
              origin: Cell::new(origin),
              logical_size: Cell::new(logical_size),
@@ -2059,7 +2223,16 @@ index 3418138..8c06471 100644
              fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
              border_offset,
              appearance: Cell::new(appearance),
-@@ -180,6 +200,7 @@ impl WindowsWindowState {
+@@ -171,6 +193,8 @@
+             min_size,
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frame_wake: Default::default(),
++            frame_wake_delay: Cell::new(crate::frame_wake::FrameWake::delay_ms(display.refresh_interval())),
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -180,6 +204,7 @@
              last_visibility: Cell::new(None),
              renderer: RefCell::new(renderer),
              force_render_pending: Cell::new(false),
@@ -2067,7 +2240,31 @@ index 3418138..8c06471 100644
              click_state,
              current_cursor: Cell::new(current_cursor),
              cursor_visible,
-@@ -346,8 +367,14 @@ impl WindowsWindowInner {
+@@ -256,6 +281,23 @@
+ }
+ 
+ impl WindowsWindowInner {
++    pub(crate) fn wake_frame(&self) {
++        if self.state.last_visibility.get() == Some(WindowVisibility::Hidden)
++            || !self.state.frame_wake.request()
++        {
++            return;
++        }
++        let timer = unsafe {
++            SetTimer(Some(self.hwnd), FRAME_DEMAND_TIMER_ID, self.state.frame_wake_delay.get(), None)
++        };
++        if timer == 0 {
++            self.state.frame_wake.take_timer();
++            // A failed timer must not make future requests look armed.
++            unsafe { windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false).ok() }
++                .log_err();
++        }
++    }
++
+     /// Whether the window is being presented: shown and not minimized. Windows
+     /// has no notification for a window fully covered by other windows, so
+     /// that case reports `Visible`.
+@@ -346,8 +388,14 @@
                          }
                      }
                  };
@@ -2082,7 +2279,7 @@ index 3418138..8c06471 100644
                  unsafe {
                      SetWindowPos(
                          this.hwnd,
-@@ -360,6 +387,10 @@ impl WindowsWindowInner {
+@@ -360,6 +408,10 @@
                      )
                  }
                  .log_err();
@@ -2093,7 +2290,7 @@ index 3418138..8c06471 100644
              })
              .detach();
      }
-@@ -406,7 +437,8 @@ pub(crate) struct Callbacks {
+@@ -406,7 +458,8 @@
      pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
      pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
      pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
@@ -2103,7 +2300,7 @@ index 3418138..8c06471 100644
      pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
  }
  
-@@ -572,7 +604,9 @@ impl WindowsWindow {
+@@ -572,7 +625,9 @@
          register_drag_drop(&this)?;
          set_non_rude_hwnd(hwnd, true);
          configure_dwm_dark_mode(hwnd, appearance);
@@ -2114,7 +2311,27 @@ index 3418138..8c06471 100644
          let placement =
              retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
          if params.show {
-@@ -1017,7 +1051,14 @@ impl PlatformWindow for WindowsWindow {
+@@ -972,6 +1027,19 @@
+         self.state.callbacks.request_frame.set(Some(callback));
+     }
+ 
++    fn schedule_frame(&self) {
++        self.0.wake_frame();
++    }
++
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let window = Rc::downgrade(&self.0);
++        Some(Rc::new(move || {
++            if let Some(window) = window.upgrade() {
++                window.wake_frame();
++            }
++        }))
++    }
++
+     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+         self.state.callbacks.input.set(Some(callback));
+     }
+@@ -1017,7 +1085,14 @@
          self.state.callbacks.close.set(Some(callback));
      }
  
@@ -2130,7 +2347,7 @@ index 3418138..8c06471 100644
          self.0
              .state
              .callbacks
-@@ -1034,11 +1075,36 @@ impl PlatformWindow for WindowsWindow {
+@@ -1034,11 +1109,43 @@
      }
  
      fn draw(&self, scene: &Scene) {
@@ -2146,14 +2363,20 @@ index 3418138..8c06471 100644
 +            self.state.preparing_client_resize.get(),
 +        ) {
 +            Ok(color_changed) => {
++                if !self.state.preparing_client_resize.get() {
++                    crate::video_plane::observe_presentation(self.hwnd, None);
++                }
 +                self.state.last_draw_device_lost.set(None);
 +                if color_changed {
 +                    // This paint list used the previous output color space.
 +                    self.state.force_render_pending.set(true);
++                    self.schedule_frame();
 +                }
 +            }
 +            Err(error) => {
 +                let lost = renderer.composition_device_lost();
++                let code = error.downcast_ref::<windows::core::Error>().map(|e| e.code().0);
++                crate::video_plane::observe_presentation(self.hwnd, Some((lost, code)));
 +                let previous = self.state.last_draw_device_lost.replace(Some(lost));
 +                if previous != Some(lost) {
 +                    log::error!("Presenting window {:?} failed: {error:#}", self.hwnd);
@@ -2166,13 +2389,14 @@ index 3418138..8c06471 100644
 +                    // GPUI consumed the presentation request. Retry once at the
 +                    // next normal paint, including when the scene is now idle.
 +                    self.state.force_render_pending.set(true);
++                    self.schedule_frame();
 +                }
 +            }
 +        }
      }
  
      #[cfg(feature = "test-support")]
-@@ -1079,7 +1145,7 @@ impl PlatformWindow for WindowsWindow {
+@@ -1079,7 +1186,7 @@
  
      fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
          let action_handler = A11yActionHandler(callbacks.action);
@@ -2181,7 +2405,7 @@ index 3418138..8c06471 100644
  
          let adapter = accesskit_windows::Adapter::new(
              accesskit_windows::HWND(self.0.hwnd.0),
-@@ -1094,20 +1160,29 @@ impl PlatformWindow for WindowsWindow {
+@@ -1094,20 +1201,29 @@
          *self.state.a11y.borrow_mut() = Some(A11yState {
              adapter,
              activation_handler,
@@ -2215,7 +2439,7 @@ index 3418138..8c06471 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -1121,6 +1196,24 @@ impl PlatformWindow for WindowsWindow {
+@@ -1121,6 +1237,24 @@
  pub(crate) struct A11yState {
      pub(crate) adapter: accesskit_windows::Adapter,
      pub(crate) activation_handler: A11yActivationHandler,

@@ -98,8 +98,31 @@ impl Player {
         unsafe { mp_poll(self.handle.as_ptr(), &mut state) }.then_some(state)
     }
 
+    /// Latest native error (or warning) recorded in this generation.
+    pub fn native_diagnostic(&self) -> Option<crate::NativeDiagnostic> {
+        self.read_native_diagnostic(true, 0)
+    }
+
+    /// Oldest retained event after this sequence, including previous generations.
+    pub fn next_native_diagnostic(&self, after: u64) -> Option<crate::NativeDiagnostic> {
+        self.read_native_diagnostic(false, after)
+    }
+
+    fn read_native_diagnostic(&self, current: bool, after: u64) -> Option<crate::NativeDiagnostic> {
+        use crate::native_diagnostic::Raw;
+        let mut record=std::mem::MaybeUninit::<Raw>::uninit();
+        unsafe {
+            if !mp_native_diagnostic(self.handle.as_ptr(),current,after,record.as_mut_ptr()) { return None; }
+            record.assume_init().decode()
+        }
+    }
+
     pub fn scrub(&self, generation: u64, seconds: f64, final_target: bool) -> bool {
         unsafe { mp_scrub(self.handle.as_ptr(), generation, seconds, final_target) }
+    }
+
+    pub fn refine_scrub(&self, generation: u64, seconds: f64) -> bool {
+        unsafe { mp_refine_scrub(self.handle.as_ptr(), generation, seconds) }
     }
 
     pub fn seek_pending(&self, generation: u64) -> bool {

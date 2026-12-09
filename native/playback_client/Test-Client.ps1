@@ -29,7 +29,7 @@ foreach ($source in $hashes) {
         $_.Hash -eq $source.Hash
     })) { throw "The GPUI release did not record this revision of $suffix" }
 }
-$checks=@(Get-FileHash -LiteralPath "$PSScriptRoot/tests/bridge.rs",$PSCommandPath |
+$checks=@(Get-FileHash -LiteralPath "$PSScriptRoot/tests/bridge.rs","$PSScriptRoot/tests/native_diagnostic.rs",$PSCommandPath |
     Select-Object Path,Hash)
 $env:MEDIA_PLAYER_NATIVE_DIR=$native
 $env:MEDIA_PLAYER_BRIDGE_DIR=$bin

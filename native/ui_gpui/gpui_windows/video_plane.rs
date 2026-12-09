@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // DirectComposition playback layer for the pinned GPUI Windows renderer.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     fs::File,
     io::{BufWriter, Write},
+    rc::{Rc, Weak},
     sync::OnceLock,
     time::Duration,
 };
@@ -112,6 +113,62 @@ impl VideoScene {
 
 thread_local! {
     static VIDEO_SCENES: RefCell<HashMap<usize, VideoScene>> = RefCell::new(HashMap::new());
+    static PRESENTATION_PROBES: RefCell<HashMap<usize, Weak<Cell<PresentationStats>>>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct PresentationStats {
+    pub accepted: u64,
+    pub failed: u64,
+    pub device_losses: u64,
+    pub last_code: Option<i32>,
+    pub last_site: Option<&'static std::panic::Location<'static>>,
+}
+
+/// Counts renderer submissions for the owning HWND. A submission cannot prove
+/// physical scan-out. Register only the player window, never its transient menus.
+pub struct PresentationProbe {
+    hwnd: usize,
+    stats: Rc<Cell<PresentationStats>>,
+}
+
+impl PresentationProbe {
+    pub fn new(hwnd: usize) -> Self {
+        let stats = Rc::new(Cell::new(PresentationStats::default()));
+        PRESENTATION_PROBES.with_borrow_mut(|p| p.insert(hwnd, Rc::downgrade(&stats)));
+        Self { hwnd, stats }
+    }
+
+    pub fn read(&self) -> PresentationStats { self.stats.get() }
+}
+
+impl Drop for PresentationProbe {
+    fn drop(&mut self) {
+        PRESENTATION_PROBES.with_borrow_mut(|p| {
+            if p.get(&self.hwnd).is_some_and(|w| w.ptr_eq(&Rc::downgrade(&self.stats))) {
+                p.remove(&self.hwnd);
+            }
+        });
+    }
+}
+
+#[track_caller]
+pub(crate) fn observe_presentation(hwnd: HWND, failure: Option<(bool, Option<i32>)>) {
+    let site = std::panic::Location::caller();
+    PRESENTATION_PROBES.with_borrow(|p| {
+        if let Some(slot) = p.get(&(hwnd.0 as usize)).and_then(Weak::upgrade) {
+            let mut stats = slot.get();
+            if let Some((lost, code)) = failure {
+                stats.failed += 1;
+                stats.device_losses += u64::from(lost);
+                stats.last_code = code;
+                stats.last_site = Some(site);
+            } else {
+                stats.accepted += 1;
+            }
+            slot.set(stats);
+        }
+    });
 }
 
 /// Publish on the window's UI thread before the next GPUI draw. The caller keeps

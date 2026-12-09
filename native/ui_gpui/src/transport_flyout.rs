@@ -442,9 +442,7 @@ impl MediaApp {
                 .await;
             if let Err(error) = result {
                 let _ = view.update(cx, |view, cx| {
-                    view.error = Some(
-                        format!("The original player tools could not be opened. {error}").into(),
-                    );
+                    view.error = Some(view.reports.ui_error("tools", "MediaApp::launch_original_tool", "The original player tools could not be opened.", format!("The original player tools could not be opened. {error}").into()));
                     cx.notify();
                 });
             }

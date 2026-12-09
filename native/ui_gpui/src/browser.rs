@@ -485,7 +485,7 @@ impl MediaApp {
                     browser.duration_queue.clear();
                     view.queue_thumbnails(cx);
                 } else {
-                    view.error = Some("Could not refresh the library folders.".into());
+                    view.error = Some(view.reports.issue("library", "MediaApp::refresh_libraries", "Could not refresh the library folders."));
                 }
                 cx.notify();
             });
@@ -506,7 +506,7 @@ impl MediaApp {
         if library::set_folder(profile, audio, add, &path) {
             self.refresh_libraries(cx);
         } else {
-            self.error = Some("Could not update the library folders.".into());
+            self.error = Some(self.reports.issue("library", "MediaApp::change_folder", "Could not update the library folders."));
         }
     }
 
@@ -557,10 +557,11 @@ impl MediaApp {
     }
 
     pub(crate) fn save_queue_profile(&mut self) {
+        self.route_work.queue_changed();
         if let Some(profile) = &self.options.profile
             && !library::save_queue(profile, &self.queue)
         {
-            self.error = Some("Could not save the play queue.".into());
+            self.error = Some(self.reports.issue("library", "MediaApp::save_queue_profile", "Could not save the play queue."));
         }
     }
 
@@ -579,7 +580,7 @@ impl MediaApp {
         }
         match self.queue.enqueue(items, next) {
             Ok(()) => self.save_queue_profile(),
-            Err(message) => self.error = Some(message.into()),
+            Err(message) => self.error = Some(self.reports.ui_error("library", "MediaApp::enqueue", "The selected items could not be queued.", message.into())),
         }
     }
 
@@ -609,9 +610,7 @@ impl MediaApp {
                 if !items.is_empty()
                     && let Err(error) = library::extend_playlist(profile, &path, &items)
                 {
-                    self.error = Some(
-                        format!("Created the playlist but could not add the items. {error}").into(),
-                    );
+                    self.error = Some(self.reports.ui_error("library", "MediaApp::create_owned_playlist", "The library could not complete playlist creation.", format!("Created the playlist but could not add the items. {error}").into()));
                 }
                 self.browser.data.playlists.insert(0, path.clone());
                 self.browser.playlist_revision = self.browser.playlist_revision.wrapping_add(1);
@@ -624,7 +623,7 @@ impl MediaApp {
                 true
             }
             Err(error) => {
-                self.error = Some(error.into());
+                self.error = Some(self.reports.ui_error("library", "MediaApp::create_owned_playlist", "The library could not complete playlist creation.", error.into()));
                 false
             }
         }
@@ -710,7 +709,7 @@ impl MediaApp {
     ) {
         if let Some(profile) = &self.options.profile {
             if let Err(error) = library::extend_playlist(profile, &path, entries) {
-                self.error = Some(error.into());
+                self.error = Some(self.reports.ui_error("library", "MediaApp::add_playlist_entries", "The library could not append the selected items.", error.into()));
             } else {
                 self.browser.selected.clear();
                 if self.page == Page::Playlists {
@@ -725,7 +724,7 @@ impl MediaApp {
         if let Some(profile) = &self.options.profile
             && library::remember_recent(profile, Some(enabled)).is_none()
         {
-            self.error = Some("Could not save the recent media preference.".into());
+            self.error = Some(self.reports.issue("library", "MediaApp::toggle_history", "Could not save the recent media preference."));
             return;
         }
         self.browser.remember = enabled;

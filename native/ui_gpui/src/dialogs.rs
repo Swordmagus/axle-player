@@ -8,8 +8,13 @@ use crate::{Command, MediaApp, appearance::Palette, controls::ui_button};
 
 pub(super) struct Properties {
     title: &'static str,
-    fields: Vec<(&'static str, String)>,
+    content: Content,
     previous_focus: FocusHandle,
+}
+
+enum Content {
+    Fields(Vec<(&'static str, String)>),
+    BugReports,
 }
 
 impl MediaApp {
@@ -20,6 +25,18 @@ impl MediaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_inspector(title, Content::Fields(fields), window, cx);
+    }
+
+    pub(super) fn show_bug_reports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_inspector("Bug reports", Content::BugReports, window, cx);
+    }
+
+    pub(super) fn reports_open(&self) -> bool {
+        self.properties.as_ref().is_some_and(|p| matches!(p.content, Content::BugReports))
+    }
+
+    fn show_inspector(&mut self, title: &'static str, content: Content, window: &mut Window, cx: &mut Context<Self>) {
         let previous_focus = self
             .menu_return_focus
             .clone()
@@ -27,7 +44,7 @@ impl MediaApp {
             .unwrap_or_else(|| self.focus.clone());
         self.properties = Some(Properties {
             title,
-            fields,
+            content,
             previous_focus,
         });
         self.transport_windows.close(cx);
@@ -88,7 +105,10 @@ pub(super) fn properties(
 ) -> Stateful<Div> {
     let p = view.palette();
     let margin = if height < 400.0 { 12.0 } else { 24.0 };
-    let fields = data.fields.iter().map(|(label, value)| {
+    let Content::Fields(fields) = &data.content else {
+        return crate::bug_report::dialog(view, height, cx);
+    };
+    let fields = fields.iter().map(|(label, value)| {
         // Give the layout natural break opportunities in long paths while exposing
         // the original, copyable spelling to assistive technology.
         let readable: SharedString = value

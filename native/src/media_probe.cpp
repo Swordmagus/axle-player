@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <optional>
 #include <string_view>
+#include <array>
+#include <fstream>
 
 namespace media {
 namespace {
@@ -57,6 +59,10 @@ struct MediaProbe::Impl {
         MEDIAINFO_GetI getIndexed=nullptr;
         MEDIAINFO_Option option=nullptr;
         MEDIAINFO_Count_Get count=nullptr;
+        MEDIAINFO_Open_Buffer_Init bufferInit=nullptr;
+        MEDIAINFO_Open_Buffer_Continue bufferContinue=nullptr;
+        MEDIAINFO_Open_Buffer_Continue_GoTo_Get bufferSeek=nullptr;
+        MEDIAINFO_Open_Buffer_Finalize bufferFinish=nullptr;
     } api;
     explicit Impl(std::filesystem::path path):runtime(std::filesystem::absolute(std::move(path))){}
     ~Impl(){if(module)FreeLibrary(module);}
@@ -70,18 +76,60 @@ struct MediaProbe::Impl {
         PROBE_EXPORT(open,"MediaInfo_Open");PROBE_EXPORT(close,"MediaInfo_Close");PROBE_EXPORT(get,"MediaInfo_Get");
         PROBE_EXPORT(getIndexed,"MediaInfo_GetI");
         PROBE_EXPORT(option,"MediaInfo_Option");PROBE_EXPORT(count,"MediaInfo_Count_Get");
+        PROBE_EXPORT(bufferInit,"MediaInfo_Open_Buffer_Init");PROBE_EXPORT(bufferContinue,"MediaInfo_Open_Buffer_Continue");
+        PROBE_EXPORT(bufferSeek,"MediaInfo_Open_Buffer_Continue_GoTo_Get");PROBE_EXPORT(bufferFinish,"MediaInfo_Open_Buffer_Finalize");
 #undef PROBE_EXPORT
         if(!next.create||!next.destroy||!next.open||!next.close||!next.get||!next.option||!next.count){FreeLibrary(candidate);throw std::runtime_error("The metadata library has an incompatible interface.");}
         api=next;module=candidate;
     }
+    bool inspectBuffer(void* handle, const std::filesystem::path& path, ProbeBudget& budget, ULONGLONG start) {
+        if (!api.bufferInit || !api.bufferContinue || !api.bufferSeek || !api.bufferFinish) return false;
+        const auto attributes=GetFileAttributesW(path.c_str());
+        if (attributes==INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_OFFLINE |
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN))) return false;
+        std::ifstream file(path,std::ios::binary|std::ios::ate);
+        const auto end=file.tellg();
+        if (end<=0) return false;
+        const auto length=static_cast<std::uint64_t>(end);
+        file.seekg(0);
+        if (!file) return false;
+        api.bufferInit(handle,length,0);
+        std::array<MediaInfo_int8u,ProbeBudget::maxBytes/ProbeBudget::maxReads> buffer;
+        std::uint64_t at=0;
+        bool complete=false;
+        while (budget.reads<ProbeBudget::maxReads && GetTickCount64()-start<ProbeBudget::maxMilliseconds) {
+            file.read(reinterpret_cast<char*>(buffer.data()),static_cast<std::streamsize>(buffer.size()));
+            const auto bytes=file.gcount();
+            if (bytes<=0) break;
+            ++budget.reads; budget.bytesRead+=static_cast<unsigned>(bytes); at+=bytes;
+            const auto state=api.bufferContinue(handle,buffer.data(),static_cast<std::size_t>(bytes));
+            if (state&8) { complete=true; break; } // MediaInfo's finished flag
+            const auto next=api.bufferSeek(handle);
+            if (next!=UINT64_MAX && next!=at) {
+                if (next>=length) break;
+                file.clear(); file.seekg(static_cast<std::streamoff>(next));
+                if (!file) break;
+                api.bufferInit(handle,length,next); at=next;
+            } else if (at==length) { complete=true; break; }
+        }
+        budget.limited=!complete;
+        api.bufferFinish(handle);
+        return budget.bytesRead!=0;
+    }
 };
 MediaProbe::MediaProbe(std::filesystem::path runtime):impl_(std::make_unique<Impl>(std::move(runtime))){}
 MediaProbe::~MediaProbe()=default;
-MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters){
+MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters, ProbeBudget* budget){
     MediaDetails result;
+    const auto start=GetTickCount64();
     const auto text=path.wstring();
     if(text.empty()||text.find(L'\0')!=std::wstring::npos||text.find(L"://")!=std::wstring::npos||isNetworkOrDevicePath(text)){result.error=L"Metadata probing is limited to local files.";return result;}
     std::error_code error;
+    if (budget) {
+        *budget={};
+        const auto full=std::filesystem::absolute(path,error);
+        if (error || GetDriveTypeW(full.root_path().c_str())==DRIVE_REMOTE) return result;
+    }
     if(!std::filesystem::is_regular_file(path,error)||error){result.error=L"The media file is unavailable.";return result;}
     try {
         std::call_once(impl_->initialization,[this]{impl_->load();});
@@ -90,12 +138,28 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
         std::unique_ptr<void,decltype(deleter)> handle(api.create(),deleter);
         if(!handle)throw std::runtime_error("Could not allocate metadata reader.");
         api.option(handle.get(),L"ParseSpeed",L"0.0");
-        if(!api.open(handle.get(),text.c_str())){result.error=L"No readable media metadata was found.";return result;}
-        auto get=[&](MediaInfo_stream_C kind,const wchar_t* key,size_t index=0){const auto* value=api.get(handle.get(),kind,index,key,MediaInfo_Info_Text,MediaInfo_Info_Name);return value?std::wstring(value):std::wstring();};
+        const bool opened=budget ? impl_->inspectBuffer(handle.get(),path,*budget,start)
+                                 : api.open(handle.get(),text.c_str())!=0;
+        if(!opened){result.error=L"No readable media metadata was found.";return result;}
+        auto get=[&](MediaInfo_stream_C kind,const wchar_t* key,size_t index=0){
+            const auto* value=api.get(handle.get(),kind,index,key,MediaInfo_Info_Text,MediaInfo_Info_Name);
+            if (!value) return std::wstring{};
+            return budget ? std::wstring(value,navigation::boundedLength(value,256)) : std::wstring(value);
+        };
         result.videoStreams=api.count(handle.get(),MediaInfo_Stream_Video,static_cast<size_t>(-1));
         result.audioStreams=api.count(handle.get(),MediaInfo_Stream_Audio,static_cast<size_t>(-1));
         result.subtitleStreams=api.count(handle.get(),MediaInfo_Stream_Text,static_cast<size_t>(-1));
         result.container=get(MediaInfo_Stream_General,L"Format");
+        // These are positive MediaInfo encryption labels from protected sample
+        // entries. Unknown strings and absent fields carry no access decision.
+        auto encrypted=[](std::wstring_view tag) {
+            return tag==L"Encrypted" || tag==L"iTunes" || tag==L"CENC" || tag==L"CBCS";
+        };
+        if (budget) {
+            result.encrypted=encrypted(get(MediaInfo_Stream_General,L"Encryption"));
+            if (!result.videoStreams && result.audioStreams==1)
+                result.encrypted|=encrypted(get(MediaInfo_Stream_Audio,L"Encryption"));
+        }
         result.durationMilliseconds=get(MediaInfo_Stream_General,L"Duration");
         // Multiple Matroska editions can have separate timelines. Only expose
         // a single chronological table in this container-timestamp fallback.
@@ -123,15 +187,21 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
                 }
             }
         }
-        constexpr size_t maxVideoDetails=128;
+        const size_t maxVideoDetails=budget ? 16 : 128;
         result.videoDetailsTruncated=result.videoStreams>maxVideoDetails;
         for(size_t index=0;index<std::min(result.videoStreams,maxVideoDetails);++index){
             VideoStreamDetails video;video.index=index;
             auto field=[&](const wchar_t* key){return get(MediaInfo_Stream_Video,key,index);};
-            video.id=field(L"ID");video.title=field(L"Title");video.codec=field(L"Format");
+            if (!budget) { video.id=field(L"ID"); video.title=field(L"Title"); }
+            video.codec=field(L"Format");
             video.width=field(L"Width");video.height=field(L"Height");video.bitDepth=field(L"BitDepth");
             video.transfer=field(L"transfer_characteristics");video.primaries=field(L"colour_primaries");
             video.hdrFormat=field(L"HDR_Format");video.dolbyVisionProfile=field(L"HDR_Format_Profile");
+            if (budget) {
+                video.encrypted=encrypted(field(L"Encryption"));
+                video.defaultTrack=folded(field(L"Default"))==L"yes";
+                video.hdrCompatibility=field(L"HDR_Format_Compatibility");
+            }
             video.pq=contains(video.transfer,L"pq")||contains(video.transfer,L"2084");
             video.hlg=contains(video.transfer,L"hlg")||contains(video.transfer,L"b67");
             video.dolbyVision=contains(video.hdrFormat,L"dolby vision");

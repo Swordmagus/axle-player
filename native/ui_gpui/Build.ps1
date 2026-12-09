@@ -114,6 +114,10 @@ $sourceFiles=$inputs+$nativeInputs+$rustInputs+@(
     "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp",
     "$PSScriptRoot/gpui_windows/window_corners.rs")
 $inputHashes=@(Get-FileHash -LiteralPath $sourceFiles | Select-Object Path,Hash)
+# Bind local diagnostic locations to the exact input set in the build receipt.
+$sourceDigest=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(
+    (($inputHashes.Hash | Sort-Object) -join [char]10)))
+$env:MEDIA_PLAYER_SOURCE_ID=[Convert]::ToHexString($sourceDigest)
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
     '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
@@ -194,5 +198,5 @@ foreach ($record in $inputHashes) {
     mpcSha=$WorkerReceipt.mpcSha; vlcSha=$WorkerReceipt.vlcSha;
     componentPackage=$componentPackage;
     gpuiRevision=$revision; configuration=$Configuration; imports=$imports;
-    inputHashes=$inputHashes
+    sourceId=$env:MEDIA_PLAYER_SOURCE_ID;inputHashes=$inputHashes
 } | ConvertTo-Json -Depth 5 | Tee-Object -FilePath "$OutputRoot/build-$Configuration.json"

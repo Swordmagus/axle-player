@@ -1,7 +1,7 @@
 # Runs in the hash-checked Test-UI owner/fixture session. All captures exclude unrelated windows.
 Add-Type -AssemblyName System.Drawing.Common
 . "$PSScriptRoot/tests/PlaybackGlyph.ps1"
-if($ReturnFromApp){. "$PSScriptRoot/tests/AppSwitchCover.ps1"}
+if($ReturnFromApp -or $PausedAway){. "$PSScriptRoot/tests/AppSwitchCover.ps1"}
 $button=[System.Windows.Automation.ControlType]::Button
 $item=[System.Windows.Automation.ControlType]::MenuItem
 $menu=[System.Windows.Automation.ControlType]::Menu
@@ -56,11 +56,15 @@ function Measure-PlayerScene([string]$tag){
     }finally{$bmp.Dispose();Remove-Item -LiteralPath $frameFile}
 }
 Send-OwnedKey 0x24
-Reveal-Transport
+if(!$PausedAway){Reveal-Transport}
 $root=Wait-AccessiblePlayer 'More options'
 if(Find-Control 'Pause' -Type $button){$null=Invoke-Control 'Pause' $button}
 $null=Wait-For {Find-Control 'Play' -Type $button} 'paused player'
-if($ScrubDrag){
+if($PausedAway){
+    . "$PSScriptRoot/tests/PausedReturn.ps1"
+}elseif($FilmScrub){
+    . "$PSScriptRoot/tests/FilmScrub.ps1"
+}elseif($ScrubDrag){
     . "$PSScriptRoot/tests/ScrubGesture.ps1"
 }else{
     $pausedGlyph=Get-PaintedGlyph 'Play' 'before-play'

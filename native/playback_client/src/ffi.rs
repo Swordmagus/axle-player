@@ -23,6 +23,7 @@ unsafe extern "C" {
         worker: *const u16,
     ) -> *mut c_void;
     pub(crate) fn mp_destroy(player: *mut c_void);
+    pub(crate) fn mp_native_diagnostic(player: *mut c_void, current: bool, after: u64, record: *mut crate::native_diagnostic::Raw) -> bool;
     pub(crate) fn mp_set_mpc_runtime(player: *mut c_void, directory: *const u16) -> bool;
     pub(crate) fn mp_open(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
     pub(crate) fn mp_open_disc(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
@@ -35,6 +36,7 @@ unsafe extern "C" {
         path: *const u16,
     ) -> bool;
     pub(crate) fn mp_scrub(player: *mut c_void, generation: u64, seconds: f64, final_target: bool) -> bool;
+    pub(crate) fn mp_refine_scrub(player: *mut c_void, generation: u64, seconds: f64) -> bool;
     pub(crate) fn mp_seek_pending(player: *mut c_void, generation: u64) -> bool;
     pub(crate) fn mp_session_action(
         player: *mut c_void,
@@ -123,6 +125,7 @@ pub(crate) type Visitor = unsafe extern "C" fn(*mut c_void, *const u16, usize);
 
 unsafe extern "C" {
     pub(crate) fn mp_file_duration(runtime: *const u16, path: *const u16) -> u64;
+    pub(crate) fn mp_probe_source(runtime: *const u16, path: *const u16, out: *mut crate::source_evidence::SourceProbe);
     pub(crate) fn mp_library_list(
         root: *const u16,
         source: Source,

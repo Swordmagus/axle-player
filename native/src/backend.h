@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include "timing_commands.h"
+#include "native_diagnostic.h"
 
 namespace media {
 enum class Status { stopped, opening, playing, paused, ended, error };
@@ -62,9 +63,15 @@ struct Snapshot {
     double position = 0, duration = 0, rate = 1;
     int volume = 70;
     bool muted = false;
+    diagnostic::Origin origin{};
 };
 class Backend {
+protected:
+    diagnostic::Origin openingOrigin_{};
+    diagnostic::Sink diagnosticSink_{};
 public:
+    virtual void setDiagnosticSink(diagnostic::Sink sink) { diagnosticSink_=std::move(sink); }
+    diagnostic::Origin openingDiagnostic() const noexcept { return openingOrigin_; }
     virtual ~Backend() = default;
     virtual const wchar_t* id() const = 0;
     virtual const wchar_t* name() const = 0;

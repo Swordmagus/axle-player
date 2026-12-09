@@ -46,6 +46,7 @@ bool PlaybackController::retireForTransition() noexcept {
         retiring_ = status != WorkerRetirement::useShutdown;
         if (status == WorkerRetirement::overdue) {
             state_.status = Status::error;
+            recordDiagnostic(MEDIA_ORIGIN(retirement));
             try { state_.error = L"The previous VLC worker is still closing."; } catch (...) {}
             return false;
         }
@@ -58,6 +59,7 @@ bool PlaybackController::retireForTransition() noexcept {
             retiring_ = true;
             if (status == BackendRetirement::pending) return true;
             state_.status = Status::error;
+            recordDiagnostic(MEDIA_ORIGIN(retirement));
             try { state_.error = L"The previous playback engine is still closing."; } catch (...) {}
             return false;
         }
@@ -81,13 +83,19 @@ bool PlaybackController::releaseActive() noexcept {
         }
     } catch (...) {
         cleanupPending_ = true; state_.status = Status::error;
-        try { state_.error = L"The previous playback engine could not finish cleanup."; } catch (...) {}
+        recordDiagnostic(MEDIA_ORIGIN(retirement));
+            try { state_.error = L"The previous playback engine could not finish cleanup."; } catch (...) {}
         return false;
     }
     active_.reset(); cleanupPending_ = false;
     return true;
 }
-void PlaybackController::fail(const std::wstring& error) noexcept {
+void PlaybackController::recordDiagnostic(diagnostic::Origin origin) noexcept {
+    const auto id=diagnostic::History::engineId(active_ ? std::wstring_view(active_->id()) : std::wstring_view(choice_));
+    diagnostics_->push(origin,generation_,id);
+}
+void PlaybackController::fail(const std::wstring& error, diagnostic::Origin origin) noexcept {
+    recordDiagnostic(origin);
     restore_.reset();
     if (!retireForTransition()) return;
     state_.status = Status::error;
@@ -140,7 +148,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
         // Latest target/command intents stay here while the old worker closes.
         return retiring_ || openSelected(error);
     } catch (...) {
-        error = L"The playback engine could not be initialized."; fail(error); return false;
+        error = L"The playback engine could not be initialized."; fail(error,MEDIA_ORIGIN(initialization)); return false;
     }
 }
 bool PlaybackController::openSelected(std::wstring& error) {
@@ -151,7 +159,7 @@ bool PlaybackController::openSelected(std::wstring& error) {
             active_ = isolatedVlcWorker_.empty() ? makeVlc(root_ / L"runtimes" / L"vlc-x64")
                 : makeIsolatedVlc(root_ / L"runtimes" / L"vlc-x64",isolatedVlcWorker_);
 #else
-            if(!isolatedVlcWorker_.empty()) {error=L"This build does not contain the isolated VLC worker route.";fail(error);return false;}
+            if(!isolatedVlcWorker_.empty()) {error=L"This build does not contain the isolated VLC worker route.";fail(error,MEDIA_ORIGIN(runtimeMissing));return false;}
             active_ = makeVlc(root_ / L"runtimes" / L"vlc-x64");
 #endif
         }
@@ -160,17 +168,22 @@ bool PlaybackController::openSelected(std::wstring& error) {
             else active_ = makeMpc(mpcRuntime_, mpcRuntime_);
         }
         else active_ = makeDirectShow(root_ / L"runtimes" / L"mpc-hc-x64");
+        active_->setDiagnosticSink({diagnostics_,generation_,diagnostic::History::engineId(active_->id())});
         // Seed audio controls before opening to avoid inheriting an unrelated player's state.
         active_->volume(state_.volume);
         active_->mute(state_.muted);
         active_->rate(state_.rate);
-        if (!active_->open(path_, video_, controller_, error)) { fail(error); return false; }
+        if (!active_->open(path_, video_, controller_, error)) {
+            const auto origin=active_->openingDiagnostic();
+            fail(error,origin ? origin : MEDIA_ORIGIN(sourceRejected));
+            return false;
+        }
         return true; // Acceptance only; poll reports decode/output failure.
     } catch (const std::exception&) {
         debugCaughtBackendException("Opening playback: ");
-        error = L"The playback engine could not be initialized."; fail(error); return false;
+        error = L"The playback engine could not be initialized."; fail(error,MEDIA_ORIGIN(initialization)); return false;
     } catch (...) {
-        error = L"An unexpected playback initialization error occurred."; fail(error); return false;
+        error = L"An unexpected playback initialization error occurred."; fail(error,MEDIA_ORIGIN(initialization)); return false;
     }
 }
 bool PlaybackController::open(const std::wstring& path, HWND video, HWND controller,
@@ -224,10 +237,12 @@ Snapshot PlaybackController::pollBackend() {
         if (observedGeneration != generation_) return state_;
         if (observed.path.empty()) observed.path = path_;
         if (observed.title.empty()) observed.title = state_.title;
+        if (observed.status!=Status::error && observed.origin && observed.origin!=state_.origin)
+            recordDiagnostic(observed.origin);
         state_ = std::move(observed);
         if (state_.status == Status::error) {
             const auto error = state_.error;
-            ChangingGuard guard(changing_); fail(error); return state_;
+            ChangingGuard guard(changing_); fail(error,state_.origin ? state_.origin : MEDIA_ORIGIN(backendError)); return state_;
         }
         if (restore_ && restore_->generation == generation_) {
             if (restore_->positionIssuedAt) {
@@ -255,7 +270,7 @@ Snapshot PlaybackController::pollBackend() {
                     if (now - restore_->pauseRequestedAt < 5000) return state_;
                     if (restore_->paused) {
                         ChangingGuard guard(changing_);
-                        fail(L"The playback engine did not pause for the saved position.");
+                        fail(L"The playback engine did not pause for the saved position.",MEDIA_ORIGIN(transportRejected));
                         return state_;
                     }
                 }
@@ -276,11 +291,13 @@ Snapshot PlaybackController::pollBackend() {
                 auto observed=active_->poll();
                 if (observedGeneration != generation_) return state_;
                 if (observed.title.empty()) observed.title=state_.title;
+                if (observed.status!=Status::error && observed.origin && observed.origin!=state_.origin)
+                    recordDiagnostic(observed.origin);
                 state_=std::move(observed);
                 if (state_.path.empty()) state_.path = path_;
                 if (state_.status == Status::error) {
                     const auto error = state_.error;
-                    ChangingGuard guard(changing_); fail(error);
+                    ChangingGuard guard(changing_); fail(error,state_.origin ? state_.origin : MEDIA_ORIGIN(backendError));
                 } else if (restore.seek && !restore.paused) {
                     observeRestorePosition();
                 }
@@ -294,7 +311,7 @@ Snapshot PlaybackController::pollBackend() {
         }
         return state_;
     } catch (...) {
-        ChangingGuard guard(changing_); fail(L"The playback engine reported an unexpected error.");
+        ChangingGuard guard(changing_); fail(L"The playback engine reported an unexpected error.",MEDIA_ORIGIN(backendError));
         return state_;
     }
 }
@@ -333,12 +350,18 @@ bool PlaybackController::play() {
     if (changing_ || cleanupPending_) return false;
     if (restore_) {
         if (restore_->pauseRequestedAt || restore_->positionIssuedAt) {
-            if (!active_->submitPaused(false)) return false;
+            if (!active_->submitPaused(false)) {
+                recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
+                return false;
+            }
             restore_->pauseRequestedAt=0;
         }
         restore_->paused = false;
     } else if (active_ && !retiring_) {
-        if (!active_->submitPaused(false)) return false;
+        if (!active_->submitPaused(false)) {
+                recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
+                return false;
+            }
     } else {
         if (path_.empty()) return false;
         const Snapshot desired = state_;
@@ -352,9 +375,15 @@ bool PlaybackController::play() {
 bool PlaybackController::pause() {
     if (changing_ || cleanupPending_) return false;
     if (restore_) {
-        if (restore_->positionIssuedAt && !active_->submitPaused(true)) return false;
+        if (restore_->positionIssuedAt && !active_->submitPaused(true)) {
+            recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
+            return false;
+        }
         restore_->paused = true;
-    } else if (!active_ || retiring_ || !active_->submitPaused(true)) {
+    } else if (!active_ || retiring_) {
+        return false;
+    } else if (!active_->submitPaused(true)) {
+        recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
         return false;
     }
     lastPausedIntent_ = true;

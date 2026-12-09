@@ -15,7 +15,11 @@ param(
     [switch]$CaptionSoak,
     [switch]$ReturnFromApp,
     [switch]$ScrubDrag,
-    [ValidateRange(1,900)][int]$AwaySeconds=125,
+    [switch]$PausedAway,
+    [switch]$FilmScrub,
+    [switch]$BugReports,
+    [string]$ReturnGate,
+    [ValidateRange(1,7200)][int]$AwaySeconds=125,
     [switch]$Menus,
     [switch]$TitleMotion,
     [switch]$MenuContrast,
@@ -54,8 +58,8 @@ if($LibraryMenus){
     $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
 }
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
-if(@($CaptionMenus,$ReturnFromApp,$ScrubDrag,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
-if(($ReturnFromApp -or $ScrubDrag) -and !$DialogSampler){throw 'The playback interaction checks require the HDR window sampler.'}
+if(@($CaptionMenus,$ReturnFromApp,$ScrubDrag,$PausedAway,$FilmScrub,$BugReports,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
+if(($ReturnFromApp -or $ScrubDrag -or $PausedAway -or $FilmScrub) -and !$DialogSampler){throw 'The playback interaction checks require the HDR window sampler.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -1465,6 +1469,9 @@ function Test-Compact {
 
 function Test-Library {
     Set-Client 1440 980
+    $proof.priorTopmost=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
+    $libraryBox=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
+    $null=[GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$libraryBox[0]+18,$libraryBox[1]+68)
     $root=Wait-AccessiblePlayer 'Music library'
     Mark-LibraryCapture 'music-empty'
     $null=Invoke-Control 'Music library'
@@ -1523,14 +1530,17 @@ function Test-Library {
     $null=Wait-For {Find-Control 'Zulu' -Enabled} 'queued Zulu'
     $null=Invoke-Control 'Save as playlist'
     $null=Wait-For {Find-Control 'Create' -Enabled} 'playlist name prompt'
+    $nameField=Wait-For {Find-Control 'Create a new playlist' -Type ([System.Windows.Automation.ControlType]::Edit)} 'the playlist name edit'
+    $nameField.SetFocus()
     foreach($key in [char[]]'regression'){Send-OwnedKey ([uint32][char]::ToUpperInvariant($key))}
-    $null=Invoke-Control 'Create'
+    # Submit through the same ordered input queue as the typed name.
+    Send-OwnedKey 0x0d
     $null=Wait-For {Find-Control 'Play playlist' -Enabled} 'play saved playlist'
     $list=Wait-For {
         Get-ChildItem -LiteralPath "$profile/userdata/playlists" -Filter '*.m3u8' -ErrorAction SilentlyContinue |
             Where-Object {
                 $text=Read-ProfileText $_.FullName
-                $text -match 'Alpha\.mp4' -and $text -match 'Zulu\.mp4'
+                $_.BaseName -ieq 'regression' -and $text -match 'Alpha\.mp4' -and $text -match 'Zulu\.mp4'
             } | Select-Object -First 1
     } 'saved playlist'
     $null=Wait-For {Find-Control 'Add files' -Enabled} 'add files to saved playlist'
@@ -1699,6 +1709,11 @@ $results=@(foreach($backend in $Engine) {
         @("D`t$video","D`t$secondVideo","R`t$Fixture","H`t1")|Set-Content -LiteralPath $libraryFile -Encoding utf8
     }
     $arguments=@('--backend',$backend,'--trace',$trace,'--profile-root',$profile)
+    if($BugReports -and $backend -eq 'vlc'){
+        $failedWorker=Join-Path $folder 'unlaunchable-test-worker.exe'
+        [IO.File]::WriteAllText($failedWorker,'Deliberately invalid private test image.')
+        $arguments+=@('--worker',$failedWorker)
+    }
     if(!$Library){$arguments+=@('--open',$Fixture)}
     foreach($arg in $arguments){
         $run.ArgumentList.Add($arg)
@@ -1725,7 +1740,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($ReturnFromApp -or $ScrubDrag){. "$PSScriptRoot/Test-PlaybackInteraction.ps1"}
+        if($ReturnFromApp -or $ScrubDrag -or $PausedAway -or $FilmScrub){. "$PSScriptRoot/Test-PlaybackInteraction.ps1"}
+        elseif($BugReports){. "$PSScriptRoot/tests/BugReports.ps1"}
         elseif($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
         elseif($MenuContrast){& (Join-Path $PSScriptRoot 'Test-MenuContrast.ps1')}
         elseif($PointerCheck){Test-PointerInteraction}
@@ -1981,12 +1997,18 @@ $results=@(foreach($backend in $Engine) {
             })
         }
     } finally {
-        if(($PointerCheck -or $CaptionMenus -or $ReturnFromApp -or $ScrubDrag) -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
+        if($proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
         if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
             & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
         }
         if($player.WaitForExit(7000)){$proof.exit=$player.ExitCode}
         else { $proof.error+=" Owned process $($player.Id) did not close." }
+        if($BugReports -and !$proof.error -and $proof.exit -eq 0){
+            $verifyEngine=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
+            $evidence=& python -B "$PSScriptRoot/tests/VerifyBugReport.py" (Join-Path $profile 'userdata/diagnostics') $build.sourceId --engine $verifyEngine --forbid-text ([IO.Path]::GetFileName($Fixture))
+            if($LASTEXITCODE){$proof.error='The persisted journal failed validation.'}
+            else{$proof.journal=$evidence|ConvertFrom-Json}
+        }
         if($capture){
             if(!$capture.WaitForExit(5500)){$capture.Kill();$capture.WaitForExit();$proof.error+=' Frame capture did not close.'}
             elseif($capture.ExitCode){$proof.error+=" Frame capture exit $($capture.ExitCode)."}
@@ -2005,7 +2027,14 @@ $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha2
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
     frameToolSha256=$(if($FrameTool){(Get-FileHash -LiteralPath $FrameTool).Hash});
-    fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
+    fixtureSha256=if(!$PausedAway -and !$FilmScrub){(Get-FileHash -LiteralPath $Fixture).Hash};results=$results}
+if($PausedAway -or $FilmScrub){
+    $media=Get-Item -LiteralPath $Fixture
+    $report.mediaFile=@{name=$media.Name;bytes=$media.Length;modifiedUtc=$media.LastWriteTimeUtc.ToString('o')}
+    $report.interactionDriverSha256=(Get-FileHash -LiteralPath "$PSScriptRoot/Test-PlaybackInteraction.ps1").Hash
+    $driver=if($PausedAway){'PausedReturn.ps1'}else{'FilmScrub.ps1'}
+    $report.gestureDriverSha256=(Get-FileHash -LiteralPath "$PSScriptRoot/tests/$driver").Hash
+}
 if($TitleMotion){$report.titleMotion=$true}
 if($CaptionMenus){$report.captionMenus=$true;$report.captionDriverSha256=(Get-FileHash "$PSScriptRoot/Test-CaptionMenus.ps1").Hash}
 if($ReturnFromApp -or $ScrubDrag){
@@ -2016,5 +2045,5 @@ if($ReturnFromApp -or $ScrubDrag){
     if($ReturnFromApp){$report.coverDriverSha256=(Get-FileHash "$PSScriptRoot/tests/AppSwitchCover.ps1").Hash}
     if($ScrubDrag){$report.scrubDriverSha256=(Get-FileHash "$PSScriptRoot/tests/ScrubGesture.ps1").Hash}
 }
-$report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
+$report|ConvertTo-Json -Depth 10|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

@@ -195,8 +195,13 @@ fn incomplete_and_retired_pictures_are_ineligible() {
     assert!(state.video_source().is_none());
     state.retired = 0;
     state.status = 1;
-    assert!(state.video_source().is_none());
-    state.status = 2;
+    assert_eq!(state.video_source().unwrap().generation, state.surface_generation);
+    assert!(!state.can_seek());
+    for status in [0, 4, 5] {
+        state.status = status;
+        assert!(state.video_source().is_none());
+    }
+    state.status = 1;
     for extent in [0, 1920 << 16, 1080] {
         state.extent = extent;
         assert!(state.video_source().is_none());

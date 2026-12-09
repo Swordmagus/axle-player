@@ -13,6 +13,7 @@
 #include "playlist_creation.h"
 #include "presentation_policy.h"
 #include "reference_transport_values.h"
+#include "scrub_preview.h"
 #include "transport_visibility.h"
 #include "vlc_composition_contract.h"
 #include <commctrl.h>
@@ -208,6 +209,9 @@ struct Playback {
     OwnedWindow anchor;
     std::unique_ptr<PlaybackSurface> surface;
     std::uint64_t surfaceGeneration{};
+    std::optional<std::uint64_t> displayedGeneration;
+    media::scrubbing::CueLoader scrubCues;
+    media::scrubbing::PreviewTargets scrubTargets;
     media::PlaybackController controller;
     media::Snapshot state;
     std::wstring error;
@@ -274,6 +278,29 @@ Playback* mp_create(void* owner, const wchar_t* runtimeRoot, const wchar_t* work
 
 void mp_destroy(Playback* player) noexcept { delete player; }
 
+bool mp_native_diagnostic(Playback* player, bool current, std::uint64_t after, NativeDiagnosticRecord* out) noexcept {
+    if (!out) return false;
+    *out={};
+    if (!player) return false;
+    const auto& history=player->controller.diagnostics();
+    const auto event=current ? history.current(player->controller.generation()) : history.next(after,out->missed);
+    if (!event) return false;
+    const auto& origin=event->origin;
+    out->generation=event->generation;
+    out->ageMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-event->observed).count();
+    out->sequence=event->sequence;
+    out->engine=event->engine;
+    out->cause=static_cast<std::uint32_t>(origin.cause);
+    out->severity=static_cast<std::uint32_t>(origin.severity);
+    out->file=static_cast<std::uint32_t>(origin.file);
+    out->line=origin.line;
+    out->domain=static_cast<std::uint32_t>(origin.domain);
+    out->code=origin.code;
+    for (std::size_t i=0;i+1<sizeof(out->function) && origin.function[i];++i)
+        out->function[i]=origin.function[i];
+    return true;
+}
+
 bool mp_set_mpc_runtime(Playback* player, const wchar_t* directory) noexcept {
     try {
         return player && !player->closing && directory && player->controller.setMpcRuntime(directory);
@@ -282,8 +309,11 @@ bool mp_set_mpc_runtime(Playback* player, const wchar_t* directory) noexcept {
 
 bool mp_open(Playback* player, const wchar_t* path, const wchar_t* engine) noexcept {
     try {
-        return player && !player->closing && path && engine &&
-               player->controller.open(path, player->anchor.get(), player->window, engine, player->error);
+        if (!player || player->closing || !path || !engine ||
+            !player->controller.open(path, player->anchor.get(), player->window, engine, player->error)) return false;
+        player->scrubTargets = {};
+        player->scrubCues.select(player->controller.generation(), path);
+        return true;
     } catch (...) { return false; }
 }
 
@@ -301,7 +331,10 @@ bool mp_open_disc(Playback* player, const wchar_t* folder, const wchar_t* engine
 
 bool mp_switch(Playback* player, const wchar_t* engine) noexcept {
     try {
-        return player && !player->closing && engine && player->controller.switchBackend(engine, player->error);
+        if (!player || player->closing || !engine || !player->controller.switchBackend(engine, player->error)) return false;
+        player->scrubTargets = {};
+        player->scrubCues.select(player->controller.generation(), player->state.path);
+        return true;
     } catch (...) { return false; }
 }
 
@@ -312,11 +345,18 @@ bool mp_poll(Playback* player, PlaybackState* out) noexcept {
         const auto& state = player->state;
         const auto* backend = player->controller.backend();
         const auto capabilities = backend ? backend->capabilities() : media::Capabilities{};
-        const bool hasPicture = backend && player->surface && !player->closing && !player->controller.retiring() &&
-                                (state.status == media::Status::playing || state.status == media::Status::paused);
-        *out = {player->controller.generation(), player->surfaceGeneration,
+        const auto generation = player->controller.generation();
+        const bool ready = state.status == media::Status::playing || state.status == media::Status::paused;
+        const bool active = backend && player->surface && !player->closing && !player->controller.retiring();
+        const auto extent = active && (ready || state.status == media::Status::opening) ? player->surface->extent() : 0;
+        if (active && ready && extent) player->displayedGeneration = generation;
+        else if (!active || state.status != media::Status::opening) player->displayedGeneration.reset();
+        // LibVLC reports Opening while it buffers a seek. Keep the last
+        // published picture on the same surface until the decoder replaces it.
+        const bool hasPicture = active && (ready || (extent && player->displayedGeneration == generation));
+        *out = {generation, player->surfaceGeneration,
                 hasPicture ? player->surface->handle() : 0, state.position, state.duration, state.rate,
-                hasPicture ? player->surface->extent() : 0, static_cast<std::uint32_t>(state.status),
+                hasPicture ? extent : 0, static_cast<std::uint32_t>(state.status),
                 (capabilities.externalSubtitles ? 1u : 0u) | (capabilities.videoSnapshot ? 2u : 0u) |
                 (capabilities.frameStep ? 4u : 0u) | (capabilities.chapters ? 8u : 0u) |
                 (capabilities.timingDelays ? 16u : 0u) | (capabilities.nativeSettings ? 32u : 0u) |
@@ -334,11 +374,14 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         auto& controller = player->controller;
         const auto& state = player->state;
         auto* backend = controller.backend();
-        if (action == PlaybackAction::pause || action == PlaybackAction::stop ||
+        const bool interruptsLoop = action == PlaybackAction::pause || action == PlaybackAction::stop ||
             action == PlaybackAction::seek || action == PlaybackAction::back10 ||
             action == PlaybackAction::forward30 || action == PlaybackAction::previousChapter ||
-            action == PlaybackAction::nextChapter)
-            player->loopRestart.cancel();
+            action == PlaybackAction::nextChapter;
+        if (interruptsLoop) player->loopRestart.cancel();
+        // A discrete transport action can end a gesture before mouse-up.
+        if (interruptsLoop || action == PlaybackAction::play || action == PlaybackAction::nextFrame)
+            player->scrubTargets = {};
         switch (action) {
         case PlaybackAction::play: return controller.play();
         case PlaybackAction::pause: return controller.pause();
@@ -375,8 +418,16 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
             else backend->subtitleTrack(id);
             return true;
         }
-        case PlaybackAction::subtitleFile: return path && capabilities.externalSubtitles && backend->addSubtitle(path);
-        case PlaybackAction::snapshot: return path && capabilities.videoSnapshot && backend->snapshot(path);
+        case PlaybackAction::subtitleFile:
+            if (!path || !capabilities.externalSubtitles) return false;
+            if (backend->addSubtitle(path)) return true;
+            controller.recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(media::diagnostic::Cause::transportRejected));
+            return false;
+        case PlaybackAction::snapshot:
+            if (!path || !capabilities.videoSnapshot) return false;
+            if (backend->snapshot(path)) return true;
+            controller.recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(media::diagnostic::Cause::transportRejected));
+            return false;
         case PlaybackAction::nextFrame:
             if (!capabilities.frameStep) return false;
             backend->nextFrame();
@@ -404,7 +455,8 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
 
 // The final packet seals the worker's replaceable preview and arms the same
 // generation-bound clock acknowledgement that guards A–B repeat and restoration.
-bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool final) noexcept {
+enum class ScrubMode { moving, settled, release };
+static bool submitScrub(Playback* player, std::uint64_t generation, double seconds, ScrubMode mode) noexcept {
     if (!player || player->closing || !std::isfinite(seconds)) return false;
     try {
         auto& controller = player->controller;
@@ -415,11 +467,25 @@ bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool f
             !std::isfinite(state.duration) || state.duration <= 0) return false;
         const double target = std::clamp(seconds, 0.0, state.duration);
         player->loopRestart.cancel();
-        if (controller.restoring()) {
-            controller.seek(target);
+        const bool final = mode == ScrubMode::release;
+        const bool restoring = controller.restoring();
+        auto send = [&](double time) {
+            if (!restoring) return backend->scrub(time, final);
+            controller.seek(time);
             return true;
+        };
+        if (final) {
+            player->scrubTargets = {};
+            if (!send(target)) return false;
+        } else if (mode == ScrubMode::settled) {
+            if (!player->scrubTargets.refine(generation, target, send)) return false;
+        } else {
+            // During an engine handoff the controller owns the exact restore
+            // target. Likewise preserve normal seeks when no reliable cues exist.
+            auto cue = restoring ? std::nullopt : player->scrubCues.preview(generation, target);
+            if (!player->scrubTargets.move(generation, target, cue, GetTickCount64(), send)) return false;
         }
-        if (!backend->scrub(target, final)) return false;
+        if (restoring) return true;
         auto& acknowledgement = controller.seekAcknowledgement();
         if (final)
             (void)acknowledgement.request(target, state.duration, controller.seekContext(GetTickCount64()));
@@ -427,6 +493,14 @@ bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool f
             acknowledgement.reset();
         return true;
     } catch (...) { return false; }
+}
+
+bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool final) noexcept {
+    return submitScrub(player, generation, seconds, final ? ScrubMode::release : ScrubMode::moving);
+}
+
+bool mp_refine_scrub(Playback* player, std::uint64_t generation, double seconds) noexcept {
+    return submitScrub(player, generation, seconds, ScrubMode::settled);
 }
 
 bool mp_seek_pending(Playback* player, std::uint64_t generation) noexcept {
@@ -519,6 +593,13 @@ bool mp_navigate(Playback* player, std::uint64_t generation, std::uint32_t kind,
         player->error.clear();
         player->navigationSubmission =
             backend->submitNavigation(static_cast<media::NavigationKind>(kind), id, title);
+        if (player->navigationSubmission.valid() &&
+            (kind == static_cast<std::uint32_t>(media::NavigationKind::videoTrack) ||
+             kind == static_cast<std::uint32_t>(media::NavigationKind::title))) {
+            // The file index describes the default video track and edition.
+            player->scrubCues.select(generation, L"");
+            player->scrubTargets = {};
+        }
         player->nextNavigationRequest = 0;
         return player->navigationSubmission.valid();
     } catch (...) { return false; }
@@ -623,25 +704,70 @@ bool mp_library_list(const wchar_t* root, LibraryList kind, HistoryVisitor visit
     } catch (...) { return false; }
 }
 
+static std::shared_ptr<media::MediaProbe> mediaProbe(const wchar_t* runtime) {
+    static std::mutex mutex;
+    static std::filesystem::path probeRoot;
+    static std::shared_ptr<media::MediaProbe> probe;
+    const auto directory = std::filesystem::path(runtime) / L"runtimes" / L"mpc-hc-x64";
+    const std::lock_guard lock(mutex);
+    if (!probe || probeRoot != directory) {
+        probe = std::make_shared<media::MediaProbe>(directory);
+        probeRoot = directory;
+    }
+    return probe; // The inspection owns its handle and happens after unlocking.
+}
+
+void mp_probe_source(const wchar_t* runtime, const wchar_t* path, SourceProbe* out) noexcept {
+    if (!out) return;
+    *out={};
+    if (!runtime || !*runtime || !path || !*path) return;
+    try {
+        media::ProbeBudget budget;
+        const auto details=mediaProbe(runtime)->inspect(path,false,&budget);
+        out->bytesRead=budget.bytesRead; out->reads=budget.reads; out->limited=budget.limited;
+        out->available=details.available;
+        out->encrypted=details.encrypted;
+        auto count=[](std::size_t n){return static_cast<std::uint32_t>((std::min)(n,std::size_t{UINT32_MAX}));};
+        out->videos=count(details.videoStreams); out->audios=count(details.audioStreams);
+        out->subtitles=count(details.subtitleStreams);
+        auto label=[](auto& dest,const std::wstring& value) {
+            std::size_t n=0;
+            for (auto c:value) {
+                if (n+1==sizeof(dest)) break;
+                dest[n++]=c>=32 && c<127 ? static_cast<char>(c) : '_';
+            }
+            dest[n]='\0';
+        };
+        label(out->container,details.container); label(out->audioCodec,details.audioCodec);
+        const media::VideoStreamDetails* selected=nullptr;
+        if (details.videoStreams==1 && !details.videoDetails.empty()) selected=&details.videoDetails.front();
+        else if (!details.videoDetailsTruncated) {
+            for (const auto& video:details.videoDetails) if (video.defaultTrack) {
+                if (selected) { selected=nullptr; break; }
+                selected=&video;
+            }
+        }
+        if (!selected) return;
+        auto numeric=[](const std::wstring& value)->std::uint32_t {
+            if (value.empty() || value.size()>8) return 0;
+            std::uint32_t n=0;
+            for (auto c:value) { if (c<L'0' || c>L'9') return 0; n=n*10+static_cast<unsigned>(c-L'0'); }
+            return n;
+        };
+        out->selected=count(selected->index+1); out->depth=numeric(selected->bitDepth);
+        out->width=numeric(selected->width); out->height=numeric(selected->height);
+        out->pq=selected->pq;out->hlg=selected->hlg;out->dolbyVision=selected->dolbyVision;
+        out->encrypted|=selected->encrypted;
+        label(out->codec,selected->codec);label(out->transfer,selected->transfer);
+        label(out->primaries,selected->primaries);label(out->hdrFormat,selected->hdrFormat);
+        label(out->hdrProfile,selected->dolbyVisionProfile);label(out->hdrCompatibility,selected->hdrCompatibility);
+    } catch (...) { *out={}; }
+}
+
 std::uint64_t mp_file_duration(const wchar_t* runtime, const wchar_t* path) noexcept {
     if (!runtime || !*runtime || !path || !*path) return 0;
     try {
-        // Move the shared probe out of the lock before opening the file. Each
-        // inspection owns a separate MediaInfo handle.
-        static std::mutex mutex;
-        static std::filesystem::path probeRoot;
-        static std::shared_ptr<media::MediaProbe> probe;
-        const auto directory = std::filesystem::path(runtime) / L"runtimes" / L"mpc-hc-x64";
-        std::shared_ptr<media::MediaProbe> current;
-        {
-            const std::lock_guard lock(mutex);
-            if (!probe || probeRoot != directory) {
-                probe = std::make_shared<media::MediaProbe>(directory);
-                probeRoot = directory;
-            }
-            current = probe;
-        }
-        const auto text = media::utf8(current->inspect(path).durationMilliseconds);
+        const auto text = media::utf8(mediaProbe(runtime)->inspect(path).durationMilliseconds);
         double ms = 0;
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), ms);
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||

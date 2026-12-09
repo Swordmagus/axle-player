@@ -3,8 +3,8 @@
 param([Parameter(Mandatory)][string]$BuildReceipt,
       [Parameter(Mandatory)][string]$Fixture,
       [Parameter(Mandatory)][string]$OutputDirectory,
-      [string]$DvdFolder,[uri]$LoopbackStream,
-      [ValidateSet('Local','Portable','Compatibility','RetryQueue','Corrupt','PinnedFailure','Dvd','Network','PortableNetwork','Tracker')]
+      [string]$DvdFolder,[uri]$LoopbackStream,[string]$HdrRemux,
+      [ValidateSet('Local','Portable','Compatibility','RetryQueue','Corrupt','PinnedFailure','Dvd','Network','PortableNetwork','Tracker','HdrRemux')]
       [string[]]$Cases=@('Local','Portable','Compatibility','RetryQueue','Corrupt','PinnedFailure','PortableNetwork'))
 $ErrorActionPreference='Stop'
 $receipt=(Resolve-Path -LiteralPath $BuildReceipt).Path
@@ -118,6 +118,12 @@ foreach($name in $Cases){
     foreach($arg in '--test-window-title',$title,'--trace',$trace,'--profile-root',$profile){$start.ArgumentList.Add($arg)}
     $source=$fixturePath;$options=@();$marker='video-ready vlc [1-9]';$expected=@('route attempt Local vlc reason ordinary-local')
     switch($name){
+        'HdrRemux' {
+            $film=Get-Item -LiteralPath $HdrRemux
+            $source=$film.FullName
+            $proof.film=@{name=$film.Name;bytes=$film.Length;modifiedUtc=$film.LastWriteTimeUtc.ToString('o')}
+            $marker='video-ready (vlc|directshow) [1-9]'
+        }
         'Tracker' {$marker='queue-end 0\r?$'}
         'Portable' {$marker='video-ready directshow [1-9]';$expected=@('route attempt Local directshow reason available-package-engine')}
         'Compatibility' {$options=@('--backend','mpc');$marker='video-ready mpc [1-9]';$expected=@('route attempt Local mpc reason explicit')}
@@ -184,6 +190,20 @@ foreach($name in $Cases){
         Start-Sleep -Milliseconds 250
         $text=Read-Trace $trace
         $lines=@($text -split '\r?\n');$run.attempts=@($lines|Where-Object {$_ -like 'route attempt *'})
+        if($name -eq 'HdrRemux'){
+            $decisions=@($lines|Where-Object {$_ -like 'route decision *'})
+            if($decisions.Count -ne 1 -or $decisions[0] -notmatch 'probe=Observed ' -or
+                $decisions[0] -notmatch 'size=3840x2160 depth=10 ' -or $decisions[0] -notmatch 'hdr10_base=HDR10-signalled '){
+                throw 'Automatic routing did not identify the real 4K HDR10 remux.'
+            }
+            $decision=$decisions[0]
+            if($decision -notmatch 'decision_us=(\d+) engine=(vlc|directshow) reason=(\S+)'){throw 'Missing route timing or reason.'}
+            $run.decisionUs=[long]$Matches[1];$chosen=$Matches[2];$reason=$Matches[3]
+            $expected=@("route attempt Local $chosen reason $reason")
+            $expectedEngine=if($decision -match 'display_class=sdr-709'){'vlc'}else{'directshow'}
+            if($expectedEngine -ne $chosen -or !($lines -match "^video-ready $chosen [1-9]")){throw 'The decoded picture and output-specific route disagree.'}
+            $run.decision=$decision
+        }
         if(($run.attempts -join '|') -cne ($expected -join '|')){throw "Unexpected engine attempts: $($run.attempts -join ', ')"}
         if($name -eq 'Tracker'){
             if(!($lines -match '^route ready$') -or !($lines -match '^queue-eof 0$') -or

@@ -58,11 +58,10 @@ struct Module {
       FreeLibrary(value);
   }
 };
-HMODULE loadFilterModule(const std::filesystem::path &file) {
+HMODULE loadFilterModule(const std::filesystem::path &file, DWORD& error) {
   auto module = LoadLibraryExW(file.c_str(), nullptr,
                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (!module)
-    return nullptr;
+  if (!module) { error=GetLastError(); return nullptr; }
   // These fixed app-local dependencies can adopt the foreign media worker in
   // their TLS runtime. They must remain mapped through native thread detach,
   // including a timed-out graph cleanup. Pin once in the OS module table;
@@ -71,18 +70,30 @@ HMODULE loadFilterModule(const std::filesystem::path &file) {
   HMODULE pinned = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                           reinterpret_cast<LPCWSTR>(module), &pinned)) {
+    error=GetLastError();
     FreeLibrary(module);
     return nullptr;
   }
   return module;
 }
-void require(HRESULT result, const wchar_t *operation) {
+class GraphFailure final : public std::runtime_error {
+public:
+  diagnostic::Origin origin;
+  GraphFailure(const std::string& message, diagnostic::Origin observation)
+      : std::runtime_error(message), origin(observation) {}
+};
+diagnostic::Origin failureOrigin(const std::exception& error, diagnostic::Origin fallback) {
+  const auto* failure=dynamic_cast<const GraphFailure*>(&error);
+  return failure ? failure->origin : fallback;
+}
+void requireAt(HRESULT result, const wchar_t *operation, diagnostic::Origin origin) {
   if (FAILED(result)) {
     std::wostringstream text;
     text << operation << L" failed (0x" << std::hex << static_cast<unsigned long>(result) << L").";
-    throw std::runtime_error(media::utf8(text.str()));
+    throw GraphFailure(media::utf8(text.str()),origin.with(diagnostic::Code::hresult,static_cast<std::uint32_t>(result)));
   }
 }
+#define require(result, operation) requireAt((result),(operation),MEDIA_ORIGIN(graphOperation))
 std::wstring widen(const char *text) {
   int length = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
   if (length <= 1)
@@ -219,14 +230,15 @@ struct NativeGraph {
     }
   }
   Com<IBaseFilter> load(const std::filesystem::path &file, REFCLSID clsid) {
-    Module module(loadFilterModule(file));
+    DWORD loadError=0;
+    Module module(loadFilterModule(file,loadError));
     if (!module.value)
-      throw std::runtime_error("An app-local filter or its dependency could not be loaded.");
+      throw GraphFailure("An app-local filter or its dependency could not be loaded.", MEDIA_ORIGIN(runtimeMissing).with(diagnostic::Code::win32,loadError));
     modules.push_back(std::move(module));
     using Getter = HRESULT(STDAPICALLTYPE *)(REFCLSID, REFIID, void **);
     auto get = reinterpret_cast<Getter>(GetProcAddress(modules.back().value, "DllGetClassObject"));
     if (!get)
-      throw std::runtime_error("Filter class-factory export is missing.");
+      throw GraphFailure("Filter class-factory export is missing.", MEDIA_ORIGIN(runtimeMissing).with(diagnostic::Code::win32,GetLastError()));
     IClassFactory *raw = nullptr;
     require(get(clsid, IID_IClassFactory, reinterpret_cast<void **>(&raw)), L"Get filter class factory");
     Com<IClassFactory> factory(raw);
@@ -347,14 +359,15 @@ struct NativeGraph {
       require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
       auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
       cancelled();
-      require(file->Load(path.c_str(), nullptr), L"Open media source");
+      requireAt(file->Load(path.c_str(), nullptr), L"Open media source", MEDIA_ORIGIN(sourceRejected));
     }
     cancelled();
     const bool hasVideo = disc || findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Video);
     if (hasVideo) {
       auto helper = runtime / L"D3DX9_43.dll";
       if (std::filesystem::exists(helper)) {
-        auto module = loadFilterModule(helper);
+        DWORD loadError=0;
+        auto module = loadFilterModule(helper,loadError);
         if (module)
           modules.emplace_back(module);
       }
@@ -397,7 +410,7 @@ struct NativeGraph {
     const GUID* audioMajor = disc ? nullptr : &MEDIATYPE_Audio;
     const bool hasAudio = static_cast<bool>(findPin(source.get(), PINDIR_OUTPUT, audioMajor));
     if (!hasVideo && !hasAudio)
-      throw std::runtime_error("No supported audio or video stream was found.");
+      throw GraphFailure("No supported audio or video stream was found.",MEDIA_ORIGIN(decoderOrOutput));
     if (hasAudio) {
       audio = load(runtime / L"LAVFilters64" / L"LAVAudio.ax", audioClass);
       auto settings = query<ILAVAudioSettings>(audio.get(), IID_ILAVAudioSettings);
@@ -672,7 +685,7 @@ struct NativeGraph {
       if (event == EC_COMPLETE)
         ended = true;
       else if (event == EC_ERRORABORT)
-        require(static_cast<HRESULT>(one), L"Native graph event");
+        requireAt(static_cast<HRESULT>(one), L"Native graph event", MEDIA_ORIGIN(graphErrorEvent));
     }
     OAFilterState state = State_Stopped;
     if (control && SUCCEEDED(control->GetState(0, &state))) {
@@ -768,6 +781,7 @@ struct NativeGraph {
 using directshow_detail::Command;
 using directshow_detail::Kind;
 struct Shared {
+  diagnostic::Sink diagnosticSink;
   std::mutex mutex;
   Snapshot snapshot;
   std::vector<Track> audio, subtitles;
@@ -822,11 +836,13 @@ struct Shared {
     workerId = 0;
     cleanupComplete = true;
   }
-  void workerFailure(const wchar_t* message) noexcept {
+  void workerFailure(const wchar_t* message, diagnostic::Origin origin) noexcept {
     try {
       std::lock_guard lock(mutex);
       snapshot.status=Status::error;
       snapshot.error=message;
+      snapshot.origin=origin;
+      diagnosticSink.publish(snapshot.origin);
     } catch (...) { debugCaughtBackendException("DirectShow failure report: "); }
   }
 };
@@ -841,7 +857,7 @@ DWORD WINAPI worker(void *argument) noexcept {
   } finish{*state};
   HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (FAILED(initialized)) {
-    state->workerFailure(L"The native media worker could not initialize COM.");
+    state->workerFailure(L"The native media worker could not initialize COM.",MEDIA_ORIGIN(initialization).with(diagnostic::Code::hresult,initialized));
     return 0;
   }
   struct Apartment {
@@ -985,6 +1001,7 @@ DWORD WINAPI worker(void *argument) noexcept {
               break;
             }
             snapshot.error.clear();
+            snapshot.origin={};
           }
         } catch (const std::exception &failure) {
           if (activeGeneration != state->generation.load() || state->stopping) {
@@ -995,10 +1012,14 @@ DWORD WINAPI worker(void *argument) noexcept {
             // A rejected control leaves the graph alive. The next poll still
             // reports its true transport state and any separate EC_ERRORABORT.
             snapshot.error = widen(failure.what());
+            snapshot.origin = failureOrigin(failure,MEDIA_ORIGIN(transportRejected)).warning(diagnostic::Cause::transportRejected);
+            state->diagnosticSink.publish(snapshot.origin);
           } else {
             graph.reset();
             snapshot.status = Status::error;
             snapshot.error = widen(failure.what());
+            snapshot.origin = failureOrigin(failure,MEDIA_ORIGIN(graphOpen));
+            state->diagnosticSink.publish(snapshot.origin);
           }
         }
       }
@@ -1016,6 +1037,8 @@ DWORD WINAPI worker(void *argument) noexcept {
           graph.reset();
           snapshot.status = Status::error;
           snapshot.error = widen(failure.what());
+          snapshot.origin = failureOrigin(failure,MEDIA_ORIGIN(backendError));
+          if (activeGeneration==state->generation.load() && !state->stopping) state->diagnosticSink.publish(snapshot.origin);
           state->publishNavigation(activeGeneration, {}, {});
           state->publish(activeGeneration, snapshot);
         }
@@ -1038,7 +1061,7 @@ DWORD WINAPI worker(void *argument) noexcept {
     graph.reset();
   } catch (...) {
     debugCaughtBackendException("DirectShow worker: ");
-    state->workerFailure(L"The native media worker stopped unexpectedly.");
+    state->workerFailure(L"The native media worker stopped unexpectedly.",MEDIA_ORIGIN(backendError));
   }
   return 0;
 }
@@ -1123,6 +1146,10 @@ public:
       CloseHandle(thread_);
     }
   }
+  void setDiagnosticSink(diagnostic::Sink sink) override {
+    Backend::setDiagnosticSink(sink);
+    state_->diagnosticSink=std::move(sink);
+  }
   const wchar_t *id() const override { return L"directshow"; }
   const wchar_t *name() const override { return L"DirectShow (experimental)"; }
   Capabilities capabilities() const override {
@@ -1150,12 +1177,14 @@ public:
       return false;
     }
     if (!ensureThread()) {
+      openingOrigin_=MEDIA_ORIGIN(workerLaunch);
       error = L"The native media worker could not start.";
       return false;
     }
     {
       std::lock_guard lock(state_->mutex);
       if (state_->cleanupComplete && state_->snapshot.status == Status::error) {
+        openingOrigin_=state_->snapshot.origin;
         error = state_->snapshot.error;
         return false;
       }
@@ -1304,7 +1333,7 @@ public:
     const auto elapsed = GetTickCount64() - *retirementStarted_;
     const DWORD remaining = elapsed < shutdownBudgetMs ? shutdownBudgetMs - static_cast<DWORD>(elapsed) : 0;
     if (!waitForWorker(remaining)) {
-      state_->workerFailure(L"Waiting for the previous native graph to finish cleanup.");
+      state_->workerFailure(L"Waiting for the previous native graph to finish cleanup.",MEDIA_ORIGIN(retirement));
       return;
     }
     {

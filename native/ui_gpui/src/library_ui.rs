@@ -1969,7 +1969,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                         card.child(settings_detail(palette).child("Media Player Project"))
                     },
                 ),
-            ),
+            ).child(ui_button("settings-bug-reports", "Bug reports", Command::BugReports, true, cx).child("Bug reports")),
         )
 }
 

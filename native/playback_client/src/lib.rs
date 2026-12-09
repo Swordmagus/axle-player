@@ -5,10 +5,14 @@
 mod ffi;
 pub mod library;
 mod model;
+mod native_diagnostic;
+mod output_evidence;
 pub mod queue;
 pub mod routing;
+mod source_evidence;
 mod session;
 pub mod viewport;
 
 pub use model::*;
+pub use native_diagnostic::NativeDiagnostic;
 pub use session::Player;

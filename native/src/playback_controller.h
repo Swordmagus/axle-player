@@ -50,6 +50,8 @@ public:
     bool retiring() const noexcept { return retiring_; }
     const std::wstring& choice() const noexcept { return choice_; }
     std::uint64_t generation() const noexcept { return generation_; }
+    const diagnostic::History& diagnostics() const noexcept { return *diagnostics_; }
+    void recordDiagnostic(diagnostic::Origin origin) noexcept;
 private:
     struct Restore {
         Snapshot desired;
@@ -63,6 +65,7 @@ private:
     std::filesystem::path root_, isolatedVlcWorker_, mpcRuntime_;
     std::unique_ptr<Backend> active_;
     Snapshot state_;
+    std::shared_ptr<diagnostic::History> diagnostics_=std::make_shared<diagnostic::History>();
     std::optional<Restore> restore_;
     PendingSeekAck pendingSeek_;
     std::function<void(HWND)> prepareVideo_;
@@ -80,6 +83,6 @@ private:
     Snapshot pollBackend();
     void observeRestorePosition();
     void close(bool cooperative) noexcept;
-    void fail(const std::wstring& error) noexcept;
+    void fail(const std::wstring& error, diagnostic::Origin origin) noexcept;
 };
 }

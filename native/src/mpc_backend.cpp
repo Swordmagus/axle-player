@@ -631,7 +631,9 @@ class MpcBackend final:public Backend {
     void command(unsigned int id) {
         if (!shuttingDown_ && (!statusChannel_ || statusChannel_->finishScrub()) && ownFrame()) PostMessageW(player_,WM_COMMAND,id,0);
     }
-    void fail(const std::wstring& error) { cancelSteps();
+    void fail(const std::wstring& error,diagnostic::Origin origin={}) { cancelSteps();
+        state_.origin=origin ? origin : MEDIA_ORIGIN(backendError);
+        diagnosticSink_.publish(state_.origin);
         state_.status=Status::error;
         state_.error=error;
         pendingOpen_=pendingEmbed_=awaitingGraph_=false;
@@ -818,7 +820,7 @@ class MpcBackend final:public Backend {
         if (SUCCEEDED(hr)) return true;
         std::wostringstream error;
         error << operation << L" (HRESULT 0x" << std::hex << static_cast<unsigned>(hr) << L")";
-        fail(error.str());
+        fail(error.str(),MEDIA_ORIGIN(backendError).with(diagnostic::Code::hresult,static_cast<std::uint32_t>(hr)));
         return false;
     }
     HWND rendererWindow() const {
@@ -1400,17 +1402,22 @@ public:
         if (process_) {
             const auto observed=observeProcess(process_);
             if (observed.state==owned_cleanup::WaitState::failed) {
-                fail(L"Cannot verify the owned MPC-HC process (Windows error "+std::to_wstring(observed.error)+L").");
+                fail(L"Cannot verify the owned MPC-HC process (Windows error "+std::to_wstring(observed.error)+L").",MEDIA_ORIGIN(workerTransport).with(diagnostic::Code::win32,observed.error));
                 return state_; // Preserve ownership; the controller will request cleanup.
             }
             if (observed.state==owned_cleanup::WaitState::signaled) {
-                if (state_.status!=Status::error) fail(L"The owned MPC-HC playback process exited.");
+                if (state_.status!=Status::error) {
+                    DWORD code{};
+                    const auto origin=MEDIA_ORIGIN(workerExit);
+                    fail(L"The owned MPC-HC playback process exited.",GetExitCodeProcess(process_,&code)
+                        ? origin.with(diagnostic::Code::processExit,code) : origin);
+                }
                 releaseHandles();
                 return state_;
             }
         }
         if (state_.status==Status::error) return state_;
-        if (!player_ && process_ && now-started_>15000) { fail(L"MPC-HC did not connect within 15 seconds."); return state_; }
+        if (!player_ && process_ && now-started_>15000) { fail(L"MPC-HC did not connect within 15 seconds.",MEDIA_ORIGIN(workerTimeout)); return state_; }
         if ((firstLoadPending_ || state_.status==Status::opening) && opened_ && now-opened_>45000) {
             fail(openDeliveryUnconfirmed_ ? L"MPC-HC did not confirm the initial open command or load a graph within 45 seconds." :
                  L"MPC-HC did not load the media within 45 seconds.");

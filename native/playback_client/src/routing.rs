@@ -1,5 +1,7 @@
 //! Source eligibility for the native engines shipped with this player.
 use crate::Engine;
+pub use crate::source_evidence::{probe_local, ProbeStatus, SourceEvidence};
+pub use crate::output_evidence::OutputEvidence;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,15 +59,34 @@ pub struct Route {
 }
 
 pub fn select(source: SourceKind, pinned: Option<Engine>, installed: &[Engine]) -> Option<Route> {
+    select_with(source, pinned, installed, &SourceEvidence::default())
+}
+
+pub fn select_with(source: SourceKind, pinned: Option<Engine>, installed: &[Engine], evidence: &SourceEvidence) -> Option<Route> {
+    select_for_output(source, pinned, installed, evidence, OutputEvidence::default())
+}
+
+pub fn select_for_output(source: SourceKind, pinned: Option<Engine>, installed: &[Engine], evidence: &SourceEvidence, output: OutputEvidence) -> Option<Route> {
     if let Some(engine) = pinned {
         return (installed.contains(&engine) && source.accepts(engine)).then_some(Route {
             engine, alternative: None, reason: "explicit",
         });
     }
+    if source == SourceKind::Local && evidence.automatic_block_reason().is_some() { return None; }
     // The original MPC-HC process is a user-selected compatibility route.
     // No file extension establishes the stream codec, HDR mastering or DRM.
     let (order, reason): (&[Engine], _) = match source {
-        SourceKind::Local => (&[Engine::Vlc, Engine::MpcNative], "ordinary-local"),
+        SourceKind::Local => match evidence.native_video_reason() {
+            // The packaged VLC D3D11 path matches its composition host's monitor
+            // and converts PQ/HLG to SDR using its Hable shader. DV-only sources
+            // lack that input contract. The native renderer can interpret DV side data.
+            Some("source-dolby-vision-sdr-base") if output.sdr_709() =>
+                (&[Engine::Vlc, Engine::MpcNative], "source-dolby-vision-sdr-base"),
+            Some(reason) if output.sdr_709() && reason != "source-dolby-vision-no-declared-fallback" =>
+                (&[Engine::Vlc, Engine::MpcNative], "source-hdr-on-sdr"),
+            Some(reason) => (&[Engine::MpcNative, Engine::Vlc], reason),
+            None => (&[Engine::Vlc, Engine::MpcNative], "ordinary-local"),
+        },
         SourceKind::Dvd => (&[Engine::MpcNative, Engine::Vlc], "authored-dvd"),
         SourceKind::SharedDvd => (&[Engine::Vlc], "authored-dvd-share"),
         SourceKind::UnsupportedDvd => return None,
@@ -107,6 +128,99 @@ pub fn host_startup_failure(engine: Engine, message: &str) -> bool {
 mod tests {
     use super::*;
     use Engine::*;
+    #[test]
+    fn monitor_mode_changes_the_hdr_route_without_changing_manual_or_ordinary_playback() {
+        let mut video = SourceEvidence {
+            status: ProbeStatus::Observed, selected_video: Some(0), codec: "HEVC".into(),
+            depth: 10, pq: true, hdr_compatibility: "HDR10".into(), ..Default::default()
+        };
+        let select=|e: &SourceEvidence, output| select_for_output(SourceKind::Local, None, &Engine::ALL, e, output).unwrap();
+        let hdr=OutputEvidence::from_windows(Some((12,10,1,1)));
+        let sdr=OutputEvidence::from_windows(Some((0,8,1,0)));
+        assert_eq!(select(&video,hdr).engine,MpcNative);
+        assert!(video.presentation(MpcNative,hdr).contains("HDR10 metadata"));
+        assert_eq!((select(&video,sdr).engine,select(&video,sdr).reason), (Vlc,"source-hdr-on-sdr"));
+        assert!(video.presentation(Vlc,sdr).contains("HDR-to-SDR conversion"));
+        for report in [None, Some((-1,-1,-1,-1)), Some((12,8,1,1)), Some((0,10,1,1)),
+            Some((12,10,1,0)), Some((12,10,0,1))] {
+            let unknown=OutputEvidence::from_windows(report);
+            assert!(unknown.trace().ends_with("unconfirmed"));
+            assert!(video.presentation(MpcNative,unknown).contains("has not been confirmed"));
+        }
+        let pinned=select_for_output(SourceKind::Local,Some(MpcNative),&Engine::ALL,&video,sdr).unwrap();
+        assert_eq!((pinned.reason,pinned.alternative),("explicit",None));
+        let only_native=select_for_output(SourceKind::Local,None,&[MpcNative],&video,sdr).unwrap();
+        assert_eq!((only_native.engine,only_native.alternative,only_native.reason),(MpcNative,None,"available-package-engine"));
+        video.pq=false;video.hdr_compatibility.clear();video.hlg=true;
+        assert_eq!(select(&video,sdr).engine,Vlc);
+        assert_eq!(select(&video,hdr).reason,"source-hlg");
+        video.hlg=false;
+        for output in [hdr,sdr,OutputEvidence::default()] {
+            for bits in [8,10,12] {
+                video.depth=bits;
+                assert_eq!(select(&video,output).reason,"ordinary-local");
+                assert_eq!(video.presentation(Vlc,output).contains("more than 10 bits"),bits>10);
+            }
+        }
+    }
+
+    #[test]
+    fn dolby_compatibility_and_source_encryption_are_separate_from_display_support() {
+        let sdr=OutputEvidence::from_windows(Some((0,8,0,0)));
+        let mut video=SourceEvidence { status:ProbeStatus::Observed, selected_video:Some(0), codec:"HEVC".into(),
+            depth:10,pq:true,dolby_vision:true,hdr_profile:"dvhe.05".into(),..Default::default() };
+        let select=|e: &SourceEvidence| select_for_output(SourceKind::Local,None,&Engine::ALL,e,sdr);
+        assert_eq!(select(&video).unwrap().engine,MpcNative);
+        let dv_only=video.presentation(MpcNative,sdr);
+        assert!(dv_only.contains("No compatible HDR10") && dv_only.contains("no native Dolby Vision signalling"));
+        assert!(!dv_only.contains("HDR-to-SDR"));
+        for (compatibility,note) in [("HDR10 / HDR10","HDR10-compatible base"),("HLG","HLG base"),("SDR","SDR-compatible base")] {
+            video.hdr_profile="dvhe.08".into();video.hdr_compatibility=compatibility.into();
+            assert_eq!(select(&video).unwrap().engine,Vlc);
+            assert!(video.presentation(Vlc,sdr).contains(note));
+        }
+        video.encrypted=true;
+        assert!(select(&video).is_none());
+        assert!(video.automatic_block_reason().unwrap().contains("no authorized protected-media provider"));
+        let pinned=select_for_output(SourceKind::Local,Some(Vlc),&Engine::ALL,&video,sdr).unwrap();
+        assert_eq!((pinned.engine,pinned.alternative),(Vlc,None));
+        video.status=ProbeStatus::Limited;
+        assert!(video.automatic_block_reason().is_none());
+        assert_eq!(select(&video).unwrap().reason,"ordinary-local");
+    }
+    #[test]
+    fn hdr_priority_requires_a_qualified_default_stream_and_preserves_overrides() {
+        let mut hdr=SourceEvidence { status: ProbeStatus::Observed, selected_video: Some(1),
+            codec: "HEVC".into(), depth: 10, pq: true, hdr_compatibility: "HDR10".into(), ..Default::default() };
+        let first=|e: &SourceEvidence| select_with(SourceKind::Local,None,&Engine::ALL,e).unwrap();
+        assert_eq!((first(&hdr).engine,first(&hdr).alternative,first(&hdr).reason),(MpcNative,Some(Vlc),"source-hdr10"));
+        let pinned=select_with(SourceKind::Local,Some(Vlc),&Engine::ALL,&hdr).unwrap();
+        assert_eq!((pinned.engine,pinned.alternative,pinned.reason),(Vlc,None,"explicit"));
+        assert_eq!(select_with(SourceKind::Address,None,&Engine::ALL,&hdr).unwrap().engine,Vlc);
+        assert!(select_with(SourceKind::Local,None,&[Mpc],&hdr).is_none());
+        hdr.dolby_vision=true;
+        assert_eq!(first(&hdr).reason,"source-dolby-vision");
+        hdr.hdr_compatibility.clear();hdr.hdr_profile="dvhe.05".into();
+        assert_eq!(first(&hdr).reason,"source-dolby-vision-no-declared-fallback");
+        assert!(hdr.trace().contains("hdr10_base=not-signalled output_fidelity=unverified"));
+        hdr.dolby_vision=false;
+        assert_eq!(first(&hdr).reason,"source-pq");
+        hdr.hlg=true;
+        assert_eq!(first(&hdr).engine,Vlc); // contradictory transfer tags
+        hdr.pq=false;
+        assert_eq!(first(&hdr).reason,"source-hlg");
+        for status in [ProbeStatus::TimedOut,ProbeStatus::Limited,ProbeStatus::Unavailable,ProbeStatus::NotProbed] {
+            hdr.status=status;
+            assert_eq!(first(&hdr).engine,Vlc);
+        }
+        hdr.status=ProbeStatus::Observed;hdr.selected_video=None;
+        assert_eq!(first(&hdr).engine,Vlc);
+        hdr.selected_video=Some(0);hdr.hlg=false;
+        for depth in [8, 10, 12] {
+            hdr.depth=depth;
+            assert_eq!(first(&hdr).engine,Vlc); // depth alone does not establish HDR
+        }
+    }
     #[test]
     fn package_source_and_override_choose_real_engines() {
         let full = Engine::ALL;

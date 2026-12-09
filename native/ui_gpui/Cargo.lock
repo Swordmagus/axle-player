@@ -1428,6 +1428,7 @@ dependencies = [
  "media-player-client",
  "raw-window-handle",
  "resvg",
+ "serde_json",
  "windows",
 ]
 

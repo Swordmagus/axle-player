@@ -4,6 +4,20 @@
 #include <cstdint>
 
 struct Playback;
+struct NativeDiagnosticRecord {
+    std::uint64_t generation, sequence, missed, ageMs;
+    std::uint32_t engine, cause, severity, file, line, domain, code;
+    char function[64];
+};
+static_assert(sizeof(NativeDiagnosticRecord)==128);
+// Sanitized, primary-source facts. selected is one-based; zero means ambiguous/absent.
+struct SourceProbe {
+    std::uint32_t available, limited, bytesRead, reads, videos, audios, subtitles, selected, depth, width, height;
+    std::uint32_t pq, hlg, dolbyVision, encrypted;
+    char container[32], codec[32], audioCodec[32], transfer[32], primaries[32];
+    char hdrFormat[96], hdrProfile[96], hdrCompatibility[96];
+};
+static_assert(sizeof(SourceProbe)==508);
 
 struct PlaybackState {
     std::uint64_t generation;
@@ -74,8 +88,10 @@ __declspec(dllexport) bool mp_open(Playback*, const wchar_t* media, const wchar_
 __declspec(dllexport) bool mp_open_disc(Playback*, const wchar_t* folder, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_switch(Playback*, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_poll(Playback*, PlaybackState*) noexcept;
+__declspec(dllexport) bool mp_native_diagnostic(Playback*, bool current, std::uint64_t after, NativeDiagnosticRecord*) noexcept;
 __declspec(dllexport) bool mp_action(Playback*, PlaybackAction, double, const wchar_t*) noexcept;
 __declspec(dllexport) bool mp_scrub(Playback*, std::uint64_t generation, double seconds, bool final) noexcept;
+__declspec(dllexport) bool mp_refine_scrub(Playback*, std::uint64_t generation, double seconds) noexcept;
 __declspec(dllexport) bool mp_seek_pending(Playback*, std::uint64_t generation) noexcept;
 __declspec(dllexport) bool mp_session_action(Playback*, std::uint64_t generation, PlaybackAction, double, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_tracks(Playback*, bool audio, TrackVisitor, void*) noexcept;
@@ -104,6 +120,7 @@ __declspec(dllexport) void mp_layout(bool videoSurface, bool videoTrack, bool fu
                                     bool maximized, double width, double height, TransportLayout*) noexcept;
 __declspec(dllexport) bool mp_library_list(const wchar_t*, LibraryList, HistoryVisitor, void*) noexcept;
 __declspec(dllexport) std::uint64_t mp_file_duration(const wchar_t*, const wchar_t*) noexcept;
+__declspec(dllexport) void mp_probe_source(const wchar_t*, const wchar_t*, SourceProbe*) noexcept;
 __declspec(dllexport) bool mp_library_folder(const wchar_t*, bool, bool, const wchar_t*) noexcept;
 __declspec(dllexport) bool mp_write_queue(const wchar_t*, const wchar_t* const*, std::size_t) noexcept;
 __declspec(dllexport) int mp_remember_recent(const wchar_t*, int) noexcept;

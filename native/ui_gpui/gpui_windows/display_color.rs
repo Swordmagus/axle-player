@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::Write,
     sync::RwLock,
@@ -19,6 +19,34 @@ use windows::Win32::{
 
 // A handle is present only while its renderer owns a validated FP16 UI target.
 static LINEAR_WINDOWS: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+static WINDOW_OUTPUTS: RwLock<BTreeMap<usize, (usize, OutputColor, Instant)>> =
+    RwLock::new(BTreeMap::new());
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+impl crate::platform::WindowsPlatform {
+    /// Last Windows display report for this window, in (DXGI color space, bits
+    /// per color, HDR supported, HDR active) order. Unknown fields are -1.
+    /// This reads the monitor cache used by the renderer; it never queries DXGI.
+    pub fn window_output_color(hwnd: usize) -> Option<(i32, i32, i32, i32)> {
+        if hwnd == 0 {
+            return None;
+        }
+        let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
+        let outputs = WINDOW_OUTPUTS
+            .read()
+            .unwrap_or_else(|lock| lock.into_inner());
+        let &(id, profile, checked) = outputs.get(&hwnd)?;
+        if id == 0 || id != monitor.0 as usize || checked.elapsed() > POLL_INTERVAL {
+            return None;
+        }
+        Some((
+            profile.dxgi_space,
+            profile.bits,
+            profile.hdr_supported,
+            profile.hdr_active,
+        ))
+    }
+}
 
 /// Whether the current UI target for this window blends colors in linear scRGB.
 /// Unknown HWNDs and windows using the SDR target return false.
@@ -113,6 +141,7 @@ impl OutputColor {
 
 #[derive(Default)]
 pub(crate) struct ColorMonitor {
+    hwnd: usize,
     monitor: usize,
     last_check: Option<Instant>,
     profile: Option<OutputColor>,
@@ -121,6 +150,10 @@ pub(crate) struct ColorMonitor {
 impl ColorMonitor {
     pub(crate) fn invalidate(&mut self) {
         self.last_check = None;
+        WINDOW_OUTPUTS
+            .write()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .remove(&self.hwnd);
     }
 
     pub(crate) fn poll(&mut self, hwnd: HWND) -> Option<OutputColor> {
@@ -131,7 +164,7 @@ impl ColorMonitor {
         if !moved
             && self
                 .last_check
-                .is_some_and(|last| now - last < Duration::from_secs(5))
+                .is_some_and(|last| now - last < POLL_INTERVAL)
         {
             return None;
         }
@@ -139,9 +172,20 @@ impl ColorMonitor {
         unsafe { gpui_query_output_color(monitor, &mut profile) };
         let changed = moved || self.profile != Some(profile) || self.last_check.is_none();
         self.monitor = id;
+        self.hwnd = hwnd.0 as usize;
+        WINDOW_OUTPUTS
+            .write()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .insert(self.hwnd, (id, profile, now));
         self.profile = Some(profile);
         self.last_check = Some(now);
         changed.then_some(profile)
+    }
+}
+
+impl Drop for ColorMonitor {
+    fn drop(&mut self) {
+        self.invalidate();
     }
 }
 

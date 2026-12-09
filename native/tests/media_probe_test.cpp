@@ -31,6 +31,13 @@ int wmain(int argc,wchar_t** argv){
     check(reversed.available&&reversed.videoDetails.size()==2&&reversed.pq&&reversed.videoCodec==L"HEVC"&&
           reversed.videoDetails[0].pq&&!reversed.videoDetails[1].pq&&reversed.videoDetails[1].codec==L"AVC",
           "first-stream compatibility fields follow actual stream order");
+    ProbeBudget budget;
+    auto bounded=probe.inspect(root/L"tests"/L"media"/L"metadata"/L"hdr-sdr-video-tracks.mkv",false,&budget);
+    check(bounded.available&&!budget.limited&&budget.reads>0&&budget.reads<=ProbeBudget::maxReads&&
+          budget.bytesRead<=ProbeBudget::maxBytes&&bounded.videoDetails.size()==2&&
+          !bounded.videoDetails[0].defaultTrack&&bounded.videoDetails[0].hdrCompatibility==L"HDR10"&&
+          bounded.videoDetails[1].defaultTrack&&!bounded.videoDetails[1].pq,
+          "bounded routing inspection keeps the marked default separate from the HDR stream");
     auto renamed=output/L"misleading-hdr-name.txt";std::filesystem::copy_file(root/L"tests"/L"media"/L"sdr-test.mp4",renamed,std::filesystem::copy_options::overwrite_existing);auto misleading=probe.inspect(renamed);
     check(misleading.available&&misleading.videoCodec==L"AVC"&&!misleading.pq&&!misleading.dolbyVision,"content identification ignores filename and extension");
     check(!probe.inspect(output/L"missing.mkv").available,"missing source fails cleanly");

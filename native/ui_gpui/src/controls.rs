@@ -2019,6 +2019,7 @@ pub(crate) fn menu_rows(
             ),
             row("Playback engine", "›", C::Submenu(Menu::Engine), true),
             row("Tools", "›", C::Submenu(Menu::Tools), true),
+            row("Bug reports", "", C::BugReports, true),
             row(
                 if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
                 "",
@@ -2042,7 +2043,7 @@ pub(crate) fn menu_rows(
         Menu::Engine => {
             let source = view.current_source();
             let mut rows = vec![row("Automatic", if view.pinned_engine.is_none() { "✓" } else { "" },
-                C::Engine(None), crate::routing::select(source, None, &view.options.engines).is_some())];
+                C::Engine(None), view.automatic_for_current().is_some())];
             rows.extend(view.options.engines.iter().copied().map(|engine| row(engine.label(),
                 if view.pinned_engine == Some(engine) { "✓" } else { "" },
                 C::Engine(Some(engine)), source.accepts(engine))));
@@ -2270,7 +2271,7 @@ fn menu_icon(command: Command, playing: bool) -> Option<&'static str> {
         Command::SubtitleFile | Command::Submenu(Menu::SubtitleTracks) => "\u{ed1e}",
         Command::Fullscreen => "\u{e740}",
         Command::Mini => "\u{ee49}",
-        Command::Properties => "\u{e946}",
+        Command::Properties | Command::BugReports => "\u{e946}",
         Command::CreatePlaylist(_) => "\u{e710}",
         _ => return None,
     })
