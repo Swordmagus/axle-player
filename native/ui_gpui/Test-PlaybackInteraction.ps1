@@ -80,15 +80,21 @@ if($ScrubDrag){
         owner=$handle.ToInt64();pid=$player.Id;resampled=$false}
     $focused=[System.Windows.Automation.AutomationElement]::FocusedElement
     $proof.park.initialUiaFocus=if($focused -and $focused.Current.ProcessId -eq $player.Id){$focused.Current.Name}else{$null}
-    Start-Sleep -Milliseconds 4300
-    $proof.park.resampled=[PlayerReturnWindow]::Parked($handle,$cxScreen,$cyScreen)
-    $proof.park.foreground=[PlayerReturnWindow]::Foreground()
-    [uint32]$frontPid=0
-    $null=[PlayerReturnWindow]::Thread([IntPtr]::new([long]$proof.park.foreground),[ref]$frontPid)
-    $frontProcess=Get-Process -Id $frontPid -ErrorAction SilentlyContinue
-    $proof.park.foregroundProcess=if($frontProcess){$frontProcess.ProcessName}
-    $proof.park.pointer=[GpuiWindowKeys]::PhysicalPointer()
-    if(!$proof.park.resampled -or $proof.park.foreground -ne $handle.ToInt64()){throw 'The pointer or foreground left the parked picture before the idle sample.'}
+    $parkTimer=[Diagnostics.Stopwatch]::StartNew()
+    $steady=[Diagnostics.Stopwatch]::StartNew()
+    $previousPointer=[GpuiWindowKeys]::PhysicalPointer()
+    do {
+        Start-Sleep -Milliseconds 100
+        $at=[GpuiWindowKeys]::PhysicalPointer()
+        $proof.park.pointer=$at
+        $proof.park.foreground=[PlayerReturnWindow]::Foreground()
+        $overPicture=[Math]::Abs($at[0]-$cxScreen) -lt 120*$scale -and [Math]::Abs($at[1]-$cyScreen) -lt 90*$scale
+        $proof.park.resampled=$overPicture -and [PlayerReturnWindow]::Parked($handle,$at[0],$at[1]) -and $proof.park.foreground -eq $handle.ToInt64()
+        if(!$proof.park.resampled -or $at[0] -ne $previousPointer[0] -or $at[1] -ne $previousPointer[1]){$steady.Restart()}
+        $previousPointer=$at
+        if($parkTimer.ElapsedMilliseconds -gt 14000){throw 'The active playback picture did not have a stationary pointer for the idle test.'}
+    }while($steady.ElapsedMilliseconds -lt 4300)
+    $proof.park.steadyMs=$steady.ElapsedMilliseconds
     $idle=Measure-PlayerScene 'playing-idle'
     $idle.titleBarAccessible=[bool](Find-Control 'Playback menu bar')
     $idle.transportAccessible=[bool](Find-Control 'More options')

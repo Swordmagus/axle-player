@@ -15,10 +15,23 @@ function Save-PaintedWindow([string]$Receipt,[string]$Image,[int]$Width,[int]$He
     }finally{$captureProcess.Dispose()}
 }
 function Get-PaintedGlyph($name,$tag) {
-    $control=Wait-For {Find-Control $name -Type $button} "painted $name button"
-    $b=$control.Current.BoundingRectangle
     $client=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
     $w=$client[2]-$client[0];$h=$client[3]-$client[1]
+    $last=$null
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        $control=Find-Control $name -Type $button
+        if($control){
+            $b=$control.Current.BoundingRectangle
+            $inside= !$b.IsEmpty -and $b.Width -ge 20*$scale -and $b.Height -ge 20*$scale -and
+                $b.Left -ge $client[0] -and $b.Right -le $client[2] -and
+                $b.Top -ge $client[1] -and $b.Bottom -le $client[3]
+            if($inside -and $null -ne $last -and $last.Equals($b)){break}
+            $last=if($inside){$b}else{$null}
+        }else{$last=$null}
+        if($clock.ElapsedMilliseconds -ge 5000){throw "Visible $name glyph did not settle in the client. Last bounds $b, client $($client -join ',')."}
+        Start-Sleep -Milliseconds 50
+    }while($true)
     $temp=Join-Path $folder "$tag-frame.png"
     $receipt=Join-Path $folder "$tag-frame.json"
     Save-PaintedWindow $receipt $temp $w $h

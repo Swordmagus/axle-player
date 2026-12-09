@@ -64,12 +64,14 @@ double number(const std::wstring& text) {
 struct MpcProfileChoices {
     bool hardwareSet=false;
     bool useDefaultAudio=true;
+    bool updaterConfigured=false;
 };
 MpcProfileChoices profileChoices(const std::wstring& text) {
     MpcProfileChoices choices;
     std::wistringstream lines(text);
     std::wstring section,line;
     constexpr std::wstring_view audioKey=L"audiorenderertype=";
+    constexpr std::wstring_view updaterKey=L"updaterautocheck=";
     while (std::getline(lines,line)) {
         if (!line.empty() && line.back()==L'\r') line.pop_back();
         std::transform(line.begin(),line.end(),line.begin(),std::towlower);
@@ -79,6 +81,10 @@ MpcProfileChoices profileChoices(const std::wstring& text) {
         } else if (section==L"settings" && line.starts_with(audioKey)) {
             // MPC's portable profile uses the last entry and preserves nonempty values verbatim.
             choices.useDefaultAudio=line.size()==audioKey.size();
+        } else if (section==L"settings" && line.starts_with(updaterKey)) {
+            std::wistringstream value(line.substr(updaterKey.size()));
+            int choice=-1;
+            choices.updaterConfigured=(value>>choice) && (choice==0 || choice==1);
         } else if (section==L"internal filters\\lavvideo\\hwaccel" && line.starts_with(L"hwaccel=")) {
             choices.hardwareSet=true;
         }
@@ -654,23 +660,26 @@ class MpcBackend final:public Backend {
                 }
                 const auto choices=profileChoices(text);
                 useDefaultAudio=choices.useDefaultAudio;
-                if(!choices.hardwareSet) {
+                if(!choices.hardwareSet || !choices.updaterConfigured) {
                     std::ofstream append(ini,std::ios::binary|std::ios::app);
-                    const std::wstring setting=L"\r\n[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=5\r\n";
+                    std::wstring setting;
+                    if (!choices.hardwareSet) setting+=L"\r\n[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=5\r\n";
+                    // An unanswered update prompt runs before the slave handshake.
+                    if (!choices.updaterConfigured) setting+=L"\r\n[Settings]\r\nUpdaterAutoCheck=0\r\n";
                     for(wchar_t character:setting) {
                         if(little || big) {
                             char low=static_cast<char>(character&255),high=static_cast<char>((character>>8)&255);
                             append.put(little?low:high);append.put(little?high:low);
                         } else append.put(static_cast<char>(character));
                     }
-                    if(!append){error=L"Cannot store app-local LAV D3D11 decoding preference.";return false;}
+                    if(!append){error=L"Cannot complete the app-local MPC-HC settings.";return false;}
                 }
                 return true;
             }
             std::filesystem::create_directories(config_);
             // The existence of this adjacent file selects portable mode before
             // MPC-HC opens its settings store. Never overwrite user settings.
-            const char* content="[Settings]\r\nAllowMultipleInstances=1\r\nKeepHistory=0\r\nShowOSD=0\r\nDSVidRen=14\r\nLastGPUCheck=1\r\nRememberWindowPos=0\r\nRememberWindowSize=0\r\n[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=5\r\n";
+            const char* content="[Settings]\r\nAllowMultipleInstances=1\r\nKeepHistory=0\r\nShowOSD=0\r\nDSVidRen=14\r\nLastGPUCheck=1\r\nUpdaterAutoCheck=0\r\nRememberWindowPos=0\r\nRememberWindowSize=0\r\n[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=5\r\n";
             std::ofstream file(ini,std::ios::binary|std::ios::trunc);
             file << content;
             if (!file) { error=L"Cannot create app-local MPC-HC portable settings: "+ini.wstring(); return false; }

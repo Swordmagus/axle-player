@@ -37,12 +37,30 @@ struct MpcLayoutAudit {
         MpcBackend model(root,root);
         std::wstring error;
         bool defaultAudio=false;
+        auto readIni=[&] {
+            std::ifstream file(ini,std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file),{});
+        };
         if (!model.portableSettings(error,defaultAudio) || !defaultAudio) return false;
+        const auto fresh=readIni();
+        if (fresh.find("UpdaterAutoCheck=0")==std::string::npos) return false;
         if (!model.portableSettings(error,defaultAudio) || !defaultAudio) return false;
+        if (readIni()!=fresh) return false;
+        // An existing first-boot profile can already have the real hardware
+        // setting and an unknown updater choice. Migrate only that decision.
+        for (const char* setting : {"", "UpdaterAutoCheck=-1\r\n"}) {
+            const std::string interrupted=std::string("[Settings]\r\n")+setting+
+                "[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=5\r\n";
+            { std::ofstream file(ini,std::ios::binary|std::ios::trunc); file<<interrupted; }
+            if (!model.portableSettings(error,defaultAudio) || !defaultAudio) return false;
+            const auto repaired=readIni();
+            if (repaired!=interrupted+"\r\n[Settings]\r\nUpdaterAutoCheck=0\r\n") return false;
+            if (!model.portableSettings(error,defaultAudio) || readIni()!=repaired) return false;
+        }
         // Existing UTF-16 portable profiles may already have HWAccel before
         // the user's named endpoint. Reading them must preserve all bytes.
         const std::wstring existing=L"[Internal Filters\\LAVVideo\\HWAccel]\r\nHWAccel=2\r\n"
-            L"[Settings]\r\nAudioRendererType=@device:cm:Speakers-\u03b1\r\n";
+            L"[Settings]\r\nUpdaterAutoCheck=1\r\nAudioRendererType=@device:cm:Speakers-\u03b1\r\n";
         std::string encoded("\xff\xfe",2);
         for (const auto c:existing) {
             encoded.push_back(static_cast<char>(c&0xff));
