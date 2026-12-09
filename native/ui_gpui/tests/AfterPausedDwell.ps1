@@ -27,6 +27,24 @@ function Test-ExternalGesture($sample,$ownerPid,$x,$y){
     return $sample.externalForeground -or $sample.hit[1] -ne $ownerPid -or
         $sample.pointer[0] -ne $x -or $sample.pointer[1] -ne $y
 }
+function Read-MenuRowPixels($bounds,[switch]$Closed){
+    $inset=[Math]::Max(3,[int]($bounds.Height*.15))
+    $left=[int]($bounds.Left+$inset);$top=[int]($bounds.Top+$inset)
+    $width=[int][Math]::Min($bounds.Width-2*$inset,175*$scale)
+    $height=[int]($bounds.Height-2*$inset)
+    if($width -lt 12 -or $height -lt 6){throw 'The menu row has no visible interior.'}
+    $hit=[GpuiWindowKeys]::PointerHit($handle,$player.Id,($left+[int]($width/2)),($top+[int]($height/2)))
+    if(!$hit[2]){throw 'Another window covers the menu sample.'}
+    $surface=[IntPtr]::new($hit[0])
+    if($Closed -and $surface -ne $handle){return}
+    $rgb=[FilmFrames]::Sample($surface,$left,$top,$width,$height)
+    $light=for($i=0;$i -lt $rgb.Length;$i+=3){
+        [int](.2126*$rgb[$i]+.7152*$rgb[$i+1]+.0722*$rgb[$i+2])
+    }
+    $range=$light | Measure-Object -Minimum -Maximum
+    [pscustomobject]@{pixels=$rgb;inkRange=$range.Maximum-$range.Minimum;owner=$surface.ToInt64()
+        bounds=@($left,$top,$width,$height)}
+}
 Confirm-PlayerForeground
 Reveal-Transport
 $null=Wait-For {Find-Control 'Play' -Type $button} 'paused glyph after the background dwell'
@@ -71,14 +89,47 @@ Click-ReturnedControl 'Skip back 10 seconds' $button
 $null=Wait-For { [Math]::Abs((Read-Position)-$forward+10) -lt 1 } 'backward skip acknowledgement'
 $clockBack=Read-PaintedClock 'after-backward'
 Record-Check ((Get-GlyphDistance $clockBefore $clockForward) -gt .001 -and (Get-GlyphDistance $clockForward $clockBack) -gt .001) 'The elapsed clock visibly changed on both physical skips'
+Add-Type -Path "$PSScriptRoot/FilmFrames.cs"
+$proof.menuPaint=[Collections.Generic.List[object]]::new()
 foreach($heading in 'Media','Playback','Audio','Video','Subtitle','View'){
+    $headingBounds=(Find-Control $heading -Type $item).Current.BoundingRectangle
     Click-ReturnedControl $heading $item
-    $null=Wait-For {Find-Control $heading -Type $menu} "visible $heading menu after the background dwell"
+    $menuSurface=Wait-For {Find-Control $heading -Type $menu} "visible $heading menu after the background dwell"
+    $entries=$menuSurface.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)
+    $entry=$entries | Where-Object {
+        $c=$_.Current
+        $c.Name -and !$c.IsOffscreen -and $c.ProcessId -eq $player.Id -and
+            $c.BoundingRectangle.Width -ge 40*$scale -and $c.BoundingRectangle.Height -ge 12*$scale -and
+            $c.BoundingRectangle.Height -le 52*$scale
+    } | Select-Object -First 1
+    if(!$entry){throw "No visible row to sample for $heading."}
+    $rowName=$entry.Current.Name
+    $rowBox=Wait-For {
+        $first=$entry.Current.BoundingRectangle
+        Start-Sleep -Milliseconds 45
+        $next=$entry.Current.BoundingRectangle
+        if($first.Equals($next) -and $next.Top -ge $headingBounds.Bottom-1 -and
+           $next.Left -ge $box[0] -and $next.Right -le $box[2] -and $next.Bottom -le $box[3]){return $next}
+    } "stable $heading row below the title bar"
+    $openPixels=Wait-For {
+        $sample=Read-MenuRowPixels $rowBox
+        if($sample.inkRange -ge 18){$sample}
+    } "painted row content inside $heading"
     Click-ReturnedControl $heading $item
     $null=Wait-For {!(Find-Control $heading -Type $menu)} "dismissed $heading menu"
+    $closedPixels=Wait-For {
+        $sample=Read-MenuRowPixels $rowBox -Closed
+        if($sample -and [FilmFrames]::Difference($openPixels.pixels,$sample.pixels) -ge 3){$sample}
+    } "visibly dismissed $heading row on the paused player"
+    $difference=[FilmFrames]::Difference($openPixels.pixels,$closedPixels.pixels)
+    $proof.menuPaint.Add([ordered]@{heading=$heading;row=$rowName;bounds=$openPixels.bounds
+        opened=$openPixels.owner;dismissed=$closedPixels.owner;inkRange=$openPixels.inkRange
+        difference=$difference;openRgb=[Convert]::ToBase64String($openPixels.pixels)
+        closedRgb=[Convert]::ToBase64String($closedPixels.pixels)})
+    if($difference -lt 3){throw "$heading reported an open menu while the sampled player pixels stayed the same."}
     $proof.checks.Add("$heading opened and dismissed after the background dwell")
 }
-Add-Type -Path "$PSScriptRoot/FilmFrames.cs"
 $w=$box[2]-$box[0];$h=$box[3]-$box[1]
 $region=@([int]($box[0]+.16*$w),[int]($box[1]+.30*$h),[int](.68*$w),[int](.33*$h))
 for($attempt=1;$attempt -le 5;$attempt++){
