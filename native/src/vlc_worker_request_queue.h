@@ -70,10 +70,12 @@ public:
         return id;
     }
     // An overloaded worker can have every packet slot occupied. Retain one
-    // latest release outside that FIFO until a real request ID can be assigned.
+    // release outside that FIFO until a real request ID can be assigned.
     bool hasDeferredRelease() const { return deferredRelease_.has_value(); }
-    void deferRelease(Session session,std::vector<std::uint8_t> payload) {
+    bool deferRelease(Session session,std::vector<std::uint8_t> payload) {
+        if (deferredRelease_) return false;
         deferredRelease_=Packet{session,0,Op::seek,std::move(payload)};
+        return true;
     }
     bool promoteRelease() {
         if(!deferredRelease_) return true;

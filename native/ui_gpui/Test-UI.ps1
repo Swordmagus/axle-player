@@ -13,6 +13,9 @@ param(
     [switch]$Compact,
     [switch]$CaptionMenus,
     [switch]$CaptionSoak,
+    [switch]$ReturnFromApp,
+    [switch]$ScrubDrag,
+    [ValidateRange(1,900)][int]$AwaySeconds=125,
     [switch]$Menus,
     [switch]$TitleMotion,
     [switch]$MenuContrast,
@@ -51,7 +54,8 @@ if($LibraryMenus){
     $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
 }
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
-if(([int][bool]$CaptionMenus+[int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties+[int][bool]$PointerCheck+[int][bool]$MenuContrast) -gt 1){throw 'Choose only one UI workflow.'}
+if(@($CaptionMenus,$ReturnFromApp,$ScrubDrag,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
+if(($ReturnFromApp -or $ScrubDrag) -and !$DialogSampler){throw 'The playback interaction checks require the HDR window sampler.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -230,6 +234,32 @@ public static class GpuiWindowKeys {
         if(!InOwnerChain(main,main,pid))throw new InvalidOperationException("The test owner changed.");
         var old=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try{return work?Work(main):ClientBox(main);}finally{if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
+    }
+    public static bool Responsive(IntPtr main,uint pid) {
+        return InOwnerChain(main,main,pid) && SendMessageTimeout(main,0,IntPtr.Zero,IntPtr.Zero,2,500,out _) != IntPtr.Zero;
+    }
+    public static long HitCode(IntPtr main,uint pid,int x,int y){
+        if(!InOwnerChain(main,main,pid))return -1;
+        return SendMessageTimeout(main,0x84,IntPtr.Zero,(IntPtr)((y<<16)|(x&65535)),2,500,out var hit)!=IntPtr.Zero?hit.ToInt64():-1;
+    }
+    public static bool LeftHeld(){return (GetAsyncKeyState(1)&0x8000)!=0;}
+    public static bool BeginScrub(IntPtr main,uint pid,int x,int y){
+        if(LeftHeld()||!IsOwnedForeground(main,pid)||HoverOwnedAt(main,pid,x,y)!=main)return false;
+        if(PointerHit(main,pid,x,y)[0]!=main.ToInt64()||CaptureFor(main,pid)!=IntPtr.Zero)return false;
+        return SendInput(1,new[]{new Input{mouse=new MouseInput{flags=2}}},Marshal.SizeOf(typeof(Input)))==1;
+    }
+    public static void EndScrub(){
+        if(SendInput(1,new[]{new Input{mouse=new MouseInput{flags=4}}},Marshal.SizeOf(typeof(Input)))!=1)
+            throw new InvalidOperationException("Could not release the test drag.");
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h,IntPtr dc);
+    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+    public static int SampleVideoPixel(IntPtr main,uint pid,int x,int y) {
+        if(PointerHit(main,pid,x,y)[0]!=main.ToInt64())return -1;
+        var dc=GetDC(IntPtr.Zero);
+        if(dc==IntPtr.Zero)return -1;
+        try{return unchecked((int)GetPixel(dc,x,y));}finally{ReleaseDC(IntPtr.Zero,dc);}
     }
     public static void KeepOnMonitor(IntPtr main,uint pid) {
         if(!InOwnerChain(main,main,pid))throw new InvalidOperationException("The test owner changed.");
@@ -1695,7 +1725,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
+        if($ReturnFromApp -or $ScrubDrag){. "$PSScriptRoot/Test-PlaybackInteraction.ps1"}
+        elseif($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
         elseif($MenuContrast){& (Join-Path $PSScriptRoot 'Test-MenuContrast.ps1')}
         elseif($PointerCheck){Test-PointerInteraction}
         elseif($Flyouts){Test-TransportFlyouts}
@@ -1950,7 +1981,7 @@ $results=@(foreach($backend in $Engine) {
             })
         }
     } finally {
-        if(($PointerCheck -or $CaptionMenus) -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
+        if(($PointerCheck -or $CaptionMenus -or $ReturnFromApp -or $ScrubDrag) -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
         if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
             & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
         }
@@ -1977,5 +2008,13 @@ $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha2
     fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
 if($TitleMotion){$report.titleMotion=$true}
 if($CaptionMenus){$report.captionMenus=$true;$report.captionDriverSha256=(Get-FileHash "$PSScriptRoot/Test-CaptionMenus.ps1").Hash}
+if($ReturnFromApp -or $ScrubDrag){
+    $report.awaySeconds=if($ReturnFromApp){$AwaySeconds}else{0}
+    $report.scrubDrag=[bool]$ScrubDrag
+    $report.interactionDriverSha256=(Get-FileHash "$PSScriptRoot/Test-PlaybackInteraction.ps1").Hash
+    $report.glyphDriverSha256=(Get-FileHash "$PSScriptRoot/tests/PlaybackGlyph.ps1").Hash
+    if($ReturnFromApp){$report.coverDriverSha256=(Get-FileHash "$PSScriptRoot/tests/AppSwitchCover.ps1").Hash}
+    if($ScrubDrag){$report.scrubDriverSha256=(Get-FileHash "$PSScriptRoot/tests/ScrubGesture.ps1").Hash}
+}
 $report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

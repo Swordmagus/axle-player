@@ -69,11 +69,14 @@ struct RingPalette {
 extern "C" {
 __declspec(dllexport) Playback* mp_create(void* owner, const wchar_t* runtimeRoot, const wchar_t* worker) noexcept;
 __declspec(dllexport) void mp_destroy(Playback*) noexcept;
+__declspec(dllexport) bool mp_set_mpc_runtime(Playback*, const wchar_t* directory) noexcept;
 __declspec(dllexport) bool mp_open(Playback*, const wchar_t* media, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_open_disc(Playback*, const wchar_t* folder, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_switch(Playback*, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_poll(Playback*, PlaybackState*) noexcept;
 __declspec(dllexport) bool mp_action(Playback*, PlaybackAction, double, const wchar_t*) noexcept;
+__declspec(dllexport) bool mp_scrub(Playback*, std::uint64_t generation, double seconds, bool final) noexcept;
+__declspec(dllexport) bool mp_seek_pending(Playback*, std::uint64_t generation) noexcept;
 __declspec(dllexport) bool mp_session_action(Playback*, std::uint64_t generation, PlaybackAction, double, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_tracks(Playback*, bool audio, TrackVisitor, void*) noexcept;
 __declspec(dllexport) std::size_t mp_subtitle(Playback*, wchar_t* text, std::size_t capacity) noexcept;

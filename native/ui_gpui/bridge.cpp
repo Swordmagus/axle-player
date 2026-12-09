@@ -274,6 +274,12 @@ Playback* mp_create(void* owner, const wchar_t* runtimeRoot, const wchar_t* work
 
 void mp_destroy(Playback* player) noexcept { delete player; }
 
+bool mp_set_mpc_runtime(Playback* player, const wchar_t* directory) noexcept {
+    try {
+        return player && !player->closing && directory && player->controller.setMpcRuntime(directory);
+    } catch (...) { return false; }
+}
+
 bool mp_open(Playback* player, const wchar_t* path, const wchar_t* engine) noexcept {
     try {
         return player && !player->closing && path && engine &&
@@ -334,8 +340,8 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
             action == PlaybackAction::nextChapter)
             player->loopRestart.cancel();
         switch (action) {
-        case PlaybackAction::play: controller.play(); return true;
-        case PlaybackAction::pause: controller.pause(); return true;
+        case PlaybackAction::play: return controller.play();
+        case PlaybackAction::pause: return controller.pause();
         case PlaybackAction::stop: controller.stop(); return true;
         case PlaybackAction::seek: controller.seek(value); return true;
         case PlaybackAction::back10:
@@ -394,6 +400,39 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         default: return false;
         }
     } catch (...) { return false; }
+}
+
+// The final packet seals the worker's replaceable preview and arms the same
+// generation-bound clock acknowledgement that guards A–B repeat and restoration.
+bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool final) noexcept {
+    if (!player || player->closing || !std::isfinite(seconds)) return false;
+    try {
+        auto& controller = player->controller;
+        auto* backend = controller.backend();
+        const auto& state = player->state;
+        if (!backend || controller.retiring() || controller.generation() != generation ||
+            (state.status != media::Status::playing && state.status != media::Status::paused) ||
+            !std::isfinite(state.duration) || state.duration <= 0) return false;
+        const double target = std::clamp(seconds, 0.0, state.duration);
+        player->loopRestart.cancel();
+        if (controller.restoring()) {
+            controller.seek(target);
+            return true;
+        }
+        if (!backend->scrub(target, final)) return false;
+        auto& acknowledgement = controller.seekAcknowledgement();
+        if (final)
+            (void)acknowledgement.request(target, state.duration, controller.seekContext(GetTickCount64()));
+        else
+            acknowledgement.reset();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool mp_seek_pending(Playback* player, std::uint64_t generation) noexcept {
+    if (!player || player->closing || player->controller.generation() != generation) return false;
+    auto& controller = player->controller;
+    return controller.seekAcknowledgement().waiting(controller.seekContext(GetTickCount64()));
 }
 
 // Check against the controller when dispatching. A picker or flyout can

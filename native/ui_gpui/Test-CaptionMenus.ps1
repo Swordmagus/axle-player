@@ -18,47 +18,7 @@ if($DialogSampler){
     $proof.glyphSamplerSha256=(Get-FileHash -LiteralPath $DialogSampler).Hash
     $proof.glyphDistances=@{}
 }
-function Get-PaintedGlyph($name,$tag) {
-    $control=Wait-For {Find-Control $name -Type $button} "painted $name button"
-    $b=$control.Current.BoundingRectangle
-    $client=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
-    $w=$client[2]-$client[0];$h=$client[3]-$client[1]
-    $temp=Join-Path $folder "$tag-frame.png"
-    $receipt=Join-Path $folder "$tag-frame.json"
-    $player.Refresh()
-    & $DialogSampler sample $player.Id $handle.ToInt64() $shell $player.MainWindowTitle $w $h $receipt $temp | Out-Null
-    if($LASTEXITCODE){throw "Player WGC capture failed for $tag."}
-    $frame=[Drawing.Bitmap]::new($temp)
-    try{
-        $cx=($b.Left+$b.Width/2-$client[0])*$frame.Width/$w
-        $cy=($b.Top+$b.Height/2-$client[1])*$frame.Height/$h
-        $rx=10*$scale*$frame.Width/$w
-        $ry=10*$scale*$frame.Height/$h
-        $crop=[Drawing.Rectangle]::new([int]($cx-$rx),[int]($cy-$ry),[int](2*$rx),[int](2*$ry))
-        $icon=$frame.Clone($crop,$frame.PixelFormat)
-        try{
-            $icon.Save((Join-Path $folder "$tag-glyph.png"))
-            $mask=foreach($y in 0..23){foreach($x in 0..23){
-                $p=$icon.GetPixel([int][Math]::Floor(($x+0.5)*$icon.Width/24),[int][Math]::Floor(($y+0.5)*$icon.Height/24))
-                [int]([Math]::Min($p.R,[Math]::Min($p.G,$p.B)) -ge 150)
-            }}
-        }finally{$icon.Dispose()}
-    }finally{$frame.Dispose()}
-    Remove-Item -LiteralPath $temp
-    return ,$mask
-}
-function Get-GlyphDistance($first,$second){
-    return (@(for($i=0;$i -lt $first.Count;$i++){if($first[$i] -ne $second[$i]){$i}}).Count / $first.Count)
-}
-function Click-PlayerControl($name,$type,[int]$hit=1) {
-    $item=Wait-For {Find-Control $name -Type $type -Enabled} "visible $name"
-    $bounds=$item.Current.BoundingRectangle
-    $x=[int]($bounds.Left+$bounds.Width/2)
-    $y=[int]($bounds.Top+$bounds.Height/2)
-    $ok=[GpuiWindowKeys]::ClickOwnedControl($handle,$player.Id,$x,$y,$hit)
-    $proof.clicks.Add([ordered]@{name=$name;x=$x;y=$y;ownedClick=$ok;maximized=[GpuiWindowKeys]::IsZoomed($handle);capture=[GpuiWindowKeys]::CaptureFor($handle,$player.Id).ToInt64()})
-    if(!$ok){throw "Physical click on $name missed its expected window or hit region."}
-}
+. "$PSScriptRoot/tests/PlaybackGlyph.ps1"
 if(Find-Control 'Pause' -Type $button){$null=Invoke-Control 'Pause' $button}
 $null=Wait-For {Find-Control 'Play' -Type $button} 'paused video'
 if($DialogSampler){

@@ -208,8 +208,7 @@ pub(crate) fn button(
         .cursor_pointer()
         .focus_visible(|style| style.border_1().border_color(rgb(INK)))
         .on_click(cx.listener(move |view, _, window, cx| {
-            let fixed_back = matches!(command, Command::TogglePlaying) && view.expanded_menu_bar(window);
-            if !view.now_playing || view.chrome.interactive() || fixed_back || matches!(command, Command::MenuItem(..)) {
+            if !view.now_playing || view.chrome.interactive() || matches!(command, Command::MenuItem(..)) {
                 view.command(command, window, cx);
             }
         }))
@@ -303,7 +302,7 @@ pub(super) fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
 fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
     let playback = view.now_playing;
     let expanded = view.expanded_menu_bar(window);
-    let opacity = if expanded { 1.0 } else { view.chrome.opacity };
+    let opacity = view.chrome.opacity;
     let back = if playback {
         Command::TogglePlaying
     } else {
@@ -424,7 +423,7 @@ fn slider_fraction(width: f32, x: f32) -> f32 {
 pub(super) fn owns_mouse_capture(hwnd: usize) -> bool {
     #[link(name = "user32")]
     unsafe extern "system" { fn GetCapture() -> isize; }
-    // Called on the GPUI window thread while its volume gesture is active.
+    // Win32 owns pointer capture on the GPUI thread for a pressed slider.
     unsafe { GetCapture() == hwnd as isize }
 }
 
@@ -531,10 +530,11 @@ fn timeline(
     window: &Window,
     cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
-    let position = view.scrub_position.unwrap_or(view.state.position);
+    let position = view.scrub.as_ref().map_or(view.state.position, |scrub| scrub.target);
     let accent = view.palette().accent;
-    let duration = view.state.duration;
-    let seekable = view.state.can_seek() && (!view.now_playing || view.chrome.interactive());
+    let duration = view.scrub.as_ref().map_or(view.state.duration, |scrub| scrub.duration);
+    let held = view.scrub.as_ref().is_some_and(|scrub| scrub.held);
+    let seekable = (view.state.can_seek() || held) && (!view.now_playing || view.chrome.interactive());
     let inset = if view.now_playing { layout.timeline_inset as f32 } else { 16.0 };
     let clock_width = if view.now_playing { layout.clock_width as f32 } else { 59.0 };
     let left = inset + clock_width;
@@ -545,8 +545,6 @@ fn timeline(
         0.0
     };
     let thumb = thumb_center(rail, progress);
-    let seek_at =
-        move |x| slider_fraction(rail, f32::from(x) - left) as f64 * duration;
     let mut slider = div()
         .id("seek-slider")
         .role(Role::Slider)
@@ -579,47 +577,54 @@ fn timeline(
                 .rounded_full()
                 .bg(rgb(accent)),
         )
-        .child(slider_thumb(view, 0, thumb, view.state.can_seek(), view.scrub_position.is_some(), window, cx));
+        .child(slider_thumb(view, 0, thumb, view.state.can_seek(), held, window, cx));
     if seekable {
-        slider = slider
-            .focusable()
-            .tab_stop(true)
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    view.dismiss_menu();
-                    view.sync_menu_focus(window, cx);
-                    view.scrub_position = Some(seek_at(event.position.x));
-                    cx.notify();
-                }),
-            )
-            .on_mouse_move(
-                cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
-                    if view.scrub_position.is_some() {
-                        view.scrub_position = Some(seek_at(event.position.x));
-                        cx.notify();
+        let handle = cx.weak_entity();
+        let generation = view.state.generation;
+        let gesture = gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            move |bounds, hitbox, window, _| {
+                let width = f32::from(bounds.size.width);
+                let target = move |x: gpui::Pixels, offset: f32| {
+                    f64::from(slider_fraction(width, f32::from(x - bounds.left()) - offset)) * duration
+                };
+                let down = handle.clone();
+                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                    if phase.bubble() && event.button == MouseButton::Left && hitbox.is_hovered(window) {
+                        let _ = down.update(cx, |view, cx| {
+                            view.dismiss_menu();
+                            view.sync_menu_focus(window, cx);
+                            let dx = f32::from(event.position.x - bounds.left()) - thumb_center(width, progress);
+                            let dy = f32::from(event.position.y - bounds.center().y);
+                            let offset = if dx * dx + dy * dy <= 100.0 { dx } else { 0.0 };
+                            view.begin_scrub(generation, target(event.position.x, offset), offset, cx);
+                        });
                     }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
-                    if view.scrub_position.take().is_some() {
-                        view.native(Action::Seek, seek_at(event.position.x));
-                        cx.notify();
+                });
+                // Capture-phase window listeners follow the same physical drag
+                // outside both the narrow rail and the client's boundaries.
+                let motion = handle.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() && event.pressed_button == Some(MouseButton::Left) {
+                        let _ = motion.update(cx, |view, cx| {
+                            if let Some(scrub) = &view.scrub && scrub.held && scrub.generation == generation {
+                                view.move_scrub(target(event.position.x, scrub.grab_offset), cx);
+                            }
+                        });
                     }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseUpEvent, _, cx| {
-                    if view.scrub_position.take().is_some() {
-                        view.native(Action::Seek, seek_at(event.position.x));
-                        cx.notify();
+                });
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        let _ = handle.update(cx, |view, cx| {
+                            if let Some(scrub) = &view.scrub && scrub.held && scrub.generation == generation {
+                                view.finish_scrub(target(event.position.x, scrub.grab_offset), cx);
+                            }
+                        });
                     }
-                }),
-            );
+                });
+            },
+        ).absolute().inset_0();
+        slider = slider.focusable().tab_stop(true).cursor_pointer().child(gesture);
     }
     div()
         .id("timeline")
@@ -1690,13 +1695,13 @@ pub(crate) fn menu_rows(
                     "Open network stream…",
                     if split { "U" } else { "Ctrl+U" },
                     C::OpenNetwork,
-                    view.engine == Engine::Vlc,
+                    view.route_for(crate::SourceKind::Address).is_some(),
                 ),
                 row(
                     "Open DVD folder…",
                     "",
                     C::OpenDvd,
-                    view.engine != Engine::Mpc,
+                    view.route_for(crate::SourceKind::Dvd).is_some(),
                 ),
             ];
             if menu == Menu::Media {
@@ -2034,20 +2039,15 @@ pub(crate) fn menu_rows(
                 )
             })
             .collect(),
-        Menu::Engine => view
-            .options
-            .engines
-            .iter()
-            .copied()
-            .map(|engine| {
-                row(
-                    engine.label(),
-                    if engine == view.engine { "✓" } else { "" },
-                    C::Engine(engine),
-                    !view.disc || engine != Engine::Mpc,
-                )
-            })
-            .collect(),
+        Menu::Engine => {
+            let source = view.current_source();
+            let mut rows = vec![row("Automatic", if view.pinned_engine.is_none() { "✓" } else { "" },
+                C::Engine(None), crate::routing::select(source, None, &view.options.engines).is_some())];
+            rows.extend(view.options.engines.iter().copied().map(|engine| row(engine.label(),
+                if view.pinned_engine == Some(engine) { "✓" } else { "" },
+                C::Engine(Some(engine)), source.accepts(engine))));
+            rows
+        }
         Menu::LibrarySort => Sort::ALL
             .into_iter()
             .map(|sort| {
@@ -2167,7 +2167,7 @@ pub(crate) fn menu_rows(
                 "Open DVD folder…",
                 "",
                 C::OpenDvd,
-                view.engine != Engine::Mpc,
+                view.route_for(crate::SourceKind::Dvd).is_some(),
             ),
         ],
         Menu::VideoTracks => tracks(NavigationKind::VideoTrack),
@@ -3605,7 +3605,7 @@ pub(crate) fn player(
             },
         )
         .when(
-            layout.shows(TransportLayout::TITLE) && (view.chrome.opacity > 0.0 || view.expanded_menu_bar(window)),
+            layout.shows(TransportLayout::TITLE) && view.chrome.opacity > 0.0,
             |root| root.child(titlebar(view, window, cx)),
         )
         .when(menu_bar::showing_key_tips(view, window), |root| root.child(menu_bar::key_tips(view)))

@@ -1945,7 +1945,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                     .child(div().flex_1().child("Playback engine"))
                     .child(anchored_button(
                         "engine",
-                        view.engine.label(),
+                        view.pinned_engine.map_or("Automatic", crate::Engine::label),
                         Menu::Engine,
                         view,
                         cx,

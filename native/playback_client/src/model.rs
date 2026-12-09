@@ -188,6 +188,10 @@ impl PlaybackState {
             })
     }
 
+    pub fn opening(&self) -> bool {
+        self.status == 1
+    }
+
     pub fn playing(&self) -> bool {
         self.status == 2
     }
@@ -196,6 +200,9 @@ impl PlaybackState {
     }
     pub fn ended(&self) -> bool {
         self.status == 4
+    }
+    pub fn failed(&self) -> bool {
+        self.status == 5
     }
     pub fn can_seek(&self) -> bool {
         self.ready() && self.duration.is_finite() && self.duration > 0.0

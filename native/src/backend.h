@@ -114,6 +114,11 @@ public:
         return timing::Outcome::unsupported;
     }
     virtual DWORD ownedProcessId() const { return 0; }
+    // A bounded worker reports false when the transport command was not queued.
+    virtual bool submitPaused(bool paused) {
+        if (paused) pause(); else play();
+        return true;
+    }
 };
 std::unique_ptr<Backend> makeVlc(const std::filesystem::path& runtime);
 std::unique_ptr<Backend> makeMpc(const std::filesystem::path& runtime, const std::filesystem::path& config);

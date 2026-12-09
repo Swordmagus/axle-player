@@ -839,8 +839,9 @@ public:
             packet->op!=wire::Op::poll || !packet->payload.empty())return false;
         ++diagnostics_.uiWakeups;return true;
     }
-    void play()override{enqueue(wire::Op::play);}
-    void pause()override{enqueue(wire::Op::pause);}
+    bool submitPaused(bool paused) override { return enqueue(paused ? wire::Op::pause : wire::Op::play); }
+    void play() override { submitPaused(false); }
+    void pause() override { submitPaused(true); }
     void stop()override{enqueue(wire::Op::stop);}
     void seek(double value)override{if(std::isfinite(value)){wire::Writer out;out.f64(std::max(0.0,value));enqueue(wire::Op::seek,out.take());}}
     bool scrub(double seconds,bool final) override {
@@ -849,15 +850,14 @@ public:
         std::lock_guard lock(mutex_);
         if(!opened_ || closing_.load()) return false;
         auto payload=out.take();
-        if(final && queue_.hasDeferredRelease()) {
-            // No intervening command can be admitted ahead of a deferred release.
-            queue_.deferRelease(session_,std::move(payload));
-            return true;
+        if(final && queue_.hasDeferredRelease() && !promoteReleaseLocked()) {
+            ++diagnostics_.rejected;
+            return false;
         }
         if(final && (queue_.count()>=wire::RequestQueue::capacity+1 ||
                     queue_.count()+outstanding_.count()>=outstandingBound)) {
-            if(!queue_.replacePreview(session_,payload,true))
-                queue_.deferRelease(session_,std::move(payload));
+            if(!queue_.replacePreview(session_,payload,true) && !queue_.deferRelease(session_,std::move(payload)))
+                return false;
             SetEvent(wake_);
             return true;
         }

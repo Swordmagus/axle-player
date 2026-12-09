@@ -27,9 +27,7 @@ impl Tool {
     }
 
     fn profile(self, options: &Options) -> Option<PathBuf> {
-        let root = options.profile.clone().or_else(|| {
-            env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("MediaPlayer.GPUI"))
-        })?;
+        let root = profile_root(options)?;
         Some(root.join("userdata/tools").join(match self {
             Self::Vlc => "vlc",
             Self::Mpc => "mpc",
@@ -92,6 +90,27 @@ impl Tool {
     }
 }
 
+fn profile_root(options: &Options) -> Option<PathBuf> {
+    options.profile.clone().or_else(|| {
+        env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("MediaPlayer.GPUI"))
+    })
+}
+
+pub(super) fn controlled_mpc_runtime(options: &Options) -> io::Result<PathBuf> {
+    let source = options.runtime.join("runtimes/mpc-hc-x64");
+    let root = profile_root(options).ok_or_else(|| io::Error::other("No private player profile is available"))?;
+    let dest = std::path::absolute(root.join("userdata/mpc-compatibility/portable"))?;
+    let ancestor = dest.ancestors().find(|directory| directory.exists())
+        .ok_or_else(|| io::Error::other("The player profile directory is unavailable"))?;
+    if fs::canonicalize(ancestor)?.starts_with(fs::canonicalize(&source)?) {
+        return Err(io::Error::other("The player profile must be outside the MPC-HC runtime"));
+    }
+    // The controller seeds its renderer and audio settings in this directory.
+    // A blank tool INI would bypass those controlled-playback defaults.
+    private_runtime(&source, &dest)?;
+    Ok(dest)
+}
+
 fn private_runtime(source: &Path, dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
     for entry in fs::read_dir(source)? {
@@ -104,7 +123,7 @@ fn private_runtime(source: &Path, dest: &Path) -> io::Result<()> {
         } else if kind.is_file() {
             // Do not import player preferences, histories, or playlists from the runtime.
             let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !["exe", "dll", "ax", "hlsl", "cso", "txt"]
+            if !["exe", "dll", "ax", "hlsl", "cso", "txt", "manifest"]
                 .iter()
                 .any(|e| extension.eq_ignore_ascii_case(e))
             {

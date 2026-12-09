@@ -23,6 +23,7 @@ unsafe extern "C" {
         worker: *const u16,
     ) -> *mut c_void;
     pub(crate) fn mp_destroy(player: *mut c_void);
+    pub(crate) fn mp_set_mpc_runtime(player: *mut c_void, directory: *const u16) -> bool;
     pub(crate) fn mp_open(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
     pub(crate) fn mp_open_disc(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
     pub(crate) fn mp_switch(player: *mut c_void, engine: *const u16) -> bool;
@@ -33,6 +34,8 @@ unsafe extern "C" {
         value: f64,
         path: *const u16,
     ) -> bool;
+    pub(crate) fn mp_scrub(player: *mut c_void, generation: u64, seconds: f64, final_target: bool) -> bool;
+    pub(crate) fn mp_seek_pending(player: *mut c_void, generation: u64) -> bool;
     pub(crate) fn mp_session_action(
         player: *mut c_void,
         generation: u64,

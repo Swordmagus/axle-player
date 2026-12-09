@@ -51,14 +51,17 @@ int main(){
         for(size_t i=0;i<w::RequestQueue::capacity;++i) drag.enqueue(session,w::Op::volume,{1});
         require(!drag.enqueueScrub(session,{6},false) && drag.enqueueScrub(session,{7},true) &&
                 !drag.enqueueScrub(session,{8},true),"one bounded slot reserved for the release");
-        drag.deferRelease(session,{9});
-        drag.deferRelease(session,{10});
-        require(drag.hasDeferredRelease() && !drag.promoteRelease(),"newest saturated release is retained");
+        require(drag.deferRelease(session,{9}) && !drag.deferRelease(session,{10}),
+                "a subsequent release cannot replace a previously admitted release");
+        require(!drag.enqueue(session,w::Op::play) && drag.hasDeferredRelease() && !drag.promoteRelease(),
+                "backpressure is reported for resume and the reserved release is retained");
         drag.pop();
         require(drag.promoteRelease() && !drag.hasDeferredRelease(),"deferred release promoted as space returns");
         for(size_t i=0;i<w::RequestQueue::capacity-1;++i) drag.pop();
+        require(drag.enqueue(session,w::Op::play).has_value(),"resume is admitted after space returns");
         require(drag.pop()->payload==std::vector<std::uint8_t>{7} &&
-                drag.pop()->payload==std::vector<std::uint8_t>{10},"sealed A then final B after saturation");
+                drag.pop()->payload==std::vector<std::uint8_t>{9} &&
+                drag.pop()->op==w::Op::play && drag.empty(),"both sealed targets precede exactly one resume");
         drag.deferRelease(session,{11});drag.clear();
         require(!drag.hasDeferredRelease(),"session retirement discards its deferred release");
         w::RequestQueue ending(std::numeric_limits<std::uint64_t>::max()-1);

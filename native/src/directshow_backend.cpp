@@ -1,5 +1,6 @@
 // clang-format off
 #include "directshow_backend.h"
+#include "directshow_command_queue.h"
 #include "backend_debug.h"
 #include "disc_folder.h"
 #include "directshow_text_subtitles.h"
@@ -764,38 +765,8 @@ struct NativeGraph {
   }
 };
 
-enum class Kind {
-  open,
-  play,
-  pause,
-  stop,
-  seek,
-  volume,
-  mute,
-  rate,
-  audio,
-  subtitle,
-  subtitleFile,
-  subtitleDelay,
-  navigation,
-  chapter,
-  resize,
-  snapshot
-#ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
-  ,
-  testHold
-#endif
-};
-struct Command {
-  Kind kind;
-  std::wstring text;
-  double value = 0;
-  int width = 0, height = 0;
-  HWND video = nullptr;
-  unsigned generation = 0;
-  NavigationKind navigation = NavigationKind::videoTrack;
-  int title = -1;
-};
+using directshow_detail::Command;
+using directshow_detail::Kind;
 struct Shared {
   std::mutex mutex;
   Snapshot snapshot;
@@ -963,6 +934,7 @@ DWORD WINAPI worker(void *argument) noexcept {
               if (!graph->dvdInfo) graph->seek(0);
               snapshot.status = Status::stopped;
               break;
+            case Kind::preview:
             case Kind::seek:
               require(graph->seek(std::min(command.value, snapshot.duration > 0 ? snapshot.duration : command.value)),L"Seek");
               break;
@@ -1128,16 +1100,8 @@ class DirectShowBackend final : public Backend {
     if (shuttingDown_ || state_->stopping)
       return false;
     command.generation = state_->generation.load();
-    bool coalesce = command.kind == Kind::seek || command.kind == Kind::resize ||
-                    command.kind == Kind::volume || command.kind == Kind::mute || command.kind == Kind::rate;
-    if (coalesce)
-      std::erase_if(state_->commands, [&](const auto &previous) { return previous.kind == command.kind; });
-    if (state_->commands.size() >= 64) {
-      auto evict=std::find_if(state_->commands.begin(),state_->commands.end(),[](const Command& next){return next.kind!=Kind::open;});
-      if (evict==state_->commands.end()) return false;
-      state_->commands.erase(evict);
-    }
-    state_->commands.push_back(std::move(command));
+    if (!directshow_detail::enqueueCommand(state_->commands, std::move(command)))
+      return false;
     SetEvent(state_->wake);
     return true;
   }
@@ -1218,12 +1182,21 @@ public:
     std::lock_guard lock(state_->mutex);
     return state_->snapshot;
   }
-  void play() override { push({Kind::play, {}}); }
-  void pause() override { push({Kind::pause, {}}); }
+  bool submitPaused(bool paused) override {
+    std::lock_guard lock(state_->mutex);
+    return pushLocked({paused ? Kind::pause : Kind::play, {}});
+  }
+  void play() override { submitPaused(false); }
+  void pause() override { submitPaused(true); }
   void stop() override { push({Kind::stop, {}}); }
   void seek(double seconds) override {
     if (std::isfinite(seconds))
       push({Kind::seek, {}, std::max(0.0, seconds)});
+  }
+  bool scrub(double seconds, bool final) override {
+    if (!std::isfinite(seconds)) return false;
+    std::lock_guard lock(state_->mutex);
+    return pushLocked({final ? Kind::seek : Kind::preview, {}, std::max(0.0, seconds)});
   }
   void volume(int value) override {
     value = std::clamp(value, 0, 100);

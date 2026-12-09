@@ -29,6 +29,16 @@ struct ChangingGuard {
 PlaybackController::PlaybackController(std::filesystem::path root, std::filesystem::path isolatedVlcWorker)
     : root_(std::filesystem::absolute(std::move(root))), isolatedVlcWorker_(std::move(isolatedVlcWorker)) {}
 PlaybackController::~PlaybackController() { shutdown(); }
+
+bool PlaybackController::setMpcRuntime(std::filesystem::path directory) {
+    std::error_code error;
+    if (!directory.is_absolute() || !std::filesystem::is_regular_file(directory / L"mpc-hc64.exe", error))
+        return false;
+    if (std::filesystem::equivalent(directory, root_ / L"runtimes" / L"mpc-hc-x64", error) || error)
+        return false;
+    mpcRuntime_ = std::move(directory);
+    return true;
+}
 bool PlaybackController::retireForTransition() noexcept {
 #ifdef MEDIA_ENABLE_ISOLATED_VLC
     if (active_ && !isolatedVlcWorker_.empty()) {
@@ -145,7 +155,10 @@ bool PlaybackController::openSelected(std::wstring& error) {
             active_ = makeVlc(root_ / L"runtimes" / L"vlc-x64");
 #endif
         }
-        else if (choice_ == L"mpc") active_ = makeMpc(root_ / L"runtimes" / L"mpc-hc-x64", root_ / L"userdata" / L"mpc");
+        else if (choice_ == L"mpc") {
+            if (mpcRuntime_.empty()) active_ = makeMpc(root_ / L"runtimes" / L"mpc-hc-x64", root_ / L"userdata" / L"mpc");
+            else active_ = makeMpc(mpcRuntime_, mpcRuntime_);
+        }
         else active_ = makeDirectShow(root_ / L"runtimes" / L"mpc-hc-x64");
         // Seed audio controls before opening to avoid inheriting an unrelated player's state.
         active_->volume(state_.volume);
@@ -316,33 +329,36 @@ bool PlaybackController::copyData(HWND sender, const COPYDATASTRUCT& data) {
     // Never poll or send native commands from synchronous WM_COPYDATA callbacks.
     return active_ && active_->copyData(sender, data);
 }
-void PlaybackController::play() {
-    if (changing_ || cleanupPending_) return;
-    lastPausedIntent_ = false;
+bool PlaybackController::play() {
+    if (changing_ || cleanupPending_) return false;
     if (restore_) {
-        restore_->paused = false;
         if (restore_->pauseRequestedAt || restore_->positionIssuedAt) {
+            if (!active_->submitPaused(false)) return false;
             restore_->pauseRequestedAt=0;
-            active_->play();
         }
-        return;
-    }
-    if (active_ && !retiring_) active_->play();
-    else if (!path_.empty()) {
+        restore_->paused = false;
+    } else if (active_ && !retiring_) {
+        if (!active_->submitPaused(false)) return false;
+    } else {
+        if (path_.empty()) return false;
         const Snapshot desired = state_;
         const auto path = path_, choice = choice_;
-        std::wstring error; begin(path, video_, controller_, choice, desired, false, false, error);
+        std::wstring error;
+        return begin(path, video_, controller_, choice, desired, false, false, error);
     }
+    lastPausedIntent_ = false;
+    return true;
 }
-void PlaybackController::pause() {
-    if (changing_ || cleanupPending_) return;
-    lastPausedIntent_ = true;
+bool PlaybackController::pause() {
+    if (changing_ || cleanupPending_) return false;
     if (restore_) {
+        if (restore_->positionIssuedAt && !active_->submitPaused(true)) return false;
         restore_->paused = true;
-        if (restore_->positionIssuedAt) active_->pause();
-        return;
+    } else if (!active_ || retiring_ || !active_->submitPaused(true)) {
+        return false;
     }
-    if (active_ && !retiring_) active_->pause();
+    lastPausedIntent_ = true;
+    return true;
 }
 void PlaybackController::stop() {
     if (changing_) return;

@@ -1,4 +1,5 @@
 #include "../src/playback_controller.h"
+#include "../src/directshow_command_queue.h"
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -7,7 +8,7 @@ namespace {
 struct Engine final : media::Backend {
     media::Snapshot state;
     media::BackendRetirement retirement{media::BackendRetirement::useShutdown};
-    bool refuseCleanup{}, delayedPause{}, delayedSeek{};
+    bool refuseCleanup{}, delayedPause{}, delayedSeek{}, transportBlocked{};
     double requestedPosition{};
     int plays{}, pauses{}, seeks{};
     std::function<void()> duringShutdown;
@@ -20,6 +21,9 @@ struct Engine final : media::Backend {
     media::Snapshot poll() override { return state; }
     void play() override { ++plays; state.status=media::Status::playing; }
     void pause() override { ++pauses; if (!delayedPause) state.status=media::Status::paused; }
+    bool submitPaused(bool paused) override {
+        return !transportBlocked && Backend::submitPaused(paused);
+    }
     void stop() override { state.status=media::Status::stopped; }
     void seek(double target) override {
         ++seeks;
@@ -60,9 +64,44 @@ int main() {
     int result=0;
     try {
         media::PlaybackController player(std::filesystem::current_path());
+        using namespace media::directshow_detail;
+        std::deque<Command> queued;
+        auto put=[&](Kind kind,double value=0,unsigned gen=1) {
+            Command cmd{kind,{},value}; cmd.generation=gen;
+            return enqueueCommand(queued,std::move(cmd));
+        };
+        require(put(Kind::preview,5) && put(Kind::preview,6) && put(Kind::seek,7) &&
+                put(Kind::play) && put(Kind::pause) && put(Kind::preview,3) &&
+                put(Kind::seek,2),"two queued gestures with a reversal");
+        require(queued.size()==4 && queued[0].kind==Kind::seek && queued[0].value==7 &&
+                queued[1].kind==Kind::play && queued[2].kind==Kind::pause &&
+                queued[3].kind==Kind::seek && queued[3].value==2,"sealed seek, play, pause and next release remain FIFO");
+        queued.clear();
+        put(Kind::preview,1,1); put(Kind::seek,2,2);
+        require(queued.size()==2,"replacement generation never inherits an earlier preview");
+        queued.clear();
+        for (int i=0;i<64;++i) require(put(Kind::seek,i),"admit exact position");
+        require(!put(Kind::preview,99) && !put(Kind::play) && !put(Kind::seek,100) &&
+                queued.size()==64 && queued.front().value==0 && queued.back().value==63,
+                "saturation preserves every accepted exact position");
+        queued.pop_front();
+        require(put(Kind::seek,100) && !put(Kind::play),"recovered release still precedes resume");
+        queued.pop_front();
+        require(put(Kind::play) && queued[62].value==100 && queued.back().kind==Kind::play,
+                "one resume follows the recovered release");
+        require(put(Kind::stop) && put(Kind::stop) && queued.size()==65 &&
+                queued[63].kind==Kind::play && queued.back().kind==Kind::stop &&
+                !put(Kind::play),"one reserved stop survives a full transport queue");
         std::wstring error;
         require(player.open(L"clip.mkv",owner,owner,L"mpc",error),"open");
         require(player.poll().title==L"clip.mkv","fallback title after second poll");
+        latest->transportBlocked=true;
+        const int plays=latest->plays, pauses=latest->pauses;
+        require(!player.play() && !player.pause() && plays==latest->plays && pauses==latest->pauses,
+                "native admission failure reaches the controller without changing mode");
+        latest->transportBlocked=false;
+        require(player.pause() && player.play() && plays+1==latest->plays && pauses+1==latest->pauses,
+                "capacity recovery admits each mode exactly once");
         latest->state.position=40; player.pause();
         require(player.switchBackend(L"vlc",error),"paused switch");
         latest->delayedPause=true; player.poll();

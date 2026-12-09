@@ -67,6 +67,11 @@ impl Player {
         })
     }
 
+    pub fn set_mpc_runtime(&self, directory: &Path) -> bool {
+        let Ok(directory) = wide(directory) else { return false };
+        unsafe { mp_set_mpc_runtime(self.handle.as_ptr(), directory.as_ptr()) }
+    }
+
     pub fn open(&self, path: &Path, engine: Engine) -> bool {
         let (Ok(path), Ok(engine)) = (wide(path), wide(engine.id())) else {
             return false;
@@ -91,6 +96,14 @@ impl Player {
     pub fn poll(&self) -> Option<PlaybackState> {
         let mut state = PlaybackState::default();
         unsafe { mp_poll(self.handle.as_ptr(), &mut state) }.then_some(state)
+    }
+
+    pub fn scrub(&self, generation: u64, seconds: f64, final_target: bool) -> bool {
+        unsafe { mp_scrub(self.handle.as_ptr(), generation, seconds, final_target) }
+    }
+
+    pub fn seek_pending(&self, generation: u64) -> bool {
+        unsafe { mp_seek_pending(self.handle.as_ptr(), generation) }
     }
 
     pub fn command(&self, action: Action, value: f64) -> bool {

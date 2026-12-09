@@ -20,6 +20,7 @@ public:
     // Optional surface preparation on the UI thread, after the previous engine
     // retires and just before the next engine opens its output.
     void setPrepareVideo(std::function<void(HWND)> callback) { prepareVideo_ = std::move(callback); }
+    bool setMpcRuntime(std::filesystem::path directory);
     // Borrow only for an immediate advanced call; open/switch/shutdown invalidates it.
     Backend* backend() const noexcept { return active_.get(); }
     bool copyData(HWND sender, const COPYDATASTRUCT& data);
@@ -30,8 +31,8 @@ public:
     void shutdown() noexcept;
     // Use these common controls during startup/handoff so a pending restore cannot
     // overwrite the user's newer choice. Advanced backend calls remain available.
-    void play();
-    void pause();
+    bool play();
+    bool pause();
     void stop();
     void seek(double seconds);
     // The WinUI timeline uses the same pending request for its displayed clock
@@ -59,7 +60,7 @@ private:
         std::optional<ULONGLONG> positionIssuedAt;
         double positionBeforeSeek = 0;
     };
-    std::filesystem::path root_, isolatedVlcWorker_;
+    std::filesystem::path root_, isolatedVlcWorker_, mpcRuntime_;
     std::unique_ptr<Backend> active_;
     Snapshot state_;
     std::optional<Restore> restore_;
