@@ -11,6 +11,8 @@ param(
     [switch]$LibraryCheckbox,
     [ValidateSet('Physical','OwnedMessages')][string]$CheckboxInput='Physical',
     [switch]$Compact,
+    [switch]$CaptionMenus,
+    [switch]$CaptionSoak,
     [switch]$Menus,
     [switch]$TitleMotion,
     [switch]$Flyouts,
@@ -25,6 +27,7 @@ param(
     [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
+if($CaptionSoak -and !$CaptionMenus){throw '-CaptionSoak needs -CaptionMenus and a video longer than 45 seconds.'}
 if($TitleMotion -and (!$Menus -or !$FrameTool)){throw '-TitleMotion requires -Menus and its window-only -FrameTool.'}
 if($PostedPointer -and $PointerCheck -ne 'Submenus'){throw '-PostedPointer applies to the Submenus pointer check.'}
 if(!$Flyouts -and $FlyoutInput -ne 'Physical'){throw '-FlyoutInput applies only to -Flyouts.'}
@@ -188,7 +191,11 @@ public static class GpuiWindowKeys {
     [StructLayout(LayoutKind.Sequential)] struct MouseInput {public int dx,dy;public uint data,flags,time;public UIntPtr extra;}
     [StructLayout(LayoutKind.Sequential)] struct Input {public uint type;public MouseInput mouse;}
     [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint n,Input[] events,int bytes);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
     public static bool ClickVerifiedCaption(IntPtr main,uint pid,int x,int y){
+        return ClickOwnedControl(main,pid,x,y,2);
+    }
+    public static bool ClickOwnedControl(IntPtr main,uint pid,int x,int y,int expectedHit){
         var ctx=SetThreadDpiAwarenessContext((IntPtr)(-4));
         try{
             var target=new Point{X=x,Y=y};
@@ -201,11 +208,12 @@ public static class GpuiWindowKeys {
                 var coords=(IntPtr)((y<<16)|(x&65535));
                 if(!GetCursorPos(out var at)||at.X!=x||at.Y!=y||WindowFromPoint(target)!=main||
                     SendMessageTimeout(main,0x84,IntPtr.Zero,coords,2,700,out var hit)==IntPtr.Zero||
-                    hit.ToInt64()!=2||WindowFromPoint(target)!=main||!InOwnerChain(main,main,pid))return false;
-                // Inject the two halves of a single click as one input batch, only on HTCAPTION.
+                    hit.ToInt64()!=expectedHit||WindowFromPoint(target)!=main||!InOwnerChain(main,main,pid))return false;
+                // Send a single complete click only on the verified client or caption target.
                 var input=new[]{new Input{mouse=new MouseInput{flags=2}},new Input{mouse=new MouseInput{flags=4}}};
                 if(SendInput(2,input,Marshal.SizeOf(typeof(Input)))!=2)throw new InvalidOperationException("Windows did not deliver a complete title activation click.");
-                for(int i=0;i<14&&GetForegroundWindow()!=main;i++)System.Threading.Thread.Sleep(10);
+                // Drain the click on the owner's GUI thread before restoring the pointer.
+                for(int i=0;i<14&&(i<2||GetForegroundWindow()!=main);i++)System.Threading.Thread.Sleep(10);
                 return true;
             }finally{
                 if(GetCursorPos(out var now)&&now.X==x&&now.Y==y&&(GetAsyncKeyState(1)&0x8000)==0)SetCursorPos(saved.X,saved.Y);
@@ -1680,7 +1688,8 @@ $results=@(foreach($backend in $Engine) {
             $capture=[Diagnostics.Process]::Start($frame)
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
-        if($PointerCheck){Test-PointerInteraction}
+        if($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
+        elseif($PointerCheck){Test-PointerInteraction}
         elseif($Flyouts){Test-TransportFlyouts}
         elseif($Properties){
             $traceId=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
@@ -1933,7 +1942,7 @@ $results=@(foreach($backend in $Engine) {
             })
         }
     } finally {
-        if($PointerCheck -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
+        if(($PointerCheck -or $CaptionMenus) -and $proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
         if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
             & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
         }
@@ -1959,5 +1968,6 @@ $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha2
     frameToolSha256=$(if($FrameTool){(Get-FileHash -LiteralPath $FrameTool).Hash});
     fixtureSha256=(Get-FileHash -LiteralPath $Fixture).Hash;results=$results}
 if($TitleMotion){$report.titleMotion=$true}
+if($CaptionMenus){$report.captionMenus=$true;$report.captionDriverSha256=(Get-FileHash "$PSScriptRoot/Test-CaptionMenus.ps1").Hash}
 $report|ConvertTo-Json -Depth 7|Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding utf8
 if($results.Count -ne $Engine.Count -or @($results|Where-Object {$_.error -or $_.exit -ne 0}).Count){exit 1}

@@ -1,3 +1,54 @@
+diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+index 754a975..67bb2ae 100644
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -1437,6 +1437,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+         self
+     }
+ 
++    /// Expose a disabled element to assistive technology.
++    fn aria_disabled(mut self) -> Self {
++        self.interactivity().aria.disabled = true;
++        self
++    }
++
+     /// Set the selected state for this element.
+     fn aria_selected(mut self, selected: bool) -> Self {
+         self.interactivity().aria.selected = Some(selected);
+@@ -2198,6 +2204,7 @@ pub(crate) struct AriaProperties {
+     pub(crate) label: Option<SharedString>,
+     pub(crate) description: Option<SharedString>,
+     pub(crate) keyshortcuts: Option<SharedString>,
++    pub(crate) disabled: bool,
+     pub(crate) selected: Option<bool>,
+     pub(crate) expanded: Option<bool>,
+     pub(crate) toggled: Option<accesskit::Toggled>,
+@@ -3649,6 +3656,9 @@ impl Interactivity {
+         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
+             node.set_keyboard_shortcut(keyshortcuts.to_string());
+         }
++        if self.aria.disabled {
++            node.set_disabled();
++        }
+         if let Some(selected) = self.aria.selected {
+             node.set_selected(selected);
+         }
+@@ -5446,6 +5456,7 @@ mod tests {
+     #[test]
+     fn test_write_a11y_info_string_and_numeric_properties() {
+         let mut interactivity = Interactivity::default();
++        interactivity.aria.disabled = true;
+         interactivity.aria.author_id = Some("settings.buffer-font-size".into());
+         interactivity.aria.label = Some("Buffer Font Size".into());
+         interactivity.aria.value = Some("15".into());
+@@ -5459,6 +5470,7 @@ mod tests {
+         interactivity.write_a11y_info(&mut node);
+ 
+         assert_eq!(node.author_id(), Some("settings.buffer-font-size"));
++        assert!(node.is_disabled());
+         assert_eq!(node.label(), Some("Buffer Font Size"));
+         assert_eq!(node.value(), Some("15"));
+         assert_eq!(node.placeholder(), Some("Search"));
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
 index ae10f6d..2bc7d67 100644
 --- a/crates/gpui/src/platform.rs
@@ -39,6 +90,18 @@ index 0ff98bb..ae81c4a 100644
                                  return Some(*area);
                              }
                          }
+diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
+index 83e2d2d..038f17b 100644
+--- a/crates/gpui_windows/Cargo.toml
++++ b/crates/gpui_windows/Cargo.toml
+@@ -60,6 +60,7 @@ windows = { workspace = true, features = [
+     "Win32_System_StationsAndDesktops",
+     "Win32_System_SystemInformation",
+     "Win32_System_SystemServices",
++    "Win32_UI_Accessibility",
+     "Win32_UI_Controls",
+     "Win32_UI_HiDpi",
+     "Win32_UI_Input_Ime",
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
 index 4b5c3d6..cca572b 100644
 --- a/crates/gpui_windows/build.rs
@@ -1037,7 +1100,7 @@ index ad733bd..9932041 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..fe3bcdb 100644
+index d7511dc..e67cae7 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1089,11 +1152,18 @@ index d7511dc..fe3bcdb 100644
              WM_TIMER => self.handle_timer_msg(handle, wparam),
              WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
              WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-@@ -153,7 +181,12 @@ impl WindowsWindowInner {
+@@ -153,7 +181,19 @@ impl WindowsWindowInner {
              WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
              WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
              WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
 -            WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
++            WM_SYSCOLORCHANGE => {
++                if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
++                    renderer.output_changed();
++                }
++                self.notify_color_changed();
++                None // Preserve DefWindowProc's notification of native child windows.
++            }
 +            WM_SETTINGCHANGE => {
 +                if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
 +                    renderer.output_changed();
@@ -1103,7 +1173,7 @@ index d7511dc..fe3bcdb 100644
              WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
              WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
              DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
-@@ -220,7 +253,7 @@ impl WindowsWindowInner {
+@@ -220,7 +260,7 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -1112,7 +1182,7 @@ index d7511dc..fe3bcdb 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +261,134 @@ impl WindowsWindowInner {
+@@ -228,52 +268,134 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -1279,7 +1349,25 @@ index d7511dc..fe3bcdb 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -350,6 +465,7 @@ impl WindowsWindowInner {
+@@ -325,6 +447,17 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
++        // Retire the AccessKit tree while this HWND is still valid. UIA can
++        // otherwise ask its cached provider for bounds after destruction.
++        let accessibility = self.state.a11y.borrow_mut().take();
++        if accessibility.is_some() {
++            drop(accessibility);
++            unsafe {
++                windows::Win32::UI::Accessibility::UiaReturnRawElementProvider(
++                    handle, WPARAM(0), LPARAM(0), None,
++                );
++            }
++        }
+         let callback = { self.state.callbacks.close.take() };
+         // Re-enable parent window if this was a modal dialog
+         if let Some(parent_hwnd) = self.parent_hwnd {
+@@ -350,6 +483,7 @@ impl WindowsWindowInner {
      }
  
      fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
@@ -1287,7 +1375,7 @@ index d7511dc..fe3bcdb 100644
          self.start_tracking_mouse(handle, TME_LEAVE);
          self.restore_cursor_after_hide();
  
-@@ -375,7 +491,7 @@ impl WindowsWindowInner {
+@@ -375,7 +509,7 @@ impl WindowsWindowInner {
          // repaints under the cursor (e.g. command palette opening). These are not
          // real mouse movements and should not move the editor cursor or clobber
          // selections. A real move always has a different position OR a button held.
@@ -1296,7 +1384,7 @@ index d7511dc..fe3bcdb 100644
              return Some(1);
          }
          self.state.mouse_position.set(new_position);
-@@ -396,6 +512,25 @@ impl WindowsWindowInner {
+@@ -396,6 +530,25 @@ impl WindowsWindowInner {
  
      fn handle_mouse_leave_msg(&self) -> Option<isize> {
          self.state.hovered.set(false);
@@ -1322,7 +1410,7 @@ index d7511dc..fe3bcdb 100644
          // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
          // the flag for tight `is_cursor_visible()` semantics.
          self.state.cursor_visible.store(true, Ordering::Relaxed);
-@@ -780,21 +915,118 @@ impl WindowsWindowInner {
+@@ -780,21 +933,118 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -1450,7 +1538,7 @@ index d7511dc..fe3bcdb 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -805,7 +1037,7 @@ impl WindowsWindowInner {
+@@ -805,7 +1055,7 @@ impl WindowsWindowInner {
              .a11y
              .try_borrow_mut()
              .ok()
@@ -1459,7 +1547,7 @@ index d7511dc..fe3bcdb 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -883,7 +1115,9 @@ impl WindowsWindowInner {
+@@ -883,7 +1133,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -1470,7 +1558,7 @@ index d7511dc..fe3bcdb 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1148,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1166,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -1482,7 +1570,7 @@ index d7511dc..fe3bcdb 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,10 +1172,16 @@ impl WindowsWindowInner {
+@@ -943,10 +1190,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -1499,7 +1587,7 @@ index d7511dc..fe3bcdb 100644
          let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
          if new_monitor.is_invalid() {
              log::error!("No monitor detected!");
-@@ -975,12 +1210,25 @@ impl WindowsWindowInner {
+@@ -975,12 +1228,25 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
@@ -1526,7 +1614,7 @@ index d7511dc..fe3bcdb 100644
              self.state
                  .callbacks
                  .hit_test_window_control
-@@ -1008,37 +1256,31 @@ impl WindowsWindowInner {
+@@ -1008,37 +1274,31 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -1585,9 +1673,13 @@ index d7511dc..fe3bcdb 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1228,7 +1470,9 @@ impl WindowsWindowInner {
+@@ -1227,8 +1487,13 @@ impl WindowsWindowInner {
+         lparam: LPARAM,
      ) -> Option<isize> {
          if wparam.0 != 0 {
++            if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
++                self.notify_color_changed();
++            }
              self.state.click_state.system_update(wparam.0);
 -            self.state.border_offset.update(handle).log_err();
 +            if !(self.hide_title_bar && self.is_resizable) {
@@ -1596,7 +1688,7 @@ index d7511dc..fe3bcdb 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1496,13 @@ impl WindowsWindowInner {
+@@ -1252,12 +1517,10 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1604,16 +1696,29 @@ index d7511dc..fe3bcdb 100644
 -                    self.state.appearance.set(new_appearance);
 -                    let mut callback = self.state.callbacks.appearance_changed.take()?;
 -
+-                    callback();
+-                    self.state.callbacks.appearance_changed.set(Some(callback));
 +                let previous = self.state.appearance.replace(new_appearance);
 +                // Windows sends this for accent changes in the current theme too.
-+                if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
-                     callback();
-                     self.state.callbacks.appearance_changed.set(Some(callback));
-+                }
++                self.notify_color_changed();
 +                if new_appearance != previous {
                      configure_dwm_dark_mode(handle, new_appearance);
                  }
              }
+@@ -1265,6 +1528,13 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
++    fn notify_color_changed(&self) {
++        if let Some(mut callback) = self.state.callbacks.appearance_changed.take() {
++            callback();
++            self.state.callbacks.appearance_changed.set(Some(callback));
++        }
++    }
++
+     fn handle_input_language_changed(&self) -> Option<isize> {
+         unsafe {
+             PostMessageW(
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
 index e7a45a0..4adea4a 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs

@@ -168,6 +168,13 @@ pub(crate) fn menu_control(
     let palette = view.palette();
     let material = menu_bar::Material::for_view(view, palette);
     let expanded = matches!(command, Command::ToggleMenu(group) if view.menu_anchor() == Some(group));
+    if palette.high_contrast {
+        return button(id, label, command, true, cx)
+            .when(expanded, |control| control.bg(material.hover).text_color(rgb(palette.accent_ink)))
+            .hover(move |style| style.bg(material.hover).text_color(rgb(palette.accent_ink)))
+            .active(move |style| style.bg(material.hover).text_color(rgb(palette.accent_ink)))
+            .focus_visible(move |style| style.border_1().border_color(rgb(if expanded { palette.accent_ink } else { palette.text })));
+    }
     button(id, label, command, true, cx)
         .when(expanded, |control| control.bg(material.hover))
         .hover(move |style| style.bg(material.hover))
@@ -193,7 +200,7 @@ pub(crate) fn button(
         .items_center()
         .justify_center();
     if !enabled {
-        return item.opacity(0.38);
+        return item.aria_disabled().opacity(0.38);
     }
     let view = cx.weak_entity();
     item.focusable()
@@ -247,6 +254,7 @@ fn caption_button(
     label: &'static str,
     icon: &'static str,
     area: WindowControlArea,
+    cx: &Context<MediaApp>,
 ) -> Stateful<Div> {
     div()
         .id(label)
@@ -259,6 +267,11 @@ fn caption_button(
         .items_center()
         .justify_center()
         .window_control_area(area)
+        .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| {
+            // The native caption command owns the press and release. End the
+            // menu session before Windows can move its owner underneath it.
+            view.dismiss_window_menu(window, cx);
+        }))
         .hover(move |style| {
             style.bg(rgba(if area == WindowControlArea::Close {
                 0xc42b1cff
@@ -270,6 +283,10 @@ fn caption_button(
 }
 
 pub(super) fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
+    let palette = view.palette();
+    if palette.high_contrast {
+        return rgb(palette.chrome);
+    }
     if view.now_playing && !view.mini_player(fullscreen) && view.state.video_source().is_some() {
         if gpui_windows::uses_linear_composition(view.hwnd) {
             // The 183 s playback matte is 2.511 nits over black at 240-nit white.
@@ -279,7 +296,7 @@ pub(super) fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
             rgba(VIDEO_OVERLAY)
         }
     } else {
-        rgb(view.palette().chrome)
+        rgb(palette.chrome)
     }
 }
 
@@ -363,6 +380,7 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 "Minimize",
                 "\u{e921}",
                 WindowControlArea::Min,
+                cx,
             ))
             .child(caption_button(
                 if window.is_maximized() {
@@ -372,11 +390,13 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 },
                 caption,
                 WindowControlArea::Max,
+                cx,
             ))
             .child(caption_button(
                 "Close",
                 "\u{e8bb}",
                 WindowControlArea::Close,
+                cx,
             ))
         })
 }
@@ -1175,42 +1195,34 @@ fn home_welcome(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Stat
 }
 
 fn navigation_marker(
-    page: Page,
+    rows: Rc<Cell<[Option<Bounds<gpui::Pixels>>; crate::navigation::ROWS]>>,
+    pose: crate::navigation::Pose,
     selected: Page,
-    transition: Option<(Page, f32)>,
-) -> Option<(f32, f32, f32)> {
-    let resting = (10.0, 16.0, 1.0);
-    let Some((old, progress)) = transition else {
-        return (page == selected).then_some(resting);
-    };
-    // The recorded indicator stretches at its origin, changes rows, then holds
-    // its length at the destination until the last 130 ms of the transition.
-    let forward = (selected as usize) > (old as usize);
-    let seconds = progress * 0.6;
-    if seconds < 0.183 {
-        if page != old {
-            return None;
+    palette: Palette,
+) -> impl IntoElement {
+    gpui::canvas(|_, _, _| {}, move |_, (), window, _| {
+        let rows = rows.get();
+        let Some(target) = rows[selected as usize] else { return };
+        let centers = rows.map(|r| f32::from(r.unwrap_or(target).center().y));
+        let (top, height) = pose.geometry(centers, selected);
+        let bounds = Bounds::new(point(target.left(), px(top)), size(px(3.0), px(height)));
+        let paint = |window: &mut Window, ink| {
+            let mut mark = gpui::fill(bounds, rgb(ink));
+            mark.corner_radii = px(1.5).into();
+            window.paint_quad(mark);
+        };
+        paint(window, palette.accent);
+        if palette.high_contrast {
+            let pointer = window.mouse_position();
+            for (i, row) in rows.iter().enumerate() {
+                if let Some(row) = row && (i == selected as usize || row.contains(&pointer)) {
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: *row }), |window| {
+                        paint(window, palette.accent_ink)
+                    });
+                }
+            }
         }
-        let t = (seconds / 0.026).clamp(0.0, 1.0);
-        let extension = 8.0 * (1.0 - (1.0 - t).powi(3))
-            + 2.0 * ((seconds - 0.115) / 0.04).clamp(0.0, 1.0);
-        return Some((
-            if forward { 10.0 } else { 10.0 - extension },
-            16.0 + extension,
-            1.0,
-        ));
-    }
-    if page != selected {
-        return None;
-    }
-    let retract = ((seconds - 0.47) / 0.13).clamp(0.0, 1.0);
-    let extension = 10.0 * (1.0 - retract) / (1.0 + 2.1 * retract);
-    let fade = ((seconds - 0.183) / 0.20).clamp(0.0, 1.0);
-    Some((
-        if forward { 10.0 - extension } else { 10.0 },
-        16.0 + extension,
-        1.0 - 0.4 * (1.0 - fade).powi(2),
-    ))
+    }).absolute().inset_0()
 }
 
 fn library(
@@ -1252,16 +1264,17 @@ fn library(
         (Page::Queue, "\u{e93f}"),
         (Page::Playlists, "\u{ed3b}"),
     ];
-    let transition = view.navigation_origin.and_then(|(previous, started)| {
-        let progress = started.elapsed().as_secs_f32() / 0.6;
-        (progress < 1.0 && !cx.reduce_motion()).then_some((previous, progress))
-    });
-    if transition.is_some() {
+    let (pose, moving) = crate::navigation::Motion::sample(
+        view.navigation_motion.as_ref(), view.page, Instant::now(), cx.reduce_motion(),
+    );
+    if moving && (sidebar > 0.0 || drawer) {
         window.request_animation_frame();
     }
+    let row_bounds = Rc::new(Cell::new([None; crate::navigation::ROWS]));
     let item = |page: Page, icon| {
         let selected = page == view.page;
-        ui_button(page.title(), page.title(), Command::Page(page), true, cx)
+        let rows = Rc::clone(&row_bounds);
+        button(page.title(), page.title(), Command::Page(page), true, cx)
             .relative()
             .h(px(36.0))
             .flex_none()
@@ -1269,25 +1282,24 @@ fn library(
             .justify_start()
             .pl(px(12.0))
             .gap(px(16.0))
-            .when(selected, |button| button.bg(palette.navigation_fill()))
-            .when_some(
-                navigation_marker(page, view.page, transition),
-                |button, (y, h, opacity)| {
-                    button.child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(y))
-                            .w(px(3.0))
-                            .h(px(h))
-                            .rounded_full()
-                            .opacity(opacity)
-                            .bg(rgb(palette.accent)),
-                    )
-                },
-            )
+            .when(selected, |button| button.bg(palette.navigation_fill())
+                .when(palette.high_contrast, |button| button.text_color(rgb(palette.accent_ink))))
+            .hover(move |style| if palette.high_contrast {
+                style.bg(rgb(palette.accent)).text_color(rgb(palette.accent_ink))
+            } else { style.bg(rgba(0xffffff0f)) })
+            .active(move |style| if palette.high_contrast {
+                style.bg(rgb(palette.accent)).text_color(rgb(palette.accent_ink))
+            } else { style.bg(rgba(0xffffff0a)) })
+            .when(palette.high_contrast, |button| button.focus_visible(move |style| {
+                style.border_1().border_color(rgb(if selected { palette.accent_ink } else { palette.text }))
+            }))
             .child(glyph(icon, 16.0))
             .when(expanded, |button| button.child(page.title()))
+            .child(gpui::canvas(move |bounds, _, _| {
+                let mut current = rows.get();
+                current[page as usize] = Some(bounds);
+                rows.set(current);
+            }, |_, (), _, _| {}).absolute().inset_0())
     };
     let mut entries: Vec<_> = view.recent.iter().collect();
     if !view.library_query.is_empty() {
@@ -1380,6 +1392,7 @@ fn library(
             .children(pages[3..].iter().map(|&(page, icon)| item(page, icon)))
             .child(div().flex_1())
             .child(item(Page::Settings, "\u{e713}").mb(px(1.0)))
+            .child(navigation_marker(Rc::clone(&row_bounds), pose, view.page, palette))
     };
     let section = div()
         .id("library")
@@ -2515,6 +2528,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
             .flex()
             .flex_col()
             .text_size(px(14.0))
+            .when(palette.high_contrast, |panel| panel.text_color(rgb(palette.menu_text)))
             .when(has_back_button, |popup| {
                 popup.child(
                     menu_control("back-menu", "Back", Command::BackMenu, view, cx)
@@ -2531,7 +2545,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                 popup.child(
                     div()
                         .p(px(8.0))
-                        .text_color(rgb(palette.muted))
+                        .text_color(rgb(if palette.high_contrast { palette.menu_text } else { palette.muted }))
                         .child("No available tracks"),
                 )
             })
@@ -2558,7 +2572,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                     .items_center()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.muted))
+                                    .text_color(rgb(if palette.high_contrast { palette.menu_text } else { palette.muted }))
                                     .when(
                                         group == Menu::Languages && label.as_ref() == "Audio",
                                         |row| {
@@ -2589,6 +2603,10 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                 (group == Menu::Open).then(|| open_menu_help(command));
                             let hovered_in_group = view.menu_bar.hot_row.filter(|(menu, _)| *menu == group);
                             let highlighted = hovered_in_group.map_or(selected == Some(index), |(_, row)| row == index);
+                            let filled = highlighted || (group == Menu::Languages && checked && choice);
+                            let row_ink = if !enabled { palette.disabled_text } else if filled { palette.accent_ink } else { palette.menu_text };
+                            let detail_ink = if palette.high_contrast { row_ink } else { palette.muted };
+                            let mark_ink = if palette.high_contrast { row_ink } else { palette.accent };
                             div()
                                 .flex_none()
                                 .when(has_separator, |row| {
@@ -2612,6 +2630,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                     .when(!enabled && dark_transport, |item| {
                                         item.opacity(1.0).text_color(rgb(0x7b7b7b))
                                     })
+                                    .when(palette.high_contrast, |item| item.opacity(1.0).text_color(rgb(row_ink)))
                                     .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
                                     .when(choice, |item| {
                                         item.role(Role::MenuItemRadio).aria_toggled(
@@ -2634,18 +2653,17 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                                 crate::transport_flyout::hover(app, group, index, generation, opens_submenu, window, cx);
                                                 cx.stop_propagation();
                                             }
-                                        })).active(move |style| style.text_color(rgb(palette.muted)))
+                                        })).active(move |style| style.text_color(rgb(detail_ink)))
                                             .focus_visible(move |style| {
-                                                style.border_1().border_color(rgb(palette.text))
+                                                style.border_1().border_color(rgb(if palette.high_contrast { row_ink } else { palette.text }))
                                             })
                                     })
-                                    .when(highlighted
-                                        || (group == Menu::Languages && checked && choice), |row| {
+                                    .when(filled, |row| {
                                         row.child(menu_bar::highlight(palette,material,cx))
                                     })
                                     .when(group == Menu::Languages && checked && choice, |row| {
                                         row.child(div().absolute().left(px(0.0)).top(px(8.0))
-                                            .w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(rgb(palette.accent)))
+                                            .w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(rgb(mark_ink)))
                                     })
                                     .when(opens_submenu && enabled, |row| {
                                         submenu_toggle(row, view, group, index, generation, cx)
@@ -2664,11 +2682,11 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                                             .w(px(3.0))
                                                             .h(px(16.0))
                                                             .rounded(px(2.0))
-                                                            .bg(rgb(palette.accent)),
+                                                            .bg(rgb(mark_ink)),
                                                     )
                                                 })
                                                 .when(checked, |icon| {
-                                                    icon.text_color(rgb(palette.accent))
+                                                    icon.text_color(rgb(mark_ink))
                                                 })
                                                 .when_some(icon, |column, icon| {
                                                     column.child(if group == Menu::Overflow { glyph(icon, 16.0) } else { system_glyph(icon, 16.0) })
@@ -2681,22 +2699,25 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                             .flex_1()
                                             .flex()
                                             .flex_col()
-                                            .child(menu_bar::label_ink(div().truncate().child(label), highlighted, cx))
+                                            .child(menu_bar::label_ink(div().truncate().child(label), highlighted && !palette.high_contrast, cx))
                                             .when_some(description, |content, text| {
                                                 content.child(
                                                     div()
                                                         .truncate()
                                                         .text_size(px(12.0))
-                                                        .text_color(rgb(palette.muted))
+                                                        .text_color(rgb(detail_ink))
                                                         .child(text),
                                                 )
                                             }),
                                     )
-                                    .when(group != Menu::Languages || opens_submenu, |row| row.child(
+                                    // An empty trailing flex item still adds a 10-DIP gap.
+                                    // Tracks need only their check column and full label.
+                                    .when(!matches!(group, Menu::AudioTracks | Menu::SubtitleTracks)
+                                        && (group != Menu::Languages || opens_submenu), |row| row.child(
                                         div()
                                             .flex_none()
                                             .text_size(px(12.0))
-                                            .text_color(rgb(palette.muted))
+                                            .text_color(rgb(detail_ink))
                                             .when(
                                                 !opens_submenu && !checked && !keys.is_empty(),
                                                 |mark| mark.child(keys),

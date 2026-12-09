@@ -6,6 +6,7 @@ mod controls;
 mod dialogs;
 mod library_ui;
 mod menu_bar;
+mod navigation;
 mod playback;
 mod search;
 mod transport_flyout;
@@ -525,7 +526,7 @@ struct MediaApp {
     appearance: Appearance,
     browser: Browser,
     page_animation: u64,
-    navigation_origin: Option<(Page, Instant)>,
+    navigation_motion: Option<navigation::Motion>,
     thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
     thumbnail_requests: ThumbnailRequests,
     queue: PlayQueue,
@@ -607,11 +608,24 @@ impl MediaApp {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.observe_window_appearance(window, |view, window, cx| {
+            let previous = view.appearance;
             view.appearance.update_system(window.appearance());
-            cx.notify();
+            if previous != view.appearance {
+                // Owned menu panes render this same palette in separate windows.
+                cx.refresh_windows();
+            }
         })
         .detach();
         let entity = cx.weak_entity();
+        let mut maximized = window.is_maximized();
+        cx.observe_window_bounds(window, move |view, window, cx| {
+            // Also cover Windows snap and system-menu maximize/restore.
+            let next = window.is_maximized();
+            if std::mem::replace(&mut maximized, next) != next {
+                view.dismiss_window_menu(window, cx);
+            }
+        })
+        .detach();
         window.on_window_should_close(cx, move |_, cx| {
             entity
                 .update(cx, |view, cx| view.request_close(cx))
@@ -665,7 +679,7 @@ impl MediaApp {
             appearance,
             browser,
             page_animation: 0,
-            navigation_origin: None,
+            navigation_motion: None,
             thumbnails: HashMap::new(),
             thumbnail_requests: ThumbnailRequests::default(),
             queue: PlayQueue::new(queue),
@@ -1656,6 +1670,16 @@ impl MediaApp {
         self.thumb_motion[1] = Default::default();
     }
 
+    fn dismiss_window_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.dismiss_menu();
+            self.menu_bar.alt_pending = false;
+            self.menu_bar.hot_heading = None;
+            self.sync_menu_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn back_menu(&mut self) {
         if let Some(parent) = self.menu_parents.pop() {
             let scroll = self.menu_scroll(parent.menu);
@@ -1859,7 +1883,9 @@ impl MediaApp {
             Command::Page(page) => {
                 self.restore_mini(window);
                 if self.page != page {
-                    self.navigation_origin = Some((self.page, Instant::now()));
+                    self.navigation_motion = navigation::Motion::retarget(
+                        self.navigation_motion.as_ref(), self.page, Instant::now(), cx.reduce_motion(),
+                    );
                 }
                 if self.now_playing || self.sidebar_open {
                     window.focus(&self.focus, cx);

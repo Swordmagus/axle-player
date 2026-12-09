@@ -1,7 +1,7 @@
 use std::{fs, io, path::Path};
 
 use gpui::{Background, Rgba, WindowAppearance, linear_color_stop, linear_gradient, rgb};
-use windows::UI::ViewManagement::{AccessibilitySettings, UIColorType, UISettings};
+use windows::UI::ViewManagement::{UIColorType, UISettings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
@@ -76,13 +76,13 @@ impl CaptionStyle {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Appearance {
     pub captions: CaptionStyle,
     pub theme: Theme,
     pub system_accent: bool,
     system_light: bool,
-    high_contrast: bool,
+    contrast: Option<ContrastColors>,
     accents: Option<(u32, u32)>,
 }
 
@@ -120,9 +120,7 @@ impl Appearance {
     }
 
     pub fn update_system(&mut self, window: WindowAppearance) {
-        self.high_contrast = AccessibilitySettings::new()
-            .and_then(|settings| settings.HighContrast())
-            .unwrap_or_default();
+        self.contrast = ContrastColors::read();
         self.system_light = matches!(
             window,
             WindowAppearance::Light | WindowAppearance::VibrantLight
@@ -164,6 +162,9 @@ impl Appearance {
     }
 
     pub fn palette(self, playing: bool) -> Palette {
+        if let Some(roles) = self.contrast {
+            return roles.palette();
+        }
         let light = !playing
             && match self.theme {
                 Theme::Dark => false,
@@ -180,11 +181,13 @@ impl Appearance {
         if light {
             Palette {
                 light,
-                high_contrast: self.high_contrast,
+                high_contrast: false,
                 accent,
                 accent_ink,
                 system,
                 text: 0x19_1b20,
+                menu_text: 0x19_1b20,
+                disabled_text: 0x58_5c65,
                 muted: 0x58_5c65,
                 content_start: 0xec_f1fa,
                 content_end: 0xf6_f6f7,
@@ -199,11 +202,13 @@ impl Appearance {
         } else {
             Palette {
                 light,
-                high_contrast: self.high_contrast,
+                high_contrast: false,
                 accent,
                 accent_ink,
                 system,
                 text: 0xff_ffff,
+                menu_text: 0xff_ffff,
+                disabled_text: 0xc6_c6c6,
                 muted: 0xc6_c6c6,
                 content_start: 0x2c_2e36,
                 content_end: 0x2d_2e31,
@@ -215,6 +220,90 @@ impl Appearance {
                 hover: 0xff_ffff19,
                 border: 0xff_ffff22,
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContrastColors {
+    window: u32,
+    window_text: u32,
+    menu: u32,
+    menu_text: u32,
+    highlight: u32,
+    highlight_text: u32,
+    disabled: u32,
+    button_face: u32,
+}
+
+impl ContrastColors {
+    fn read() -> Option<Self> {
+        #[repr(C)]
+        struct HighContrast {
+            size: u32,
+            flags: u32,
+            scheme: *mut u16,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(
+                action: u32,
+                size: u32,
+                data: *mut HighContrast,
+                flags: u32,
+            ) -> i32;
+            fn GetSysColor(index: i32) -> u32;
+        }
+        let size = size_of::<HighContrast>() as u32;
+        let mut contrast = HighContrast {
+            size,
+            flags: 0,
+            scheme: std::ptr::null_mut(),
+        };
+        // SPI_GETHIGHCONTRAST, HCF_HIGHCONTRASTON. Re-read on Windows color notifications.
+        if unsafe { SystemParametersInfoW(0x0042, size, &mut contrast, 0) } == 0
+            || contrast.flags & 1 == 0
+        {
+            return None;
+        }
+        let color = |index| {
+            let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+            u32::from_be_bytes([0, r, g, b])
+        };
+        Some(Self {
+            window: color(5),
+            window_text: color(8),
+            menu: color(4),
+            menu_text: color(7),
+            highlight: color(13),
+            highlight_text: color(14),
+            disabled: color(17),
+            button_face: color(15),
+        })
+    }
+
+    fn palette(self) -> Palette {
+        let opaque = |color: u32| color << 8 | 0xff;
+        let [_, r, g, b] = self.window.to_be_bytes();
+        Palette {
+            light: u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 128_000,
+            high_contrast: true,
+            accent: self.highlight,
+            accent_ink: self.highlight_text,
+            system: Some(self.highlight),
+            text: self.window_text,
+            menu_text: self.menu_text,
+            disabled_text: self.disabled,
+            muted: self.window_text,
+            content_start: self.window,
+            content_end: self.window,
+            pane_start: self.window,
+            pane_end: self.window,
+            chrome: self.window,
+            popup: self.menu,
+            surface: opaque(self.button_face),
+            hover: opaque(self.highlight),
+            border: opaque(self.menu_text),
         }
     }
 }
@@ -241,6 +330,8 @@ pub struct Palette {
     pub accent_ink: u32,
     pub system: Option<u32>,
     pub text: u32,
+    pub menu_text: u32,
+    pub disabled_text: u32,
     pub muted: u32,
     pub content_start: u32,
     pub content_end: u32,
@@ -258,6 +349,9 @@ impl Palette {
     // come from flat regions of 10-bit BT.2020/PQ, before preview conversion.
     // The renderer converts authored RGB to its active composition space.
     pub fn page_material(self) -> Background {
+        if self.high_contrast {
+            return rgb(self.content_start).into();
+        }
         if self.light {
             return gradient(105.0, rgb(self.content_start), rgb(self.content_end));
         }
@@ -269,6 +363,9 @@ impl Palette {
     }
 
     pub fn navigation_material(self, lower: bool) -> Background {
+        if self.high_contrast {
+            return rgb(self.pane_start).into();
+        }
         if self.light {
             let mid = rgb(0xe7_eaf5);
             return if lower {
@@ -287,7 +384,7 @@ impl Palette {
     }
 
     pub fn navigation_fill(self) -> Rgba {
-        if self.light {
+        if self.light || self.high_contrast {
             gpui::rgba(self.hover)
         } else {
             tint(0.1603, 0.1791, 0.2238)

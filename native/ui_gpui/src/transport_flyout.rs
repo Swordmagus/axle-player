@@ -308,7 +308,7 @@ pub(super) fn width(view: &MediaApp, menu: Menu, window: &Window) -> f32 {
                 let label: SharedString = track.label.clone().into();
                 let run = gpui::TextRun {
                     len: label.len(),
-                    font: style.font(),
+                    font: gpui::font("Segoe UI"),
                     color: style.color,
                     background_color: None,
                     underline: None,
@@ -720,9 +720,13 @@ fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
         SetWindowLongPtrW(pane, -16, (style & !0x00cf0000) | 0x80000000u32 as isize);
         let extended = GetWindowLongPtrW(pane, -20);
         SetWindowLongPtrW(pane, -20, (extended & !0x00040000) | 0x08000080);
-        // Prefer DWM's rounded menu corners. Older Windows versions ignore it.
-        let corners = 3u32;
-        let _ = DwmSetWindowAttribute(pane, 33, &corners, 4);
+        // This HWND stays at its final bounds during the reveal. A DWM
+        // outline or shadow would expose that rectangle ahead of the menu.
+        // GPUI paints the themed outline, rounded surface and rows together.
+        let disable_nonclient = 1u32; // DWMNCRP_DISABLED
+        let no_border = 0xffff_fffeu32; // DWMWA_COLOR_NONE on Windows 11
+        let _ = DwmSetWindowAttribute(pane, 2, &disable_nonclient, 4);
+        let _ = DwmSetWindowAttribute(pane, 34, &no_border, 4);
         topmost
     };
     rect.place(pane, Some(owner_topmost))
@@ -991,6 +995,9 @@ impl MediaApp {
                 let app = cx.weak_entity();
                 let options = WindowOptions {
                     kind: WindowKind::PopUp,
+                    // An owned nonactivating menu is always "inactive" to GPUI.
+                    // Let its brief reveal and hover follow the display clock.
+                    inactive_frame_interval: None,
                     show: false,
                     focus: false,
                     is_movable: false,

@@ -310,7 +310,7 @@ fn highlight_surface(palette: Palette, material: Material) -> Div {
         .rounded(px(4.0))
         .bg(material.hover)
         .when(palette.high_contrast, |layer| {
-            layer.border_1().border_color(rgb(palette.text))
+            layer.border_1().border_color(rgb(palette.accent_ink))
         })
 }
 
@@ -425,7 +425,7 @@ pub(super) fn showing_key_tips(view: &MediaApp, window: &Window) -> bool {
 pub(super) fn key_tips(view: &MediaApp) -> Div {
     let palette = view.palette();
     let bg = if palette.high_contrast { palette.popup } else if palette.light { 0xe6e6e6 } else { 0x767676 };
-    let fg = if palette.high_contrast || palette.light { palette.text } else { 0xffffff };
+    let fg = if palette.high_contrast { palette.menu_text } else if palette.light { palette.text } else { 0xffffff };
     let mut left = FIRST_HEADING_X;
     let tips = HEADINGS.iter().zip([19.0, 15.0, 16.0, 16.0, 15.0, 20.0]).map(|(heading, width)| {
         let x = left + (heading.width - width) / 2.0;
@@ -480,10 +480,11 @@ pub(super) fn render(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -
                 .justify_center()
                 .text_size(px(12.0))
                 .cursor_pointer()
+                .when(marked && palette.high_contrast, |el| el.text_color(rgb(palette.accent_ink)))
                 .when(open, |el| el.child(highlight_surface(palette, material)))
                 .when(marked && !open, |el| el.child(highlight(palette, material, cx)))
-                .active(move |style| style.text_color(rgb(palette.muted)))
-                .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+                .active(move |style| style.text_color(rgb(if palette.high_contrast { palette.accent_ink } else { palette.muted })))
+                .focus_visible(move |style| style.border_1().border_color(rgb(if marked && palette.high_contrast { palette.accent_ink } else { palette.text })))
                 .on_hover(cx.listener(move |app, over: &bool, _, cx| {
                     if *over {
                         app.menu_bar.hot_heading = Some(group);
