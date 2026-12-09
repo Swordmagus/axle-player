@@ -15,6 +15,11 @@ param(
     [switch]$CaptionSoak,
     [switch]$Menus,
     [switch]$TitleMotion,
+    [switch]$MenuContrast,
+    [ValidateSet(144,192)][int]$ExpectedDpi,
+    [ValidateSet('On','Off')][string]$ExpectedContrast,
+    [string]$ContrastProbe,
+    [string]$ProjectionHeaders,
     [switch]$Flyouts,
     [ValidateSet('Physical','UIA')][string]$FlyoutInput='Physical',
     [switch]$Properties,
@@ -28,6 +33,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if($CaptionSoak -and !$CaptionMenus){throw '-CaptionSoak needs -CaptionMenus and a video longer than 45 seconds.'}
+if($MenuContrast -and (!$ExpectedDpi -or !$ExpectedContrast)){throw '-MenuContrast requires -ExpectedDpi 144|192 and -ExpectedContrast On|Off.'}
 if($TitleMotion -and (!$Menus -or !$FrameTool)){throw '-TitleMotion requires -Menus and its window-only -FrameTool.'}
 if($PostedPointer -and $PointerCheck -ne 'Submenus'){throw '-PostedPointer applies to the Submenus pointer check.'}
 if(!$Flyouts -and $FlyoutInput -ne 'Physical'){throw '-FlyoutInput applies only to -Flyouts.'}
@@ -45,7 +51,7 @@ if($LibraryMenus){
     $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
 }
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
-if(([int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties+[int][bool]$PointerCheck) -gt 1){throw 'Choose only one UI workflow.'}
+if(([int][bool]$CaptionMenus+[int][bool]$Library+[int][bool]$Compact+[int][bool]$Menus+[int][bool]$Flyouts+[int][bool]$Properties+[int][bool]$PointerCheck+[int][bool]$MenuContrast) -gt 1){throw 'Choose only one UI workflow.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
 using System;
@@ -304,7 +310,7 @@ public static class GpuiWindowKeys {
 }
 '@
 $build=Get-Content -LiteralPath $BuildReceipt -Raw|ConvertFrom-Json
-if($LibraryMenus -and (Get-FileHash -LiteralPath $build.worker).Hash -ne $build.workerSha256){throw 'Worker does not match the build receipt.'}
+if(($LibraryMenus -or $MenuContrast) -and (Get-FileHash -LiteralPath $build.worker).Hash -ne $build.workerSha256){throw 'Worker does not match the build receipt.'}
 if($ComponentOnly){
     $Engine=@('mpc-native')
     $build.shell=$build.componentPackage.shell
@@ -322,7 +328,7 @@ if($ComponentOnly){
 }
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $BoundsTool=(Resolve-Path -LiteralPath $BoundsTool).Path
-if($PointerCheck -and (Get-FileHash -LiteralPath $BoundsTool).Hash -eq '3E522C01C81371E09A2609F23B19213B1B6BE95847428EC556A18F33175C8C18'){
+if(($PointerCheck -or $MenuContrast) -and (Get-FileHash -LiteralPath $BoundsTool).Hash -eq '3E522C01C81371E09A2609F23B19213B1B6BE95847428EC556A18F33175C8C18'){
     # The original bind/sample helper predates resize. Its published sibling supports it.
     $BoundsTool=(Resolve-Path -LiteralPath (Join-Path (Split-Path $BoundsTool) 'GpuiBoundsTiming.exe')).Path
     if((Get-FileHash -LiteralPath $BoundsTool).Hash -ne '3E3957BA94DEEE5D980A841F6CC59AA0F526E73C8379952CAE6EB93172F6FAFF'){
@@ -343,9 +349,10 @@ if ((Get-FileHash -LiteralPath $shell).Hash -ne $build.shellSha256 -or
     (Get-FileHash -LiteralPath $bridge).Hash -ne $build.bridgeSha256) {
     throw 'The candidate does not match its build receipt.'
 }
-if($Menus -or $Flyouts -or $PointerCheck){
+if($Menus -or $Flyouts -or $PointerCheck -or $MenuContrast){
     $sources=@('controls.rs','main.rs','menu_bar.rs')
-    if($Flyouts -or $PointerCheck){$sources+='transport_flyout.rs'}
+    if($Flyouts -or $PointerCheck -or $MenuContrast){$sources+='transport_flyout.rs'}
+    if($MenuContrast){$sources+='appearance.rs'}
     foreach($leaf in $sources){
         $inputs=@($build.inputHashes|Where-Object { $_.Path.Replace('\','/').EndsWith("/ui_gpui/src/$leaf") })
         if($inputs.Count -ne 1 -or (Get-FileHash -LiteralPath $inputs[0].Path).Hash -ne $inputs[0].Hash){
@@ -1689,6 +1696,7 @@ $results=@(foreach($backend in $Engine) {
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
         if($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
+        elseif($MenuContrast){& (Join-Path $PSScriptRoot 'Test-MenuContrast.ps1')}
         elseif($PointerCheck){Test-PointerInteraction}
         elseif($Flyouts){Test-TransportFlyouts}
         elseif($Properties){
