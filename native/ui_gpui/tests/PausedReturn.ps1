@@ -45,6 +45,7 @@ $proof.away=$away
 $clock=[Diagnostics.Stopwatch]::StartNew()
 $previous=0
 $marker=Join-Path $folder 'away.json'
+$nextMarker=Join-Path $folder "away-$PID.tmp"
 do{
     if($player.HasExited){throw 'Paused player exited while in the background.'}
     if(![PausedPlayerDesktop]::IsWindowVisible($handle) -or [PausedPlayerDesktop]::IsIconic($handle) -or [GpuiWindowKeys]::IsZoomed($handle)){throw 'Background player left floating window mode.'}
@@ -57,7 +58,15 @@ do{
     $previous=$ms;$away.samples++
     if([PausedPlayerDesktop]::Covered($player.Id,$cxScreen,$cyScreen)){$away.coveredCenter++}
     $away.elapsedSeconds=$clock.Elapsed.TotalSeconds
-    if($away.samples%10 -eq 1 -or $ms -ge 1000*$AwaySeconds){$away | ConvertTo-Json | Set-Content -LiteralPath $marker}
+    if($away.samples%10 -eq 1 -or $ms -ge 1000*$AwaySeconds){
+        [IO.File]::WriteAllText($nextMarker,($away|ConvertTo-Json))
+        try{[IO.File]::Move($nextMarker,$marker,$true)}
+        catch [IO.IOException]{
+            if(($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32,33){throw}
+            # A progress reader may hold the old snapshot. The next sample will replace it.
+            $away.markerContentions=1+[int]$away.markerContentions
+        }
+    }
     if($ms -ge 1000*$AwaySeconds -and (!$ReturnGate -or (Test-Path -LiteralPath $ReturnGate))){break}
     Start-Sleep -Milliseconds 1000
 }while($true)

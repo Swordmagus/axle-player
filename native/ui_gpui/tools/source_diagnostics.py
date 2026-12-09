@@ -135,10 +135,14 @@ class Checks:
         if not name:
             return None
         path = Path(name)
-        if not path.is_absolute():
-            return str(name).replace("\\", "/")
-        for root, label in ((self.native, "native"), (self.scratch / "gpui_windows/src", "renderer"),
-                            (self.shared, ""), (self.cache, "cached-build")):
+        if not path.is_absolute() and ".." not in path.parts and not path.anchor:
+            return path.as_posix()
+        # Clang can include literal '..' in an absolute location expanded from
+        # an #include. Classify the normalized file against the innermost root.
+        path = Path(os.path.normpath(self.native.parent / path))
+        roots = ((self.scratch / "gpui_windows/src", "renderer"), (self.cache, "cached-build"),
+                 (self.native, "native"), (self.native.parent, ""), (self.shared, ""))
+        for root, label in sorted(roots, key=lambda entry: len(entry[0].parts), reverse=True):
             if path.is_relative_to(root):
                 rel = path.relative_to(root).as_posix()
                 if label == "renderer" and rel in ("display_color.rs", "video_plane.rs", "window_corners.rs"):

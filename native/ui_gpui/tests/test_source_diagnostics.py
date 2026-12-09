@@ -16,6 +16,18 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     native = root / "native"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from types import SimpleNamespace
+    from source_diagnostics import Checks
+    shared = root / "shared"
+    cache = shared / "artifacts/cache"
+    paths = Checks(SimpleNamespace(native=native, shared=shared, cache=cache, clang=args.clang), root/"scratch", None)
+    assert paths.name(native/"src/../../upstream/LAVVideoSettings.h") == "upstream/LAVVideoSettings.h"
+    assert paths.name("native/src/../../upstream/LAVVideoSettings.h") == "upstream/LAVVideoSettings.h"
+    assert paths.name(cache/"lib/header.h") == "cached-build/lib/header.h"
+    assert paths.name(shared/"upstream/include/header.h") == "upstream/include/header.h"
+    assert paths.name("src/lib.rs") == "src/lib.rs"
+    assert paths.name(root/"scratch/gpui_windows/src/video_plane.rs") == "native/ui_gpui/gpui_windows/video_plane.rs"
     cpp = native / "src/watch_example.cpp"
     rust = native / "playback_client/src/lib.rs"
     cpp.parent.mkdir(parents=True)
