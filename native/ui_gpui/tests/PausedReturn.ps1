@@ -101,6 +101,23 @@ try{
         $coverForm.Activate()
         [Windows.Forms.Application]::DoEvents()
         $null=[PausedPlayerDesktop]::Lower($handle,$player.Id)
+        # Lowering uses SWP_NOACTIVATE, so it cannot transfer keyboard focus.
+        # Activate only our test form when the player is still in front.
+        if([GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+            $prior=[GpuiWindowKeys]::PinForPointer($coverForm.Handle,$PID)
+            try{
+                [Windows.Forms.Application]::DoEvents()
+                if([GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+                    $caption=$coverForm.PointToScreen([Drawing.Point]::Empty)
+                    $tx=[int]($caption.X+$coverForm.ClientSize.Width/2)
+                    $ty=[int]($caption.Y-[Windows.Forms.SystemInformation]::CaptionHeight/2)
+                    $proof.coverCaptionClick=[GpuiWindowKeys]::ClickVerifiedCaption($coverForm.Handle,$PID,$tx,$ty)
+                    [Windows.Forms.Application]::DoEvents()
+                }
+            }finally{
+                [GpuiWindowKeys]::Unpin($coverForm.Handle,$PID,$prior)
+            }
+        }
     }
     Wait-PausedBackground $coverForm
 }finally{
