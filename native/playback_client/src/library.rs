@@ -61,10 +61,14 @@ pub fn media_title(path: &Path) -> String {
 
 impl MediaItem {
     pub fn new(path: PathBuf) -> Self {
-        let name = media_title(&path);
         let modified = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .ok();
+        Self::with_modified(path, modified)
+    }
+
+    fn with_modified(path: PathBuf, modified: Option<SystemTime>) -> Self {
+        let name = media_title(&path);
         Self {
             path,
             sort_name: name.to_lowercase(),
@@ -143,10 +147,10 @@ fn with_entries<T>(
     Ok(call(pointers.as_ptr(), pointers.len()))
 }
 
-pub struct LibrarySnapshot {
+pub struct LibrarySnapshot<T = PathBuf> {
     pub locations: [Vec<PathBuf>; 2],
-    pub music: Vec<PathBuf>,
-    pub videos: Vec<PathBuf>,
+    pub music: Vec<T>,
+    pub videos: Vec<T>,
     pub playlists: Vec<PathBuf>,
     pub partial: bool,
     pub unavailable: usize,
@@ -154,33 +158,76 @@ pub struct LibrarySnapshot {
 }
 
 pub fn snapshot(root: &Path) -> Option<LibrarySnapshot> {
-    type Groups = [Vec<PathBuf>; 6];
-    unsafe extern "C" fn collect_group(ctx: *mut c_void, kind: u32, ptr: *const u16, len: usize) {
+    snapshot_with(root, |path, _| path)
+}
+
+// FILETIME is measured from 1601 in 100 ns units. Split the conversion into
+// seconds and a remainder so dates far from 1970 do not overflow u64 nanos.
+fn scanned_time(ticks: u64) -> Option<SystemTime> {
+    if ticks == 0 || ticks > i64::MAX as u64 {
+        return None;
+    }
+    const UNIX: u64 = 116_444_736_000_000_000;
+    let dt = ticks.abs_diff(UNIX);
+    let elapsed = std::time::Duration::new(dt / 10_000_000, ((dt % 10_000_000) * 100) as u32);
+    if ticks >= UNIX {
+        SystemTime::UNIX_EPOCH.checked_add(elapsed)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(elapsed)
+    }
+}
+
+pub fn snapshot_items(root: &Path) -> Option<LibrarySnapshot<MediaItem>> {
+    snapshot_with(root, |path, ticks| MediaItem::with_modified(path, scanned_time(ticks)))
+}
+
+fn snapshot_with<T>(root: &Path, make: fn(PathBuf, u64) -> T) -> Option<LibrarySnapshot<T>> {
+    struct Groups<T> {
+        folders: [Vec<PathBuf>; 2],
+        media: [Vec<T>; 2],
+        playlists: Vec<PathBuf>,
+        make: fn(PathBuf, u64) -> T,
+    }
+    unsafe extern "C" fn collect_group<T>(
+        ctx: *mut c_void, kind: u32, ptr: *const u16, len: usize, ticks: u64,
+    ) {
+        if ctx.is_null() || ptr.is_null() || len == 0 || len > isize::MAX as usize / 2 {
+            return;
+        }
         // The synchronous visitor borrows this call's output only.
-        let groups = unsafe { &mut *ctx.cast::<Groups>() };
-        if let Some(paths) = groups.get_mut(kind as usize) {
-            let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
-            paths.push(OsString::from_wide(wide).into());
+        let groups = unsafe { &mut *ctx.cast::<Groups<T>>() };
+        let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let path = PathBuf::from(OsString::from_wide(wide));
+        match kind {
+            0 | 1 => groups.folders[kind as usize].push(path),
+            2 | 3 => groups.media[kind as usize - 2].push((groups.make)(path, ticks)),
+            5 => groups.playlists.push(path),
+            _ => {}
         }
     }
     let root = wide(root).ok()?;
-    let mut groups = Groups::default();
+    let mut groups = Groups {
+        folders: Default::default(),
+        media: Default::default(),
+        playlists: Vec::new(),
+        make,
+    };
     let (mut unavailable, mut truncated) = (0, false);
     let success = unsafe {
-        mp_library_snapshot(
+        mp_library_snapshot_v2(
             root.as_ptr(),
-            collect_group,
+            collect_group::<T>,
             (&raw mut groups).cast(),
             &mut unavailable,
             &mut truncated,
         )
     };
-    let [albums, folders, music, videos, _, playlists] = groups;
+    let [music, videos] = groups.media;
     success.then_some(LibrarySnapshot {
-        locations: [albums, folders],
+        locations: groups.folders,
         music,
         videos,
-        playlists,
+        playlists: groups.playlists,
         partial: truncated || unavailable != 0,
         unavailable,
         truncated,
@@ -309,6 +356,39 @@ mod tests {
         let path = PathBuf::from(dir).join(format!("{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn snapshot_preserves_the_sorted_path_timestamp_pair_without_reopening_files() {
+        use std::time::Duration;
+        let root = profile("snapshot-times");
+        let media = root.join("input");
+        fs::create_dir(&media).unwrap();
+        for (name, seconds) in [("Zulu.mp4", 100), ("Alpha.mp4", 20), ("Music.wav", 35)] {
+            let file = fs::File::create(media.join(name)).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds))
+                .unwrap();
+        }
+        assert!(set_folder(&root, false, true, &media));
+        assert!(set_folder(&root, true, true, &media));
+        let data = snapshot_items(&root).unwrap();
+        assert!(!data.partial);
+        assert_eq!(data.music.len(), 1);
+        assert_eq!(data.videos.len(), 2);
+        assert_eq!(data.videos[0].name, "Alpha");
+        assert_ne!(data.videos[0].modified, data.videos[1].modified);
+        for item in data.music.iter().chain(&data.videos) {
+            assert_eq!(item.modified, Some(fs::metadata(&item.path).unwrap().modified().unwrap()));
+        }
+        let plain = snapshot(&root).unwrap();
+        assert_eq!(plain.videos, [media.join("Alpha.mp4"), media.join("Zulu.mp4")]);
+        assert_eq!(plain.music, [media.join("Music.wav")]);
+        assert_eq!(scanned_time(0), None);
+        assert_eq!(scanned_time(u64::MAX), None);
+        assert_eq!(scanned_time(116_444_735_999_999_999),
+                   SystemTime::UNIX_EPOCH.checked_sub(Duration::from_nanos(100)));
+        assert_eq!(scanned_time(116_444_736_000_000_001),
+                   SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(100)));
     }
 
     #[test]

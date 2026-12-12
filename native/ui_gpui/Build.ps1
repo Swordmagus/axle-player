@@ -214,6 +214,17 @@ Assert-StagedInputs
 $null=Assert-ZedInputs $zed $revision $patch $copies
 $runtimeInputs=@(Get-InputRecords @(Get-ChildItem -LiteralPath $sourceRuntimes -File -Recurse -Force |
     Select-Object -ExpandProperty FullName) ([ordered]@{runtimes=$sourceRuntimes}))
+# Keep the verified GPUI inputs with the release so a later build can reuse
+# its private compiler scratch directory without invalidating this receipt.
+foreach ($record in $inputHashes) {
+    if ($record.relativePath -like 'zed/*') {
+        $snapshot=[IO.Path]::GetFullPath((Join-Path "$OutputRoot/inputs" $record.relativePath))
+        New-Item -ItemType Directory -Force -Path (Split-Path $snapshot) | Out-Null
+        Copy-Item -LiteralPath $record.Path -Destination $snapshot
+        if ((Get-FileHash -LiteralPath $snapshot).Hash -ne $record.Hash) {throw 'GPUI snapshot mismatch'}
+        $record.Path=$snapshot
+    }
+}
 $materials=[ordered]@{
     clang=(& $clang --version | Select-Object -First 1); rustc=(rustc --version); cargo=(cargo --version)
     target='x86_64-pc-windows-gnullvm'; bridgeFlags=$flags; bridgeLink=$output; cargoArguments=$args

@@ -1422,6 +1422,7 @@ name = "media-player-gpui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-channel",
  "gpui",
  "gpui_windows",
  "image",

@@ -96,7 +96,7 @@ impl SourceEvidence {
     /// Only confirmed encryption of the container or relevant stream blocks
     /// automatic dispatch. Bare URLs and missing fields have no such meaning.
     pub fn automatic_block_reason(&self) -> Option<&'static str> {
-        (self.status == ProbeStatus::Observed && self.encrypted).then_some(
+        ((self.status == ProbeStatus::Observed || self.qualified_video()) && self.encrypted).then_some(
             "Encryption is signalled. This package has no authorized protected-media provider.",
         )
     }
@@ -106,7 +106,10 @@ impl SourceEvidence {
             return note.into();
         }
         let mut notes = Vec::new();
-        if self.status == ProbeStatus::Observed && self.selected_video.is_some() {
+        if self.qualified_video() {
+            if self.status == ProbeStatus::Limited {
+                notes.push("The HDR header is available. Stream inspection was limited.");
+            }
             let base = self.hdr10_base();
             let hlg = self.hlg || (self.dolby_vision && self.declares_base("HLG"));
             let sdr_base = self.dolby_vision && self.declares_base("SDR");

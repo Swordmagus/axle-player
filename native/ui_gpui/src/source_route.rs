@@ -3,6 +3,7 @@ use gpui::Task;
 use routing::{OutputEvidence, ProbeStatus, SourceEvidence};
 use std::{
     collections::VecDeque,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     os::windows::{
         fs::{MetadataExt as _, OpenOptionsExt as _},
         io::AsRawHandle as _,
@@ -57,6 +58,15 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(path: &Path) -> Option<Self> {
+        let file = fs::OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(7)
+            .open(path)
+            .ok()?;
+        Self::from_file(&file)
+    }
+
+    fn from_file(file: &fs::File) -> Option<Self> {
         // File ID protects against a replacement with copied timestamps.
         // ChangeTime catches same-length edits with restored LastWriteTime.
         #[repr(C)]
@@ -77,11 +87,6 @@ impl FileStamp {
                 bytes: u32,
             ) -> i32;
         }
-        let file = fs::OpenOptions::new()
-            .access_mode(0x80)
-            .share_mode(7)
-            .open(path)
-            .ok()?;
         let m = file.metadata().ok()?;
         let mut id = FileId {
             volume: 0,
@@ -119,33 +124,88 @@ impl FileStamp {
 }
 
 #[derive(Default)]
-struct ProbeCache(VecDeque<(PathBuf, FileStamp, SourceEvidence)>);
+struct ProbeCache(VecDeque<(FileStamp, SourceEvidence)>);
 
 impl ProbeCache {
-    fn read(&mut self, runtime: &Path, path: &Path) -> (SourceEvidence, &'static str) {
-        let stamp = FileStamp::read(path);
+    fn read(&mut self, runtime: &Path, path: &Path, cancelled: &AtomicBool) -> (SourceEvidence, &'static str) {
+        fn unavailable() -> SourceEvidence {
+            SourceEvidence { status: ProbeStatus::Unavailable, ..Default::default() }
+        }
+        // Do not trigger cloud-file hydration or contact a mapped network drive
+        // to service a speculative local read.
+        const SKIP: u32 = 0x1000 | 0x40000 | 0x400000;
+        if cancelled.load(Ordering::Acquire) || !local_drive(path)
+            || !fs::metadata(path).is_ok_and(|m| m.is_file() && m.file_attributes() & SKIP == 0)
+        {
+            return (unavailable(), "not-readable-local");
+        }
+        let Ok(mut file) = fs::File::open(path) else {
+            return (unavailable(), "unavailable-file");
+        };
+        let stamp = FileStamp::from_file(&file);
         if let Some(index) = self
             .0
             .iter()
-            .position(|(p, s, _)| p == path && Some(s) == stamp.as_ref())
+            .position(|(s, _)| Some(s) == stamp.as_ref())
             && let Some(entry) = self.0.remove(index)
         {
-            let answer = entry.2.clone();
+            let answer = entry.1.clone();
             self.0.push_back(entry);
             return (answer, "file-cache");
         }
-        let answer = routing::probe_local(runtime, path);
-        if answer.status == ProbeStatus::Observed
-            && let Some(stamp) = stamp
-            && Some(&stamp) == FileStamp::read(path).as_ref()
-        {
-            self.0.retain(|(p, _, _)| p != path);
+        if cancelled.load(Ordering::Acquire) {
+            return (unavailable(), "cancelled");
+        }
+        let answer = routing::probe_open_local(runtime, path, &mut file);
+        if let Some(stamp) = stamp {
+            if cancelled.load(Ordering::Acquire)
+                || Some(&stamp) != FileStamp::from_file(&file).as_ref()
+                || Some(&stamp) != FileStamp::read(path).as_ref()
+            {
+                return (unavailable(), "source-changed");
+            }
+            if answer.status != ProbeStatus::Observed && !answer.qualified_video() {
+                return (answer, "worker");
+            }
             if self.0.len() == CACHE_SIZE {
                 self.0.pop_front();
             }
-            self.0.push_back((path.to_owned(), stamp, answer.clone()));
+            self.0.push_back((stamp, answer.clone()));
         }
         (answer, "worker")
+    }
+}
+
+fn local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Ok(path) = std::path::absolute(path) else { return false };
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return false };
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
+}
+
+// Never cancel a thread from the GPUI executor. Its next operation might be
+// unrelated. This handle owns only one metadata read and no other work.
+struct Reader {
+    id: u64,
+    started: Instant,
+    thread: std::thread::JoinHandle<()>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Reader {
+    fn cancel(&self) {
+        unsafe extern "system" {
+            fn CancelSynchronousIo(thread: *mut std::ffi::c_void) -> i32;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        // Best effort. A device can delay cancellation. Keep the slot claimed
+        // until completion and let the UI's independent deadline decide.
+        unsafe { CancelSynchronousIo(self.thread.as_raw_handle()); }
     }
 }
 
@@ -160,7 +220,7 @@ pub(super) struct RouteWork {
     timer: Option<Task<()>>,
     cache: ProbeCache,
     cache_revision: u64,
-    reader: Option<(u64, Instant)>,
+    reader: Option<Reader>,
     preparing_mpc: bool,
     prepared_mpc: Option<PathBuf>,
     current: Option<Accepted>,
@@ -170,6 +230,9 @@ impl RouteWork {
     pub(super) fn invalidate_files(&mut self) {
         self.cache_revision = self.cache_revision.wrapping_add(1);
         self.cache.0.clear();
+        if let Some(reader) = &self.reader {
+            reader.cancel();
+        }
     }
 
     pub(super) fn reason(&self) -> Option<&'static str> {
@@ -181,6 +244,9 @@ impl RouteWork {
     }
 
     pub(super) fn cancel(&mut self) {
+        if let Some(reader) = &self.reader {
+            reader.cancel();
+        }
         self.pending.take();
         self.timer = None;
     }
@@ -208,6 +274,7 @@ impl RouteWork {
                 "source-pq" => "the source declares PQ transfer",
                 "source-hlg" => "the source declares HLG transfer",
                 "source-dolby-vision" => "the source declares Dolby Vision",
+                "source-dolby-vision-sdr-base" => "Dolby Vision with an SDR-compatible base",
                 "source-dolby-vision-no-declared-fallback" => {
                     "Dolby Vision without a declared compatible base"
                 }
@@ -383,41 +450,50 @@ impl MediaApp {
         let path = request.path.clone();
         let queued = request.started.elapsed();
         if !self.route_work.pending.claim_worker(id) {
-            if let Some((owner, started)) = self.route_work.reader
+            if let Some(reader) = &self.route_work.reader
                 && self.options.trace.is_some()
             {
                 self.options.record(&format!(
-                    "probe queued id={id} reader={owner} age_us={}",
-                    started.elapsed().as_micros()
+                    "probe queued id={id} reader={} age_us={}",
+                    reader.id, reader.started.elapsed().as_micros()
                 ));
             }
             return;
         }
         let runtime = self.options.runtime.clone();
         let revision = self.route_work.cache_revision;
-        self.route_work.reader = Some((id, Instant::now()));
+        let started = Instant::now();
         let mut cache = std::mem::take(&mut self.route_work.cache);
-        let work = cx.background_executor().spawn(async move {
-            let (evidence, via) = cache.read(&runtime, &path);
-            (cache, evidence, via)
-        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stopping = cancelled.clone();
+        let (send, work) = futures_channel::oneshot::channel();
+        let Ok(thread) = std::thread::Builder::new().name("Media metadata".into()).spawn(move || {
+            let (evidence, via) = cache.read(&runtime, &path, &stopping);
+            let _ = send.send((cache, evidence, via));
+        }) else {
+            self.route_work.pending.release_worker(id);
+            self.finish_route(id, SourceEvidence::default(), "reader-unavailable", cx);
+            return;
+        };
+        self.route_work.reader = Some(Reader { id, started, thread, cancelled });
         cx.spawn(async move |entity, cx| {
-            let (cache, evidence, via) = work.await;
+            let (cache, evidence, via) = work.await.unwrap_or_else(|_| {
+                (ProbeCache::default(), SourceEvidence::default(), "reader-failed")
+            });
             let _ = entity.update(cx, |view, cx| {
-                if let Some((_, started)) = view.route_work.reader.take()
-                    && view.options.trace.is_some()
-                {
+                view.route_work.reader.take();
+                if view.options.trace.is_some() {
                     view.options.record(&format!(
                         "probe finished id={id} queued_us={} work_us={}",
                         queued.as_micros(),
                         started.elapsed().as_micros()
                     ));
                 }
+                view.route_work.pending.release_worker(id);
                 if view.route_work.cache_revision == revision {
                     view.route_work.cache = cache;
+                    view.finish_route(id, evidence, via, cx);
                 }
-                view.route_work.pending.release_worker(id);
-                view.finish_route(id, evidence, via, cx);
                 view.start_pending_probe(cx);
             });
         })
@@ -506,8 +582,11 @@ impl MediaApp {
             evidence = SourceEvidence::timed_out(elapsed.as_micros() as u64);
             via = "deadline";
         }
+        if via == "deadline" && let Some(reader) = &self.route_work.reader {
+            reader.cancel();
+        }
         if via == "deadline" && self.options.trace.is_some() {
-            let waiting = self.route_work.reader.is_some_and(|(owner, _)| owner != id);
+            let waiting = self.route_work.reader.as_ref().is_some_and(|reader| reader.id != id);
             self.options.record(&format!(
                 "probe deadline id={id} waiting_for_reader={waiting}"
             ));
@@ -548,8 +627,9 @@ impl MediaApp {
             return;
         };
         if self.options.trace.is_some() {
-            self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine={} reason={} {} {} presentation={}",
-                elapsed.as_micros(), route.engine.id(), route.reason, evidence.trace(), output.trace(), evidence.presentation(route.engine, output)));
+            let candidates = route.order().map(|e| e.id()).collect::<Vec<_>>().join(",");
+            self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine={} reason={} {} {} candidates={candidates} audio_endpoint=unverified presentation={}",
+                request.started.elapsed().as_micros(), route.engine.id(), route.reason, evidence.trace(), output.trace(), evidence.presentation(route.engine, output)));
         }
         match request.change {
             Change::Open(queue) => {
@@ -614,6 +694,30 @@ impl MediaApp {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn hard_link_hits_byte_identity_but_replacement_misses() {
+        let root = PathBuf::from(std::env::var_os("MEDIA_PLAYER_TEST_ROOT").unwrap());
+        let original = root.join("route-original.mkv");
+        let alias = root.join("route-alias.mkv");
+        fs::write(&original, b"source-a").unwrap();
+        fs::hard_link(&original, &alias).unwrap();
+        let first = FileStamp::read(&original).unwrap();
+        let mut cache = ProbeCache::default();
+        cache.0.push_back((first, SourceEvidence {
+            status: ProbeStatus::Observed, codec: "sample".into(), ..Default::default()
+        }));
+        let cancelled = AtomicBool::new(false);
+        let (evidence, via) = cache.read(&root, &alias, &cancelled);
+        assert_eq!((via, evidence.codec.as_str()), ("file-cache", "sample"));
+        assert_eq!(cache.0.len(), 1);
+        let other = root.join("route-other.mkv");
+        fs::write(&other, b"source-b").unwrap();
+        fs::rename(&other, &alias).unwrap();
+        assert!(cache.0[0].0 != FileStamp::read(&alias).unwrap());
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(cache.read(&root, &alias, &cancelled).0.status, ProbeStatus::Unavailable);
+    }
 
     #[test]
     fn replacement_with_same_name_length_and_timestamp_invalidates_cached_probe() {

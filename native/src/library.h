@@ -15,6 +15,7 @@
 #include <tuple>
 #include <atomic>
 #include <cstring>
+#include <cstdint>
 
 namespace media {
 inline std::wstring lower(std::wstring value) { for (auto& c : value) c = (wchar_t)towlower(c); return value; }
@@ -32,6 +33,8 @@ struct ScanLimits {
 };
 struct ScanResult {
     std::vector<std::wstring> files;
+    // Raw Windows FILETIME ticks in exactly the same order as files.
+    std::vector<std::uint64_t> modified;
     size_t visited = 0, errorCount = 0;
     bool truncated = false, cancelled = false;
 };
@@ -184,12 +187,17 @@ public:
         struct PendingFile {
             HANDLE handle{INVALID_HANDLE_VALUE};
             bool published{};
+            bool discardOnClose{};
+            bool setDiscardOnClose(bool discard) {
+                FILE_DISPOSITION_INFO info{};
+                info.DeleteFile=discard;
+                if(!SetFileInformationByHandle(handle,FileDispositionInfo,&info,sizeof(info))) return false;
+                discardOnClose=discard;
+                return true;
+            }
             ~PendingFile(){
                 if(handle==INVALID_HANDLE_VALUE) return;
-                if(!published){
-                    FILE_DISPOSITION_INFO remove{TRUE};
-                    SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove));
-                }
+                if(!published && !discardOnClose) setDiscardOnClose(true);
                 CloseHandle(handle);
             }
         } file;
@@ -202,7 +210,10 @@ public:
             if(file.handle!=INVALID_HANDLE_VALUE) break;
             if(GetLastError()!=ERROR_FILE_EXISTS) return false;
         }
-        if(file.handle==INVALID_HANDLE_VALUE) return false;
+        // A killed writer never runs the destructor. Arm kernel cleanup on
+        // this exact CREATE_NEW file before writing any private data. Never
+        // sweep other writers' files based on a name, PID or age.
+        if(file.handle==INVALID_HANDLE_VALUE || !file.setDiscardOnClose(true)) return false;
         size_t offset=0;
         while(offset<bytes.size()) {
             const auto count=static_cast<DWORD>(std::min<size_t>(bytes.size()-offset,1u<<20));
@@ -215,6 +226,10 @@ public:
         // delete sharing. POSIX replacement permits the second publication.
         constexpr auto renameInfoEx=static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
         rename->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        // Windows requires a non-delete-pending source for the rename.
+        // Keep cancellation immediately adjacent to publication. A normal
+        // rename failure re-arms cleanup in the destructor.
+        if(!file.setDiscardOnClose(false)) return false;
         file.published=SetFileInformationByHandle(file.handle,renameInfoEx,rename,static_cast<DWORD>(length))!=FALSE;
         if(!file.published){
             const DWORD error=GetLastError();
@@ -296,7 +311,7 @@ public:
         size_t folderRecords = 0;
         bool stop = false;
         std::set<std::wstring> seenFolders, seenFiles;
-        using Entry = std::tuple<std::wstring, std::wstring, std::wstring>;
+        using Entry = std::tuple<std::wstring, std::wstring, std::wstring, std::uint64_t>;
         std::vector<Entry> selected; // cached name/key/path; no lowercase work in sort
         for (const auto* paths : {&folders, &typed}) {
             for (const auto& dir : *paths) {
@@ -319,7 +334,9 @@ public:
                     std::error_code entryError;
                     // Existing music roots represent albums. Video roots include
                     // nested folders. Both obey identical quotas and skip junctions.
-                    const auto attr = GetFileAttributesW(extendedFilePath(it->path()).c_str());
+                    WIN32_FILE_ATTRIBUTE_DATA info{};
+                    const auto attr = GetFileAttributesExW(extendedFilePath(it->path()).c_str(),
+                        GetFileExInfoStandard, &info) ? info.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
                     if (audio || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
                         it.disable_recursion_pending();
                     if (attr == INVALID_FILE_ATTRIBUTES) ++result.errorCount;
@@ -330,7 +347,9 @@ public:
                         auto path = it->path().lexically_normal();
                         auto key = lower(path.wstring());
                         if (seenFiles.insert(key).second) {
-                            selected.emplace_back(lower(path.filename().wstring()), std::move(key), path.wstring());
+                            const auto& time = info.ftLastWriteTime;
+                            const auto modified = (std::uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+                            selected.emplace_back(lower(path.filename().wstring()), std::move(key), path.wstring(), modified);
                             if (selected.size() >= limits.maxFiles) { result.truncated = true; stop = true; break; }
                         }
                     }
@@ -346,7 +365,11 @@ public:
         }
         std::sort(selected.begin(), selected.end());
         result.files.reserve(selected.size());
-        for (auto& entry : selected) result.files.push_back(std::move(std::get<2>(entry)));
+        result.modified.reserve(selected.size());
+        for (auto& entry : selected) {
+            result.files.push_back(std::move(std::get<2>(entry)));
+            result.modified.push_back(std::get<3>(entry));
+        }
         return result;
     }
     std::vector<std::wstring> scan(bool audio) const {

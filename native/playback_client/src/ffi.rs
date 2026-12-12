@@ -62,6 +62,11 @@ unsafe extern "C" {
         value: f64,
         path: *const u16,
     ) -> bool;
+    pub(crate) fn mp_active_formats(
+        player: *mut c_void,
+        generation: u64,
+        out: *mut crate::session::RawFormats,
+    ) -> bool;
     pub(crate) fn mp_tracks(
         player: *mut c_void,
         audio: bool,
@@ -154,6 +159,12 @@ unsafe extern "C" {
         path: *const u16,
         out: *mut crate::source_evidence::SourceProbe,
     );
+    pub(crate) fn mp_probe_open_source(
+        runtime: *const u16,
+        path: *const u16,
+        file: *mut c_void,
+        out: *mut crate::source_evidence::SourceProbe,
+    );
     pub(crate) fn mp_library_list(
         root: *const u16,
         source: Source,
@@ -174,9 +185,9 @@ unsafe extern "C" {
         count: usize,
         remembered: *mut bool,
     ) -> bool;
-    pub(crate) fn mp_library_snapshot(
+    pub(crate) fn mp_library_snapshot_v2(
         root: *const u16,
-        visit: unsafe extern "C" fn(*mut c_void, u32, *const u16, usize),
+        visit: unsafe extern "C" fn(*mut c_void, u32, *const u16, usize, u64),
         output: *mut c_void,
         unavailable: *mut usize,
         truncated: *mut bool,

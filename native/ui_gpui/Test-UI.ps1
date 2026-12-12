@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$LibraryRoots,
+    [ValidateSet('Fullscreen','Dismiss','Timeout')][string]$Overlay,
     [switch]$LibraryQueueFailure,
     [ValidateSet('Stationary','Moved','Refocus','Physical')][string]$LibraryInput='Stationary',
     [switch]$LibraryMenus,
@@ -18,6 +20,7 @@ param(
     [switch]$ReturnFromApp,
     [switch]$ScrubDrag,
     [switch]$PausedAway,
+    [switch]$DragTitle,
     [switch]$FilmScrub,
     [switch]$BugReports,
     [string]$ReturnGate,
@@ -41,6 +44,11 @@ param(
     [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
+if($LibraryRoots){
+    if($LibraryCheckbox -or $LibraryMenus -or $LibraryQueueFailure){throw 'Choose one private library workflow.'}
+    $Library=$true
+}
+if ($DragTitle -and !$PausedAway) {throw '-DragTitle requires -PausedAway'}
 if($LibraryQueueFailure){
     if($LibraryCheckbox -or $LibraryMenus){throw '-LibraryQueueFailure requires its own private library workflow.'}
     $Library=$true
@@ -67,7 +75,7 @@ if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifyin
 if($LibraryInput -ne 'Stationary' -and (!$Library -or $LibraryCheckbox -or $LibraryMenus)){
     throw '-LibraryInput applies only to -Library.'
 }
-if(@($CaptionMenus,$ReturnFromApp,$ScrubDrag,$PausedAway,$FilmScrub,$BugReports,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
+if(@($Overlay,$CaptionMenus,$ReturnFromApp,$ScrubDrag,$PausedAway,$FilmScrub,$BugReports,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
 if(($ReturnFromApp -or $ScrubDrag -or $PausedAway -or $FilmScrub) -and !$DialogSampler){throw 'The playback interaction checks require the HDR window sampler.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @'
@@ -1964,6 +1972,8 @@ $results=@(foreach($backend in $Engine) {
             $null=Wait-For {Test-Path -LiteralPath "$folder/wgc-frames/frames.csv"} 'capture initialization'
         }
         if($ReturnFromApp -or $ScrubDrag -or $PausedAway -or $FilmScrub){. "$PSScriptRoot/Test-PlaybackInteraction.ps1"}
+        elseif($Overlay){. "$PSScriptRoot/tests/OverlayChecks.ps1"}
+        elseif($LibraryRoots){. "$PSScriptRoot/tests/LibraryRoots.ps1"}
         elseif($BugReports){. "$PSScriptRoot/tests/BugReports.ps1"}
         elseif($CaptionMenus){. "$PSScriptRoot/Test-CaptionMenus.ps1"}
         elseif($MenuContrast){& (Join-Path $PSScriptRoot 'Test-MenuContrast.ps1')}
@@ -2261,6 +2271,11 @@ $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha2
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;
     frameToolSha256=$(if($FrameTool){(Get-FileHash -LiteralPath $FrameTool).Hash});
     fixtureSha256=if(!$PausedAway -and !$FilmScrub){(Get-FileHash -LiteralPath $Fixture).Hash};results=$results}
+if($Overlay){
+    $report.overlay=$Overlay
+    $report.overlayDriverSha256=(Get-FileHash "$PSScriptRoot/tests/OverlayChecks.ps1").Hash
+}
+if($LibraryRoots){$report.libraryRootsDriverSha256=(Get-FileHash "$PSScriptRoot/tests/LibraryRoots.ps1").Hash}
 if($PausedAway -or $FilmScrub){
     $media=Get-Item -LiteralPath $Fixture
     $report.mediaFile=@{name=$media.Name;bytes=$media.Length;modifiedUtc=$media.LastWriteTimeUtc.ToString('o')}

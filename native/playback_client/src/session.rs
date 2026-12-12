@@ -53,7 +53,60 @@ pub struct Player {
     _ui_thread: PhantomData<Rc<()>>,
 }
 
+#[repr(C)]
+pub(crate) struct RawFormats {
+    decoder: [u8; 40],
+    codec: [u8; 32],
+    selected_audio: i32,
+    decoded_channels: i32,
+    output_channels: i32,
+    sample_rate: i32,
+    stereo_fold: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<RawFormats>() == 92);
+
+/// Selected IDs are backend-local. Unknown or unavailable formats remain absent.
+#[derive(Debug)]
+pub struct ActiveFormats {
+    pub selected_audio: Option<i32>,
+    pub decoder: Option<String>,
+    pub codec: Option<String>,
+    pub decoded_channels: Option<u32>,
+    pub output_channels: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub stereo_fold: Option<bool>,
+}
+
 impl Player {
+    /// Opt-in diagnostics for the current generation. No track labels or file names.
+    pub fn active_formats(&self, generation: u64) -> Option<ActiveFormats> {
+        let mut raw = std::mem::MaybeUninit::<RawFormats>::uninit();
+        if !unsafe { mp_active_formats(self.handle.as_ptr(), generation, raw.as_mut_ptr()) } {
+            return None;
+        }
+        // The bridge initializes the entire structure on success.
+        let raw = unsafe { raw.assume_init() };
+        let name = |data: &[u8]| {
+            let end = data.iter().position(|&v| v == 0)?;
+            (end > 0).then(|| String::from_utf8_lossy(&data[..end]).into_owned())
+        };
+        let count = |v: i32| (v > 0).then_some(v as u32);
+        Some(ActiveFormats {
+            selected_audio: (raw.selected_audio != i32::MIN).then_some(raw.selected_audio),
+            decoder: name(&raw.decoder),
+            codec: name(&raw.codec),
+            decoded_channels: count(raw.decoded_channels),
+            output_channels: count(raw.output_channels),
+            sample_rate: count(raw.sample_rate),
+            stereo_fold: match raw.stereo_fold {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+        })
+    }
+
     pub fn new(window: usize, runtime: &Path, worker: &Path) -> Result<Self, &'static str> {
         if !runtime.join("runtimes").is_dir() {
             return Err("The playback runtimes are missing");

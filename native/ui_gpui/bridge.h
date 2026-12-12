@@ -4,6 +4,11 @@
 #include <cstdint>
 
 struct Playback;
+struct PlaybackFormats {
+    char decoder[40], codec[32];
+    int selectedAudio, decodedChannels, outputChannels, sampleRate, stereoFold;
+};
+static_assert(sizeof(PlaybackFormats) == 92);
 struct NativeDiagnosticRecord {
     std::uint64_t generation, sequence, missed, ageMs;
     std::uint32_t engine, cause, severity, file, line, domain, code;
@@ -96,6 +101,7 @@ __declspec(dllexport) bool mp_scrub(Playback*, std::uint64_t generation, double 
 __declspec(dllexport) bool mp_refine_scrub(Playback*, std::uint64_t generation, double seconds) noexcept;
 __declspec(dllexport) bool mp_seek_pending(Playback*, std::uint64_t generation) noexcept;
 __declspec(dllexport) bool mp_session_action(Playback*, std::uint64_t generation, PlaybackAction, double, const wchar_t*) noexcept;
+__declspec(dllexport) bool mp_active_formats(Playback*, std::uint64_t, PlaybackFormats*) noexcept;
 __declspec(dllexport) void mp_tracks(Playback*, bool audio, TrackVisitor, void*) noexcept;
 __declspec(dllexport) bool mp_subtitle_update(Playback*, std::uint64_t* serial, wchar_t*, std::size_t, std::size_t*) noexcept;
 __declspec(dllexport) std::size_t mp_subtitle(Playback*, wchar_t* text, std::size_t capacity) noexcept;
@@ -123,11 +129,16 @@ __declspec(dllexport) void mp_layout(bool videoSurface, bool videoTrack, bool fu
                                     bool maximized, double width, double height, TransportLayout*) noexcept;
 using LibraryVisitor = void (*)(void*, std::uint32_t, const wchar_t*, std::size_t);
 __declspec(dllexport) bool mp_library_snapshot(const wchar_t*, LibraryVisitor, void*, std::size_t*, bool*) noexcept;
+// The final argument is the source file's last-write FILETIME in 100 ns ticks.
+// Folders and playlist paths carry zero as they have no thumbnail revision.
+using LibraryVisitorV2 = void (*)(void*, std::uint32_t, const wchar_t*, std::size_t, std::uint64_t);
+__declspec(dllexport) bool mp_library_snapshot_v2(const wchar_t*, LibraryVisitorV2, void*, std::size_t*, bool*) noexcept;
 __declspec(dllexport) bool mp_commit_playback(const wchar_t*, const wchar_t*, bool, const wchar_t* const*,
                                               std::size_t, bool*) noexcept;
 __declspec(dllexport) bool mp_library_list(const wchar_t*, LibraryList, HistoryVisitor, void*) noexcept;
 __declspec(dllexport) std::uint64_t mp_file_duration(const wchar_t*, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_probe_source(const wchar_t*, const wchar_t*, SourceProbe*) noexcept;
+__declspec(dllexport) void mp_probe_open_source(const wchar_t*, const wchar_t*, void*, SourceProbe*) noexcept;
 __declspec(dllexport) bool mp_library_folder(const wchar_t*, bool, bool, const wchar_t*) noexcept;
 __declspec(dllexport) bool mp_write_queue(const wchar_t*, const wchar_t* const*, std::size_t) noexcept;
 __declspec(dllexport) int mp_remember_recent(const wchar_t*, int) noexcept;

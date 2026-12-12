@@ -1,4 +1,5 @@
 #include "isolated_vlc_backend.h"
+#include "audio_reference.h"
 #include "backend_debug.h"
 #include "backend_runtime.h"
 #include "vlc_composition_contract.h"
@@ -949,7 +950,7 @@ public:
     bool scrub(double seconds,bool final) override { return submitScrub(seconds,final); }
     CommandAdmission submitVolume(int value) override {
         std::lock_guard lock(mutex_);
-        value=std::clamp(value,0,200);
+        value=audio_reference::percent(value);
         if(!opened_) {state_.volume=desiredVolume_=value;return {Admission::applied};}
         wire::Writer out;out.i32(value);
         const auto result=admission(submitLocked(wire::Op::volume,out.take(),false));

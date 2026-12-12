@@ -340,7 +340,7 @@ pub(super) fn chrome_fill(view: &MediaApp, fullscreen: bool) -> gpui::Rgba {
 fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Stateful<Div> {
     let playback = view.now_playing;
     let expanded = view.expanded_menu_bar(window);
-    let opacity = view.chrome.opacity;
+    let opacity = if playback && window.is_fullscreen() { view.overlay.title } else { view.chrome.opacity };
     let back = if playback {
         Command::TogglePlaying
     } else {
@@ -394,7 +394,7 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 } else { player_mark(18.0).into_any_element() })
                 .child(div().when(playback, |name| name.relative().top(px(1.0))).child("Media Player")),
         )
-        .when(playback && !window.is_fullscreen(), |bar| {
+        .when(playback, |bar| {
             let palette = view.palette();
             let divider = if palette.high_contrast {
                 rgb(palette.text)
@@ -414,6 +414,10 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 .flex_1()
                 .window_control_area(WindowControlArea::Drag),
         )
+        .when(window.is_fullscreen(), |bar| {
+            bar.child(ui_button("leave-fullscreen-top", "Restore window", Command::Fullscreen, true, cx)
+                .w(px(46.0)).child(glyph("\u{e73f}", 12.0)))
+        })
         .when(!window.is_fullscreen(), |bar| {
             bar.child(caption_button(
                 "Minimize",
@@ -2379,7 +2383,7 @@ fn menu_popups(
     }
     let title_menu = anchor.in_titlebar() || anchor == Menu::TitleOverflow;
     let expanded = view.expanded_menu_bar(window);
-    let bottom_anchor = title_menu && (window.is_fullscreen() || view.mini_player(false));
+    let bottom_anchor = title_menu && view.mini_player(window.is_fullscreen());
     let prefers_below = (title_menu && !bottom_anchor)
         || matches!(
             anchor,
@@ -2399,7 +2403,7 @@ fn menu_popups(
     };
     // Alt accelerators can open an individual title menu with the bar collapsed.
     let trigger = if title_menu && !expanded {
-        let visible_anchor = if window.is_fullscreen() { Menu::Overflow } else { Menu::TitleOverflow };
+        let visible_anchor = Menu::TitleOverflow;
         menu_anchor_bounds(view, visible_anchor, window)
     } else {
         menu_anchor_bounds(view, anchor, window)
@@ -3611,7 +3615,11 @@ pub(crate) fn player(
             },
         )
         .when(
-            layout.shows(TransportLayout::TITLE) && view.chrome.opacity > 0.0,
+            if view.now_playing && window.is_fullscreen() {
+                view.overlay.title > 0.0
+            } else {
+                layout.shows(TransportLayout::TITLE) && view.chrome.opacity > 0.0
+            },
             |root| root.child(titlebar(view, window, cx)),
         )
         .when(menu_bar::showing_key_tips(view, window), |root| root.child(menu_bar::key_tips(view)))
@@ -3646,17 +3654,29 @@ pub(crate) fn player(
             |root| root.child(transport(view, layout, width, window, cx)),
         )
         .when_some(view.error.clone(), |root, error| {
+            let palette = view.palette();
+            let (fill, text) = if palette.high_contrast {
+                (palette.surface, palette.text)
+            } else if palette.light {
+                (0xfde7e9, 0x6e1c20)
+            } else {
+                (0x402422, 0xffe8e7)
+            };
             root.child(
                 div()
                     .id("session-error").role(Role::Alert).aria_label(error.clone())
+                    .block_mouse_except_scroll().flex().items_center().gap(px(8.0))
                     .absolute()
-                    .top(px(if view.expanded_menu_bar(window) { TITLE_HEIGHT + 8.0 } else { 52.0 }))
+                    .top(px(TITLE_HEIGHT + 8.0))
                     .left(px(16.0))
                     .right(px(16.0))
-                    .p(px(12.0))
-                    .bg(rgb(0x402422))
+                    .pl(px(12.0)).pr(px(4.0)).py(px(4.0))
+                    .bg(rgb(fill)).text_color(rgb(text))
+                    .when(palette.high_contrast, |panel| panel.border_1().border_color(rgb(text)))
                     .rounded(px(5.0))
-                    .child(error),
+                    .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(error))
+                    .child(ui_button("dismiss-error", "Dismiss error", Command::DismissError, true, cx)
+                        .flex_none().w(px(32.0)).text_color(rgb(text)).child(glyph("\u{e8bb}",12.0))),
             )
         })
         .when(view.menu.is_some(), |root| {

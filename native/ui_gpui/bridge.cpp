@@ -17,6 +17,7 @@
 #include "transport_visibility.h"
 #include "vlc_composition_contract.h"
 #include <commctrl.h>
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <dcomp.h>
@@ -523,6 +524,30 @@ bool mp_session_action(Playback* player, std::uint64_t generation, PlaybackActio
     return mp_action(player, action, value, path);
 }
 
+bool mp_active_formats(Playback* player, std::uint64_t generation, PlaybackFormats* out) noexcept {
+    if (!player || !out || player->closing || player->controller.retiring() ||
+        generation != player->controller.generation() || !player->controller.backend() ||
+        (player->state.status != media::Status::playing &&
+         player->state.status != media::Status::paused)) return false;
+    try {
+        auto* backend = player->controller.backend();
+        const auto current = media::directShowActiveFormats(*backend);
+        *out = {};
+        static_assert(sizeof(current.decoder) == sizeof(out->decoder) && sizeof(current.codec) == sizeof(out->codec));
+        std::copy_n(current.decoder, sizeof(out->decoder), out->decoder);
+        std::copy_n(current.codec, sizeof(out->codec), out->codec);
+        out->decodedChannels = current.decodedChannels;
+        out->outputChannels = current.outputChannels;
+        out->sampleRate = current.sampleRate;
+        out->stereoFold = current.stereoFold;
+        out->selectedAudio = (std::numeric_limits<int>::min)();
+        for (const auto& track : backend->audioTracks()) {
+            if (track.selected) { out->selectedAudio = track.id; break; }
+        }
+        return true;
+    } catch (...) { return false; }
+}
+
 void mp_tracks(Playback* player, bool audio, TrackVisitor visit, void* output) noexcept {
     if (!player || !visit || !player->controller.backend() || player->controller.retiring()) return;
     try {
@@ -705,9 +730,9 @@ bool mp_recent_media(const wchar_t* root, const wchar_t* opened, HistoryVisitor 
     } catch (...) { return false; }
 }
 
-bool mp_library_snapshot(const wchar_t* root, LibraryVisitor visit, void* output,
-                         std::size_t* unavailable, bool* truncated) noexcept {
-    if (!root || !*root || !visit || !unavailable || !truncated) return false;
+static bool readLibrarySnapshot(const wchar_t* root, LibraryVisitor visit, LibraryVisitorV2 visitV2,
+                                void* output, std::size_t* unavailable, bool* truncated) noexcept {
+    if (!root || !*root || (!visit && !visitV2) || !unavailable || !truncated) return false;
     try {
         const media::Store store(root);
         if (!store.complete()) return false;
@@ -716,17 +741,31 @@ bool mp_library_snapshot(const wchar_t* root, LibraryVisitor visit, void* output
         auto playlists = media::playlist_creation::listOwnedPlaylists(root);
         *unavailable = music.errorCount + videos.errorCount + !playlists.ok;
         *truncated = music.truncated || videos.truncated;
-        auto send = [&](LibraryList kind, const auto& paths) {
-            for (const auto& path : paths)
-                visit(output, static_cast<std::uint32_t>(kind), path.data(), path.size());
+        auto send = [&](LibraryList kind, const auto& paths, const std::uint64_t* times = nullptr) {
+            for (const auto& path : paths) {
+                if (visitV2)
+                    visitV2(output, static_cast<std::uint32_t>(kind), path.data(), path.size(), times ? *times++ : 0);
+                else
+                    visit(output, static_cast<std::uint32_t>(kind), path.data(), path.size());
+            }
         };
         send(LibraryList::musicFolders, store.foldersFor(true));
         send(LibraryList::videoFolders, store.foldersFor(false));
-        send(LibraryList::music, music.files);
-        send(LibraryList::video, videos.files);
+        send(LibraryList::music, music.files, music.modified.data());
+        send(LibraryList::video, videos.files, videos.modified.data());
         if (playlists.ok) send(LibraryList::playlists, playlists.paths);
         return true;
     } catch (...) { return false; }
+}
+
+bool mp_library_snapshot(const wchar_t* root, LibraryVisitor visit, void* output,
+                         std::size_t* unavailable, bool* truncated) noexcept {
+    return readLibrarySnapshot(root, visit, nullptr, output, unavailable, truncated);
+}
+
+bool mp_library_snapshot_v2(const wchar_t* root, LibraryVisitorV2 visit, void* output,
+                            std::size_t* unavailable, bool* truncated) noexcept {
+    return readLibrarySnapshot(root, nullptr, visit, output, unavailable, truncated);
 }
 
 bool mp_library_list(const wchar_t* root, LibraryList kind, HistoryVisitor visit, void* output) noexcept {
@@ -768,12 +807,16 @@ static std::shared_ptr<media::MediaProbe> mediaProbe(const wchar_t* runtime) {
 }
 
 void mp_probe_source(const wchar_t* runtime, const wchar_t* path, SourceProbe* out) noexcept {
+    mp_probe_open_source(runtime,path,nullptr,out);
+}
+
+void mp_probe_open_source(const wchar_t* runtime, const wchar_t* path, void* file, SourceProbe* out) noexcept {
     if (!out) return;
     *out={};
     if (!runtime || !*runtime || !path || !*path) return;
     try {
         media::ProbeBudget budget;
-        const auto details=mediaProbe(runtime)->inspect(path,false,&budget);
+        const auto details=mediaProbe(runtime)->inspect(path,false,&budget,false,file);
         out->bytesRead=budget.bytesRead; out->reads=budget.reads; out->limited=budget.limited;
         out->available=details.available;
         out->encrypted=details.encrypted;
@@ -796,6 +839,22 @@ void mp_probe_source(const wchar_t* runtime, const wchar_t* path, SourceProbe* o
                 if (selected) { selected=nullptr; break; }
                 selected=&video;
             }
+        }
+        // A BDAV transport stream can expose both the UHD picture and a
+        // smaller auxiliary stream with no default flag. Prefer stream zero
+        // for routing only when every stream agrees on the video contract.
+        // Never infer Dolby Vision from the presence of a second HEVC PID.
+        if (!selected && details.container==L"BDAV" && details.videoStreams>1 &&
+            !details.videoDetailsTruncated && !details.videoDetails.empty()) {
+            const auto& first=details.videoDetails.front();
+            const bool consensus=std::all_of(details.videoDetails.begin(),details.videoDetails.end(),
+                [&](const auto& v) {
+                    return !v.defaultTrack && v.codec==first.codec && v.bitDepth==first.bitDepth &&
+                        v.transfer==first.transfer && v.primaries==first.primaries &&
+                        v.hdrFormat==first.hdrFormat && v.hdrCompatibility==first.hdrCompatibility &&
+                        v.dolbyVisionProfile==first.dolbyVisionProfile && v.encrypted==first.encrypted;
+                });
+            if (consensus) selected=&first;
         }
         if (!selected) return;
         auto numeric=[](const std::wstring& value)->std::uint32_t {

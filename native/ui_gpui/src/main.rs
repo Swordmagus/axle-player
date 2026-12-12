@@ -11,6 +11,7 @@ mod import;
 mod library_ui;
 mod menu_bar;
 mod navigation;
+mod overlay;
 mod playback;
 mod profile;
 mod search;
@@ -476,6 +477,7 @@ enum Command {
     BugReports,
     OpenReportFolder,
     CloseProperties,
+    DismissError,
     PlayPause,
     Native(Action, f64),
     VolumeDelta(i32),
@@ -625,6 +627,7 @@ struct MediaApp {
     open_request: u64,
     import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     poll_counts: (Instant, u32, u32),
+    format_trace: Option<(u64, Instant, u8)>,
     picker_open: bool,
     menu_tracks: Vec<(bool, Track)>,
     pending_tracks: [Option<transport_flyout::TrackChange>; 2],
@@ -661,6 +664,7 @@ struct MediaApp {
     play_pressed: bool,
     scrub: Option<timeline_scrub::Scrub>,
     chrome: ChromeFrame,
+    overlay: overlay::Overlay,
     chrome_activity: bool,
     chrome_keyboard: bool,
     chrome_geometry: Option<(gpui::Size<Pixels>, bool)>,
@@ -693,10 +697,12 @@ impl MediaApp {
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.chrome_activity = true;
+                window.refresh();
                 view.refresh_appearance(window, cx);
                 view.options.record("owner-active 1");
             } else {
                 // The release can go to the new foreground window.
+                view.overlay.cursor(view.hwnd, false, Instant::now());
                 view.cancel_scrub(cx);
                 view.play_pressed = false;
                 view.finish_volume_drag(cx);
@@ -812,6 +818,7 @@ impl MediaApp {
             open_request: 0,
             import_cancel: None,
             poll_counts: (Instant::now(), 0, 0),
+            format_trace: None,
             picker_open: false,
             menu_tracks: Vec::new(),
             pending_tracks: [None; 2],
@@ -848,6 +855,7 @@ impl MediaApp {
             play_pressed: false,
             scrub: None,
             chrome: ChromeFrame::default(),
+            overlay: overlay::Overlay::default(),
             chrome_activity: false,
             chrome_keyboard: false,
             chrome_geometry: None,
@@ -903,6 +911,17 @@ impl MediaApp {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
         self.check_reports(window, cx);
+        if self.overlay.expire(&mut self.error, Instant::now()) {
+            cx.notify();
+        }
+        // A lost acknowledgement can also mean that poll returned no snapshot.
+        // Never let that pin a speculative gain in the slider indefinitely.
+        if self.volume_grab_offset.is_none()
+            && self.volume_request.as_ref().is_some_and(|r| Instant::now() >= r.deadline)
+        {
+            self.volume_request = None;
+            cx.notify();
+        }
         let pending = self.profile_pending();
         if pending != 0 {
             self.drain_profile(false);
@@ -933,15 +952,15 @@ impl MediaApp {
                     self.poll_counts = (Instant::now(), 0, 0);
                 }
             }
-            let opening_failure = state.failed() && self.opening_route
+            let opening_failure = (state.failed() || Self::empty_opening_end(&state)) && self.opening_route
                 .is_some_and(|(generation,_)| generation == state.generation);
             if self.observe_opening_route(&state, cx) {
                 return Duration::from_millis(16);
             }
             let player = self.player.as_ref().expect("polled player is still owned");
             if self.volume_request.as_ref().is_some_and(|request| {
-                request.generation != state.generation || (self.volume_grab_offset.is_none() &&
-                    (request.percent == state.volume || Instant::now() >= request.deadline))
+                request.generation != state.generation || (self.volume_grab_offset.is_none()
+                    && request.percent == state.volume)
             }) {
                 self.volume_request = None;
                 cx.notify();
@@ -1092,13 +1111,16 @@ impl MediaApp {
             self.sync_menu_focus(window, cx);
             cx.notify();
         }
+        if self.options.trace.is_some() && self.state.ready() && !self.closing {
+            self.trace_playback_formats();
+        }
         self.refresh_track_acknowledgements(cx);
         self.advance_fullscreen_probe(window, cx);
         let layout = self.transport_layout(window);
         if self.update_chrome(window, &layout, cx) {
             cx.notify();
         }
-        let interval = if self.chrome.animating() {
+        let interval = if self.chrome.animating() || self.overlay.animating() {
             12
         } else if !window.is_window_active() && !self.closing && self.opening_route.is_none()
             && !self.state.playing() && self.scrub.is_none() && self.menu.is_none()
@@ -1110,6 +1132,24 @@ impl MediaApp {
             200
         };
         Duration::from_millis(interval)
+    }
+
+    fn trace_playback_formats(&mut self) {
+        let now = Instant::now();
+        let id = self.state.generation;
+        let (generation, next, reads) = self.format_trace.get_or_insert((id, now + Duration::from_millis(650), 0));
+        if *generation != id {
+            self.format_trace = None;
+            return;
+        }
+        if *reads >= 2 || now < *next {
+            return;
+        }
+        *reads += 1;
+        *next = now + Duration::from_secs(2);
+        if let Some(formats) = self.player.as_ref().and_then(|p| p.active_formats(id)) {
+            self.options.record(&format!("active-formats generation={id} {formats:?}"));
+        }
     }
 
     fn advance_fullscreen_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1308,6 +1348,13 @@ impl MediaApp {
         }
         self.opening_route = None;
         self.engine = route.engine;
+        if Self::empty_opening_end(&state) {
+            // The controller accepted this generation but it already ended
+            // during the first poll. Keep the source available for retry.
+            self.state = state;
+            self.report_empty_opening();
+            return true;
+        }
         if state.ready() || state.ended() {
             self.options.record(if state.ready() { "route ready" } else { "route ended" });
             if state.extent != 0 && self.options.trace.is_some() {
@@ -1322,11 +1369,36 @@ impl MediaApp {
         true
     }
 
+    fn empty_opening_end(state: &PlaybackState) -> bool {
+        // A clip shorter than one poll can reach EOF with a valid clock.
+        // Only apply this to an unconfirmed opening, never a seek or replay.
+        state.ended() && state.extent == 0 && state.surface == 0
+            && ![state.duration, state.position].into_iter().any(|t| t.is_finite() && t > 0.0)
+    }
+
+    fn report_empty_opening(&mut self) {
+        self.pending_open = None;
+        self.opening_route = None;
+        // An opening with no playable evidence must not advance the previous
+        // queue or cause repeat mode to reopen the rejected file.
+        self.end_of_item.stop();
+        self.options.record("route failed terminal ended-before-ready");
+        self.error = Some(self.reports.issue(
+            "routing",
+            "MediaApp::report_empty_opening",
+            "Playback ended before audio or video could start. Check the file or try another source.",
+        ));
+    }
+
     fn observe_opening_route(&mut self, state: &PlaybackState, cx: &mut Context<Self>) -> bool {
         let Some((generation, route)) = self.opening_route else { return false };
         if generation != state.generation || self.closing {
             self.opening_route = None;
             self.pending_open = None;
+        } else if Self::empty_opening_end(state) {
+            if self.route_work.waiting() { return false; }
+            self.report_empty_opening();
+            cx.notify();
         } else if state.ready() || state.ended() {
             if state.ready() { self.confirm_open(generation); } else { self.pending_open = None; }
             self.options.record(if state.ready() { "route ready" } else { "route ended" });
@@ -2100,37 +2172,8 @@ impl MediaApp {
             self.dismiss_menu();
         }
         match command {
-            Command::ToggleMenu(menu) => {
-                self.dismiss_menu();
-                if previous_anchor != Some(menu) {
-                    if let Menu::Playlist(row) = menu {
-                        if self.browser.playlist_selection(row).is_none() {
-                            self.playlist_action(row, PlaylistAction::Select, window, cx);
-                        }
-                        if self.browser.playlist_selection(row).is_some()
-                            && self.page == Page::Playlists
-                            && !self.now_playing
-                        {
-                            self.prepare_menu(menu);
-                        }
-                    } else {
-                        self.prepare_menu(menu);
-                    }
-                }
-            }
-            Command::Submenu(menu) => {
-                if let Some(parent) = previous_menu
-                    && parent != menu
-                {
-                    self.menu_parents.push(MenuParent {
-                        menu: parent,
-                        row: self.menu_index.unwrap_or(0),
-                        generation: self.menu_generation,
-                        opened_at: self.menu_opened_at,
-                    });
-                }
-                self.prepare_menu(menu);
-            }
+            Command::ToggleMenu(menu) => self.toggle_menu(menu, previous_anchor, window, cx),
+            Command::Submenu(menu) => self.enter_submenu(menu, previous_menu),
             Command::ToggleMenuBar => self.show_menu_bar = !self.show_menu_bar,
             Command::BackMenu => self.back_menu(),
             Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
@@ -2138,28 +2181,8 @@ impl MediaApp {
             Command::LaunchOriginalTool(tool) => {
                 self.launch_original_tool(tool, window, cx);
             }
-            Command::SelectTrack(generation, action, id) => {
-                let accepted = self
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.session_command(generation, action, id.into()));
-                self.options
-                    .record(&format!("command {action:?} {id} accepted {accepted}"));
-                if accepted {
-                    self.watch_track_change(generation, action, id);
-                } else {
-                    self.error = Some(self.reports.issue("playback", "MediaApp::command", "That track is no longer available."));
-                }
-            }
-            Command::CaptionStyle(style) => {
-                if self
-                    .appearance
-                    .set_captions(self.options.profile.as_deref(), style)
-                    .is_err()
-                {
-                    self.error = Some(self.reports.issue("playback", "MediaApp::command", "Could not save the subtitle style."));
-                }
-            }
+            Command::SelectTrack(generation, action, id) => self.select_track(generation, action, id),
+            Command::CaptionStyle(style) => self.set_caption_style(style),
             Command::OpenFiles => self.open_picker(Picker::Files, window, cx),
             Command::OpenFolder => self.open_picker(Picker::Folder, window, cx),
             Command::OpenDvd => self.open_picker(Picker::Dvd, window, cx),
@@ -2179,24 +2202,14 @@ impl MediaApp {
             Command::CancelEntry => self.close_entry(window, cx),
             Command::SubtitleFile => self.open_picker(Picker::Subtitle, window, cx),
             Command::SaveSnapshot => self.save_snapshot(window, cx),
-            Command::Properties => {
-                if let Some(path) = &self.current {
-                    let mut fields = vec![("Location", path.display().to_string()),
-                        ("Duration", controls::clock(self.state.duration))];
-                    if self.state.extent != 0 {
-                        fields.push(("Resolution", format!("{} × {}", self.state.extent >> 16, self.state.extent & 0xffff)));
-                    }
-                    if let Some(explanation) = self.route_work.explanation(self.engine) {
-                        fields.push(("Playback route", explanation));
-                    }
-                    if let Some((output, presentation)) = self.describe_presentation() {
-                        fields.push(("Current Windows display", output));
-                        fields.push(("Source presentation", presentation));
-                    }
-                    self.show_properties("Media properties", fields, window, cx);
-                }
-            }
+            Command::Properties => self.open_properties(window, cx),
             Command::CloseProperties => self.close_properties(window, cx),
+            Command::DismissError => {
+                self.error = None;
+                self.overlay.expire(&mut self.error, Instant::now());
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
             Command::BugReports => self.show_bug_reports(window, cx),
             Command::OpenReportFolder => {
                 let status = self.reports.journal.status();
@@ -2271,25 +2284,7 @@ impl MediaApp {
                 window.focus(&self.search_focus, cx);
             }
             Command::Equalizer
-                if self.state.supports(Capability::Equalizer) && self.state.ready() =>
-            {
-                let generation = self.state.generation;
-                let settings = self
-                    .confirmed_equalizer
-                    .filter(|(confirmed, _)| *confirmed == generation)
-                    .map_or_else(EqualizerConfig::default, |(_, settings)| settings);
-                self.equalizer = Some(EqualizerPanel {
-                    generation,
-                    settings,
-                    advanced: false,
-                    linked: true,
-                    preset_open: false,
-                    drag_lane: None,
-                    pending: false,
-                    error: false,
-                });
-                window.focus(&self.equalizer_focus, cx);
-            }
+                if self.state.supports(Capability::Equalizer) && self.state.ready() => self.open_equalizer(window, cx),
             Command::Equalizer => {}
             Command::EqToggle
             | Command::EqGain(..)
@@ -2298,94 +2293,17 @@ impl MediaApp {
             | Command::EqPreset
             | Command::EqReset
             | Command::EqApply
-            | Command::EqClose => {
-                if let Some(editor) = self.equalizer.as_mut().filter(|editor| !editor.pending) {
-                    match command {
-                        Command::EqToggle => editor.settings.enabled ^= 1,
-                        Command::EqGain(lane, gain) => editor.set_gain(lane, gain),
-                        Command::EqLink => editor.linked = !editor.linked,
-                        Command::EqAdvanced => editor.advanced = !editor.advanced,
-                        Command::EqPreset => editor.preset_open = !editor.preset_open,
-                        Command::EqReset => {
-                            editor.preset_open = false;
-                            editor.settings.preamp = 0;
-                            editor.settings.bands = [0; 10];
-                        }
-                        Command::EqApply => {
-                            editor.pending = self.player.as_ref().is_some_and(|player| {
-                                player.apply_equalizer(editor.generation, &editor.settings)
-                            });
-                            editor.error = !editor.pending;
-                        }
-                        Command::EqClose => {
-                            self.equalizer = None;
-                            window.focus(&self.focus, cx);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Command::TogglePlaying | Command::ShowPlaying => {
-                self.cancel_scrub(cx);
-                if self.current.is_some() {
-                    self.now_playing = matches!(command, Command::ShowPlaying) || !self.now_playing;
-                    if !self.now_playing {
-                        self.restore_mini(window);
-                    }
-                    window.focus(&self.focus, cx);
-                }
-            }
-            Command::Fullscreen => {
-                // Focus the persistent root before the initiating button
-                // disappears. F11 and Escape must work in the new mode.
-                window.focus(&self.focus, cx);
-                if !window.is_fullscreen() && self.current.is_some() {
-                    self.now_playing = true;
-                }
-                self.cancel_scrub(cx);
-                self.chrome_protected_until = Instant::now() + Duration::from_millis(500);
-                window.toggle_fullscreen();
-                self.options.record("fullscreen-request");
-            }
-            Command::Mini => {
-                self.cancel_scrub(cx);
-                if !window.is_fullscreen() {
-                    window.focus(&self.focus, cx);
-                    if self.compact_restore.is_some() {
-                        self.restore_mini(window);
-                    } else {
-                        self.compact_restore = Some(window.viewport_size());
-                        self.now_playing = true;
-                        window.resize(size(px(450.0), px(300.0)));
-                    }
-                }
-            }
-            Command::Pin if !window.is_fullscreen() => {
-                let pinned = !self.pinned;
-                if self
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.set_window_pin(pinned))
-                {
-                    self.pinned = pinned;
-                }
-            }
+            | Command::EqClose => self.edit_equalizer(command, window, cx),
+            Command::TogglePlaying | Command::ShowPlaying => self.toggle_playing_page(command, window, cx),
+            Command::Fullscreen => self.request_fullscreen(window, cx),
+            Command::Mini => self.toggle_mini(window, cx),
+            Command::Pin if !window.is_fullscreen() => self.toggle_pin(),
             Command::Pin => {}
             Command::Engine(preference) => {
                 self.cancel_scrub(cx);
                 self.request_preference(preference, cx);
             }
-            Command::Navigate(kind, id) => {
-                if let (Some(player), Some(choices)) = (&self.player, &self.navigation) {
-                    let accepted = player.navigate(choices, kind, id);
-                    if !accepted {
-                        self.error = Some(self.reports.issue("playback", "MediaApp::command", "That navigation choice is no longer available"));
-                    }
-                    self.options
-                        .record(&format!("navigation {kind:?} {id} accepted {accepted}"));
-                    self.next_navigation = Instant::now();
-                }
-            }
+            Command::Navigate(kind, id) => self.invoke_navigation(kind, id),
             Command::EnterDelay(target) => {
                 if self.menu_session == self.state.generation
                     && target.available(self.engine, &self.state)
@@ -2707,9 +2625,18 @@ impl MediaApp {
         )
     }
 
-    fn pointer_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn pointer_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome_activity = true;
-        if self.chrome.opacity < 1.0 {
+        // Escape returns keyboard focus to the heading. Once the user moves
+        // back over the film, the focus ring must no longer hold the header open.
+        if window.is_fullscreen() && self.menu.is_none() && self.chrome_keyboard
+            && f32::from(window.mouse_position().y) >= TITLE_HEIGHT
+            && self.menu_bar.focus.iter().any(|heading| heading.is_focused(window))
+        {
+            self.chrome_keyboard = false;
+            window.focus(&self.focus, cx);
+        }
+        if self.chrome.opacity < 1.0 || window.is_fullscreen() {
             let layout = self.transport_layout(window);
             if self.update_chrome(window, &layout, cx) {
                 cx.notify();
@@ -2734,13 +2661,25 @@ impl MediaApp {
         }
         let pointer = window.mouse_position();
         let y = f32::from(pointer.y);
-        let pointer_over = window.is_window_hovered()
+        let inside = window.is_window_hovered()
             && pointer.x >= px(0.0)
             && pointer.x < viewport.width
             && y >= 0.0
-            && pointer.y <= viewport.height
-            && ((layout.shows(TransportLayout::TITLE) && y < TITLE_HEIGHT)
-                || y >= f32::from(viewport.height) - layout.footer_height as f32);
+            && pointer.y <= viewport.height;
+        let fullscreen_video = self.now_playing && window.is_fullscreen();
+        let header_hover = inside && y < TITLE_HEIGHT;
+        let heading_focused = self.menu_bar.focus.iter().any(|heading| heading.is_focused(window))
+            || self.title_focus.contains_focused(window, cx);
+        let heading_open = self.menu_anchor().is_some_and(|menu| menu.in_titlebar() || menu == Menu::TitleOverflow);
+        let reveal = header_hover || heading_open || self.menu_bar.alt_pending
+            || (self.chrome_keyboard && heading_focused && window.is_window_active());
+        let title_changed = self.overlay.reveal_title(fullscreen_video, reveal, cx.reduce_motion(), now);
+        let pointer_over = (header_hover && (fullscreen_video || layout.shows(TransportLayout::TITLE)))
+            || (inside && y >= f32::from(viewport.height) - layout.footer_height as f32);
+        self.overlay.cursor(self.hwnd, fullscreen_video && window.is_window_active()
+            && self.menu.is_none() && self.properties.is_none() && self.entry.is_none()
+            && self.equalizer.is_none() && !self.picker_open && !self.play_pressed
+            && self.volume_grab_offset.is_none() && !self.scrub.as_ref().is_some_and(|s| s.held), now);
         // A recalled heading can have focus before the newly revealed title
         // has registered its focus subtree in the rendered frame.
         let keyboard = window.is_window_active()
@@ -2785,7 +2724,7 @@ impl MediaApp {
             }
         }
         if frame == self.chrome {
-            return false;
+            return title_changed;
         }
         self.chrome = frame;
         true
@@ -2865,6 +2804,7 @@ impl Render for MediaApp {
         // Gallery and queue rows publish their actual visible requests during
         // prepaint. Other pages, playback and empty searches retire old demand.
         self.thumbnail_requests.visible.clear();
+        self.sync_library_cache(cx);
         if !self.now_playing && self.page == Page::Home && !self.recent.is_empty() {
             let paths = self
                 .recent
@@ -2886,6 +2826,7 @@ impl Render for MediaApp {
 
 impl Drop for MediaApp {
     fn drop(&mut self) {
+        self.overlay.cursor(self.hwnd, false, Instant::now());
         set_video_scene(self.hwnd, None);
     }
 }

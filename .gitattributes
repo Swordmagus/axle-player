@@ -24,3 +24,6 @@ native/tests/controller_admission_tests.cpp text eol=lf
 native/tests/directshow_admission_tests.cpp text eol=lf
 native/tests/directshow_retirement_boundary_tests.cpp text eol=lf
 native/tests/library_tests.cpp text eol=lf
+native/src/audio_reference.h text eol=lf
+native/src/local_read_policy.h text eol=lf
+native/tests/audio_reference_tests.cpp text eol=lf

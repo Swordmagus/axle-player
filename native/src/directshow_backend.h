@@ -2,6 +2,11 @@
 #include "directshow_command_queue.h"
 namespace media {
 namespace directshow_detail {
+// Only LAV library identifiers and numeric format information cross the graph thread.
+struct ActiveFormats {
+    char decoder[40]{}, codec[32]{};
+    int decodedChannels{}, outputChannels{}, sampleRate{}, stereoFold{-1};
+};
 // A silent graph owns no audio renderer. An audio graph must actually apply
 // its level, including mute, before Run is allowed to start playback.
 template<class Apply>
@@ -31,6 +36,7 @@ inline std::optional<SnapshotLayout> snapshotLayout(BITMAPINFOHEADER const& head
 std::unique_ptr<Backend> makeDirectShow(const std::filesystem::path &runtime);
 std::optional<directshow_detail::Result> directShowCommandAfter(
     const Backend&, std::uint64_t after, std::uint64_t& missed);
+directshow_detail::ActiveFormats directShowActiveFormats(const Backend&);
 std::wstring directShowSubtitleAt(const Backend& backend, double seconds);
 // Per-reader cursor. Unchanged text returns nullopt. A changed empty string is
 // an explicit clear, including an immediate transition to a silent timeline.

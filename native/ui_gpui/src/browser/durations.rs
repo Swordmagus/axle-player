@@ -43,6 +43,9 @@ impl Durations {
     pub fn refresh<'a>(&mut self, files: impl Iterator<Item = (&'a Path, Option<SystemTime>)>) {
         self.visible.clear();
         self.epoch = self.epoch.wrapping_add(1);
+        if self.entries.is_empty() {
+            return;
+        }
         // Running native calls still occupy both their path and a worker.
         // Keep successful results only for paths with matching timestamps.
         let mut old = std::mem::take(&mut self.entries);
@@ -52,6 +55,9 @@ impl Durations {
                 && let Some((path, entry)) = old.remove_entry(path)
             {
                 self.entries.insert(path, entry);
+                if old.is_empty() {
+                    break;
+                }
             }
         }
         self.entries.extend(old.into_iter().filter(|(_, state)| matches!(state, State::Running { .. })));
@@ -135,6 +141,13 @@ mod tests {
 
     fn visible(names: &[&str]) -> Vec<(PathBuf, Option<SystemTime>)> {
         names.iter().map(|name| ((*name).into(), Some(SystemTime::UNIX_EPOCH))).collect()
+    }
+
+    #[test]
+    fn cold_refresh_does_not_walk_or_allocate_per_media_file() {
+        let mut cache = Durations::default();
+        cache.refresh(std::iter::from_fn(|| panic!("no duration to refresh")));
+        assert!(cache.entries.is_empty());
     }
 
     #[test]

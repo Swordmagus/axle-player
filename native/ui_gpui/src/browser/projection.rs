@@ -110,6 +110,14 @@ impl Browser {
         *cache.filtered.get_mut() = None;
     }
 
+    pub(super) fn release_projections(&mut self) {
+        self.invalidate_gallery();
+        // Dropping computed search data does not change slot identity.
+        let cache = &mut self.queue_cache;
+        *cache.titles.get_mut() = Vec::new();
+        *cache.filtered.get_mut() = None;
+    }
+
     pub fn queue_slot(&self, row: QueueRow) -> Option<usize> {
         (row.revision == self.queue_cache.revision).then_some(row.slot)
     }
@@ -284,6 +292,25 @@ mod tests {
         assert_eq!(browser.queue_slot(duplicate), None);
         let reordered = vec!["A.mp4".into(), "A.mp4".into(), "B.mp4".into()];
         assert_eq!(browser.queue_projection(&reordered, "a").row(1).slot, 1);
+    }
+
+    #[test]
+    fn playback_releases_search_data_without_forgetting_selection_or_slots() {
+        let mut browser = Browser::default();
+        let entries = (0..10_000)
+            .map(|i| PathBuf::from(format!("Title {i}.mp4")))
+            .collect::<Vec<_>>();
+        let row = browser.queue_projection(&entries, "title 9").row(0);
+        browser.selected.insert(entries[0].clone());
+        browser.visible_cards(Page::Videos, "x");
+        assert_eq!(browser.queue_cache.titles.borrow().len(), 10_000);
+        browser.release_projections();
+        assert_eq!(browser.queue_cache.titles.borrow().capacity(), 0);
+        assert!(browser.queue_cache.filtered.borrow().is_none());
+        assert!(browser.gallery_cache.borrow().gallery.is_none());
+        assert!(browser.selected.contains(&entries[0]));
+        assert_eq!(browser.queue_slot(row), Some(9));
+        assert_eq!(browser.queue_projection(&entries, "title 9").row(0), row);
     }
 
     #[test]

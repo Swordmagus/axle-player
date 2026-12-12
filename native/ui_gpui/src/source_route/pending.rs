@@ -66,6 +66,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_a_is_never_published_and_only_latest_c_uses_the_released_slot() {
+        let mut p = Pending::default();
+        let a = p.replace("A");
+        assert!(p.claim_worker(a));
+        let b = p.replace("B");
+        let c = p.replace("C");
+        assert!(!p.claim_worker(b));
+        assert!(!p.claim_worker(c));
+        assert_eq!(p.finish(a), None);
+        assert_eq!(p.finish(b), None);
+        p.release_worker(a);
+        assert!(p.claim_worker(c));
+        p.release_worker(a); // stale completion cannot free C's slot
+        assert!(!p.claim_worker(c));
+        assert_eq!(p.finish(c), Some("C"));
+        assert_eq!(p.finish(c), None);
+    }
+
+    #[test]
     fn newer_duplicate_slot_and_new_pin_supersede_worker_and_timer() {
         let mut p = Pending::default();
         let old = p.replace(("same.mkv", 2, None));

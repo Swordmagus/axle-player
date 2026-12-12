@@ -1097,7 +1097,7 @@ index ad733bd..47a7a69 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..d9d197e 100644
+index d7511dc..fcefc50 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,8 +29,10 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1111,11 +1111,12 @@ index d7511dc..d9d197e 100644
  
  /// Coordinates window draws on the UI thread. Owned by the platform and
  /// shared with every window (like `WindowsPlatformState::cursor_visible`),
-@@ -93,14 +95,50 @@ impl WindowsWindowInner {
+@@ -93,14 +95,75 @@ impl WindowsWindowInner {
              // whichever window was active before the click. If that handler consumes the
              // press, `DefWindowProc` never sees it, so the window is never activated at all.
              // So, let's eagerly activate the window.
 -            WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
+-            WM_ACTIVATE => self.handle_activate_msg(wparam),
 +            WM_MOUSEACTIVATE => {
 +                // An explicitly nonactivating owned pane leaves keyboard input
 +                // with its owner while the pane receives the mouse press.
@@ -1126,7 +1127,12 @@ index d7511dc..d9d197e 100644
 +                    MA_ACTIVATE as isize
 +                })
 +            }
-             WM_ACTIVATE => self.handle_activate_msg(wparam),
++            WM_ACTIVATE => {
++                if wparam.loword() > 0 && !self.state.in_size_move_loop.get() {
++                    self.queue_move_recovery(handle);
++                }
++                self.handle_activate_msg(wparam)
++            }
              WM_CREATE => self.handle_create_msg(handle),
              WM_MOVE => self.handle_move_msg(handle, lparam),
 -            WM_SIZE => self.handle_size_msg(wparam, lparam),
@@ -1141,7 +1147,11 @@ index d7511dc..d9d197e 100644
 +            }
 +            WM_WINDOWPOSCHANGED if lparam.0 != 0 => {
 +                let position = unsafe { &*(lparam.0 as *const WINDOWPOS) };
-+                if !position.flags.contains(SWP_NOSIZE) || position.flags.contains(SWP_FRAMECHANGED)
++                // Windows may optimize a size proposal into a move-only commit.
++                // Never leave subsequent paints in prepare-only mode.
++                if self.state.preparing_client_resize.get()
++                    || !position.flags.contains(SWP_NOSIZE)
++                    || position.flags.contains(SWP_FRAMECHANGED)
 +                {
 +                    self.finish_client_resize(handle, false);
 +                }
@@ -1149,7 +1159,21 @@ index d7511dc..d9d197e 100644
 +                // notifications. The size notification sees the same client.
 +                None
 +            }
-+            WM_GPUI_SYNC_CLIENT_SIZE => self.finish_client_resize(handle, false),
++            WM_GPUI_SYNC_CLIENT_SIZE => {
++                let result = self.finish_client_resize(handle, false);
++                if wparam.0 != 0 && is_window_presentable(handle) {
++                    // The modal move loop can eat an outstanding demand timer or
++                    // validate a paint during a nested callback. Re-arm once, after
++                    // the native loop unwinds. Do not change the client geometry.
++                    self.state.force_render_pending.set(true);
++                    self.state.frame_wake.take_timer();
++                    self.wake_frame();
++                    unsafe {
++                        windows::Win32::Graphics::Gdi::InvalidateRect(Some(handle), None, false).ok()
++                    }.log_err();
++                }
++                result
++            }
              WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
 -            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
 -            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -1159,6 +1183,8 @@ index d7511dc..d9d197e 100644
 +            }
 +            WM_EXITSIZEMOVE => {
 +                self.state.in_size_move_loop.set(false);
++                // A canceled or unchanged proposal need not have a WM_SIZE.
++                self.queue_move_recovery(handle);
 +                self.handle_size_move_loop_exit(handle)
 +            }
 +            WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
@@ -1166,7 +1192,7 @@ index d7511dc..d9d197e 100644
              WM_TIMER => self.handle_timer_msg(handle, wparam),
              WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
              WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-@@ -153,7 +191,19 @@ impl WindowsWindowInner {
+@@ -153,7 +216,19 @@ impl WindowsWindowInner {
              WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
              WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
              WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -1187,7 +1213,7 @@ index d7511dc..d9d197e 100644
              WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
              WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
              DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
-@@ -220,7 +270,7 @@ impl WindowsWindowInner {
+@@ -220,7 +295,7 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -1196,7 +1222,7 @@ index d7511dc..d9d197e 100644
          // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
          // reads `IsIconic` at delivery, so one call covers both directions.
          self.report_visibility();
-@@ -228,52 +278,134 @@ impl WindowsWindowInner {
+@@ -228,52 +303,134 @@ impl WindowsWindowInner {
          // Don't resize the renderer when the window is minimized, but record that it was minimized so
          // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
          if wparam.0 == SIZE_MINIMIZED as usize {
@@ -1363,7 +1389,21 @@ index d7511dc..d9d197e 100644
      }
  
      fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
-@@ -302,7 +434,13 @@ impl WindowsWindowInner {
+@@ -294,6 +451,13 @@ impl WindowsWindowInner {
+         None
+     }
+ 
++    fn queue_move_recovery(&self, handle: HWND) {
++        if self.hide_title_bar && self.is_resizable {
++            unsafe { PostMessageW(Some(handle), WM_GPUI_SYNC_CLIENT_SIZE, WPARAM(1), LPARAM(0)) }
++                .log_err();
++        }
++    }
++
+     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+         unsafe {
+             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+@@ -302,7 +466,13 @@ impl WindowsWindowInner {
      }
  
      fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
@@ -1378,7 +1418,7 @@ index d7511dc..d9d197e 100644
              let mut runnables = self.main_receiver.clone().try_iter();
              while let Some(Ok(runnable)) = runnables.next() {
                  WindowsDispatcher::execute_runnable(runnable);
-@@ -325,6 +463,17 @@ impl WindowsWindowInner {
+@@ -325,6 +495,17 @@ impl WindowsWindowInner {
      }
  
      fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
@@ -1396,7 +1436,7 @@ index d7511dc..d9d197e 100644
          let callback = { self.state.callbacks.close.take() };
          // Re-enable parent window if this was a modal dialog
          if let Some(parent_hwnd) = self.parent_hwnd {
-@@ -350,6 +499,7 @@ impl WindowsWindowInner {
+@@ -350,6 +531,7 @@ impl WindowsWindowInner {
      }
  
      fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
@@ -1404,7 +1444,7 @@ index d7511dc..d9d197e 100644
          self.start_tracking_mouse(handle, TME_LEAVE);
          self.restore_cursor_after_hide();
  
-@@ -375,7 +525,7 @@ impl WindowsWindowInner {
+@@ -375,7 +557,7 @@ impl WindowsWindowInner {
          // repaints under the cursor (e.g. command palette opening). These are not
          // real mouse movements and should not move the editor cursor or clobber
          // selections. A real move always has a different position OR a button held.
@@ -1413,7 +1453,7 @@ index d7511dc..d9d197e 100644
              return Some(1);
          }
          self.state.mouse_position.set(new_position);
-@@ -396,6 +546,25 @@ impl WindowsWindowInner {
+@@ -396,6 +578,25 @@ impl WindowsWindowInner {
  
      fn handle_mouse_leave_msg(&self) -> Option<isize> {
          self.state.hovered.set(false);
@@ -1439,7 +1479,7 @@ index d7511dc..d9d197e 100644
          // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
          // the flag for tight `is_cursor_visible()` semantics.
          self.state.cursor_visible.store(true, Ordering::Relaxed);
-@@ -780,21 +949,118 @@ impl WindowsWindowInner {
+@@ -780,21 +981,119 @@ impl WindowsWindowInner {
          wparam: WPARAM,
          lparam: LPARAM,
      ) -> Option<isize> {
@@ -1522,7 +1562,9 @@ index d7511dc..d9d197e 100644
 +            // WM_NCCALCSIZE still runs against the old visible rectangle.
 +            // Prepare first on both F11 directions, including a two-axis
 +            // shrink. The timed submission below pairs it with the new bounds.
-+            let hold = interactive || growing || self.state.moving_fullscreen_frame.get();
++            let size_changed = width != previous.size.width.0 || height != previous.size.height.0;
++            let hold = (interactive && size_changed)
++                || growing || self.state.moving_fullscreen_frame.get();
 +            self.state.preparing_client_resize.set(staged || hold);
 +            self.apply_client_size(handle, client, false);
 +
@@ -1534,8 +1576,7 @@ index d7511dc..d9d197e 100644
 +                && (width < previous.size.width.0 || height < previous.size.height.0)
 +                && !previous.maximized
 +                && !staged;
-+            let grip_resized = interactive
-+                && (width != previous.size.width.0 || height != previous.size.height.0);
++            let grip_resized = interactive && size_changed;
 +            // Changing a frame style may itself span a refresh. Align the
 +            // actual bounds negotiation after that work, immediately before
 +            // Windows accepts the new rect and the matching scene is committed.
@@ -1567,7 +1608,7 @@ index d7511dc..d9d197e 100644
      }
  
      fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-@@ -805,7 +1071,7 @@ impl WindowsWindowInner {
+@@ -805,7 +1104,7 @@ impl WindowsWindowInner {
              .a11y
              .try_borrow_mut()
              .ok()
@@ -1576,7 +1617,7 @@ index d7511dc..d9d197e 100644
          if let Some(events) = events {
              events.raise();
          }
-@@ -821,6 +1087,7 @@ impl WindowsWindowInner {
+@@ -821,6 +1120,7 @@ impl WindowsWindowInner {
          // (especially the Alt key) because Windows doesn't always send key-up events to
          // windows that have lost focus.
          if activated {
@@ -1584,7 +1625,7 @@ index d7511dc..d9d197e 100644
              this.state.last_reported_modifiers.set(None);
              this.state.last_reported_capslock.set(None);
  
-@@ -883,7 +1150,9 @@ impl WindowsWindowInner {
+@@ -883,7 +1183,9 @@ impl WindowsWindowInner {
          let is_maximized = self.state.is_maximized();
          let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
          self.state.scale_factor.set(new_scale_factor);
@@ -1595,7 +1636,7 @@ index d7511dc..d9d197e 100644
  
          self.state
              .direct_manipulation
-@@ -914,11 +1183,6 @@ impl WindowsWindowInner {
+@@ -914,11 +1216,6 @@ impl WindowsWindowInner {
                      .context("unable to set maximized window position after dpi has changed")
                      .log_err();
                  }
@@ -1607,7 +1648,7 @@ index d7511dc..d9d197e 100644
              }
          } else {
              // For non-maximized windows, use the suggested RECT from the system
-@@ -943,10 +1207,16 @@ impl WindowsWindowInner {
+@@ -943,10 +1240,16 @@ impl WindowsWindowInner {
              }
          }
  
@@ -1624,7 +1665,7 @@ index d7511dc..d9d197e 100644
          let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
          if new_monitor.is_invalid() {
              log::error!("No monitor detected!");
-@@ -961,6 +1231,9 @@ impl WindowsWindowInner {
+@@ -961,6 +1264,9 @@ impl WindowsWindowInner {
      // updating a window (e.g. a clipboard read during a draw pumps sent
      // messages), so report the change after that update completes.
      fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
@@ -1634,7 +1675,7 @@ index d7511dc..d9d197e 100644
          self.state.display.set(display);
          let this = self.clone();
          self.executor
-@@ -975,12 +1248,25 @@ impl WindowsWindowInner {
+@@ -975,12 +1281,25 @@ impl WindowsWindowInner {
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
          if self.state.is_fullscreen() {
@@ -1661,7 +1702,7 @@ index d7511dc..d9d197e 100644
              self.state
                  .callbacks
                  .hit_test_window_control
-@@ -1008,37 +1294,31 @@ impl WindowsWindowInner {
+@@ -1008,37 +1327,31 @@ impl WindowsWindowInner {
          let dpi = unsafe { GetDpiForWindow(handle) };
          // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
          // We need to calculate the frame thickness ourselves and do the hit test manually.
@@ -1720,7 +1761,7 @@ index d7511dc..d9d197e 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1227,8 +1507,13 @@ impl WindowsWindowInner {
+@@ -1227,8 +1540,13 @@ impl WindowsWindowInner {
          lparam: LPARAM,
      ) -> Option<isize> {
          if wparam.0 != 0 {
@@ -1735,7 +1776,7 @@ index d7511dc..d9d197e 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1252,12 +1537,10 @@ impl WindowsWindowInner {
+@@ -1252,12 +1570,10 @@ impl WindowsWindowInner {
                      .context("unable to get system appearance when handling ImmersiveColorSet")
                      .log_err()?;
  
@@ -1752,7 +1793,7 @@ index d7511dc..d9d197e 100644
                      configure_dwm_dark_mode(handle, new_appearance);
                  }
              }
-@@ -1265,6 +1548,13 @@ impl WindowsWindowInner {
+@@ -1265,6 +1581,13 @@ impl WindowsWindowInner {
          Some(0)
      }
  
@@ -1766,7 +1807,7 @@ index d7511dc..d9d197e 100644
      fn handle_input_language_changed(&self) -> Option<isize> {
          unsafe {
              PostMessageW(
-@@ -1317,6 +1607,11 @@ impl WindowsWindowInner {
+@@ -1317,6 +1640,11 @@ impl WindowsWindowInner {
                      return;
                  }
                  this.state.last_visibility.set(Some(visibility));
@@ -1778,7 +1819,7 @@ index d7511dc..d9d197e 100644
                  if let Some(mut callback) = this.state.callbacks.visibility_change.take() {
                      callback(visibility);
                      this.state.callbacks.visibility_change.set(Some(callback));
-@@ -1372,6 +1667,10 @@ impl WindowsWindowInner {
+@@ -1372,6 +1700,10 @@ impl WindowsWindowInner {
  
      #[inline]
      fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
@@ -1789,7 +1830,7 @@ index d7511dc..d9d197e 100644
          let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
              log::debug!("deferring re-entrant draw of window {handle:?}");
              if force_render {
-@@ -1387,6 +1686,7 @@ impl WindowsWindowInner {
+@@ -1387,6 +1719,7 @@ impl WindowsWindowInner {
              return Some(0);
          };
          let mut request_frame = self.state.callbacks.request_frame.take()?;
@@ -1797,7 +1838,7 @@ index d7511dc..d9d197e 100644
  
          self.state.direct_manipulation.update();
  
-@@ -1406,10 +1706,12 @@ impl WindowsWindowInner {
+@@ -1406,10 +1739,12 @@ impl WindowsWindowInner {
              // will rebuild the scene with fresh atlas textures.
              self.state.renderer.borrow_mut().mark_drawable();
          }

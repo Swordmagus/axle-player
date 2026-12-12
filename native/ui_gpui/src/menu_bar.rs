@@ -99,8 +99,7 @@ impl MediaApp {
     pub(super) fn expanded_menu_bar(&self, window: &Window) -> bool {
         self.now_playing
             && self.show_menu_bar
-            && !window.is_fullscreen()
-            && !self.mini_player(false)
+            && !self.mini_player(window.is_fullscreen())
             && f32::from(window.viewport_size().width)
                 >= FIRST_HEADING_X + HEADINGS.iter().map(|h| h.width).sum::<f32>()
                     + CAPTION_BUTTONS_WIDTH + DRAG_SPACE

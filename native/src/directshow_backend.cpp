@@ -1,5 +1,7 @@
 // clang-format off
 #include "directshow_backend.h"
+#include "audio_reference.h"
+#include "local_read_policy.h"
 #include "directshow_command_queue.h"
 #include "backend_debug.h"
 #include "backend_runtime.h"
@@ -10,6 +12,8 @@
 #include "mpc_picture_clock.h"
 #include "utf_conversion.h"
 #include <dshow.h>
+#include <audioclient.h>
+#include <mmdeviceapi.h>
 #include <dvdmedia.h>
 #include <d3d9.h>
 #include <versionhelpers.h>
@@ -50,6 +54,30 @@ template <class T> struct Release {
   }
 };
 template <class T> using Com = std::unique_ptr<T, Release<T>>;
+// Read the actual shared format. Never change an endpoint or the mixer.
+// Leave the decoder native if default device roles disagree or are unavailable.
+bool stereoEndpoint() noexcept {
+  IMMDeviceEnumerator *raw = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&raw))) || !raw) return false;
+  Com<IMMDeviceEnumerator> devices(raw);
+  for (auto role : {eConsole, eMultimedia}) {
+    IMMDevice *dev = nullptr;
+    if (FAILED(devices->GetDefaultAudioEndpoint(eRender, role, &dev)) || !dev) return false;
+    Com<IMMDevice> device(dev);
+    IAudioClient *client = nullptr;
+    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                reinterpret_cast<void **>(&client))) || !client) return false;
+    Com<IAudioClient> owner(client);
+    WAVEFORMATEX *format = nullptr;
+    if (FAILED(client->GetMixFormat(&format)) || !format) return false;
+    const auto channels = format->nChannels;
+    CoTaskMemFree(format);
+    if (channels != 2) return false;
+  }
+  return true;
+}
+
 struct Module {
   HMODULE value;
   explicit Module(HMODULE p) : value(p) {}
@@ -207,6 +235,87 @@ struct NativeGraph {
   std::vector<Track> textTracks;
   SIZE compositionSize{};
   bool ended = false;
+  bool stereoFold = false;
+  int layoutChecks = 0;
+  directshow_detail::ActiveFormats formats;
+  int formatChecks = 4;
+  ULONGLONG nextFormatCheck = 0;
+
+  template<class Char, size_t N>
+  static void copyFormat(char (&dest)[N], const Char *name) noexcept {
+    if (!name) return;
+    for (size_t i = 0; i < N; ++i) {
+      const auto c = name[i];
+      if (!c) { dest[i] = 0; return; }
+      if (c < 32 || c > 126 || c == '/' || c == '\\' || c == ':') break;
+      dest[i] = static_cast<char>(c);
+    }
+    dest[0] = 0;
+  }
+
+  // LAV initializes asynchronously. Sample briefly on open and track changes,
+  // then publish the cached value with each snapshot. Never transfer COM pointers.
+  void sampleFormats() noexcept {
+    if (!formatChecks || GetTickCount64() < nextFormatCheck) return;
+    nextFormatCheck = GetTickCount64() + 120;
+    --formatChecks;
+    ILAVVideoStatus *v = nullptr;
+    if (video && SUCCEEDED(video->QueryInterface(IID_ILAVVideoStatus, reinterpret_cast<void **>(&v))) && v) {
+      Com<ILAVVideoStatus> status(v);
+      copyFormat(formats.decoder, status->GetActiveDecoderName());
+    }
+    ILAVAudioStatus *a = nullptr;
+    if (audio && SUCCEEDED(audio->QueryInterface(IID_ILAVAudioStatus, reinterpret_cast<void **>(&a))) && a) {
+      Com<ILAVAudioStatus> status(a);
+      LPCSTR codec = nullptr;
+      int channels = 0, rate = 0;
+      if (status->GetDecodeDetails(&codec, nullptr, &channels, &rate, nullptr) == S_OK) {
+        copyFormat(formats.codec, codec);
+        formats.decodedChannels = channels;
+        formats.sampleRate = rate;
+        formats.stereoFold = stereoFold ? 1 : 0;
+      }
+      formats.outputChannels = status->GetOutputDetails(nullptr, &channels, nullptr, nullptr) == S_OK ? channels : 0;
+    }
+  }
+
+  void configureStereoFold(bool newTrack = true) {
+    if (!audio || dvdControl) return;
+    // LAV publishes its decoded channel mask after the first audio frame.
+    // Retry at most 20 worker polls, never from the UI or after it settles.
+    if (newTrack) {
+      layoutChecks = 20;
+      formats = {};
+      formatChecks = 4;
+      nextFormatCheck = 0;
+    }
+    if (layoutChecks <= 0) return;
+    --layoutChecks;
+    ILAVAudioStatus *info = nullptr;
+    if (FAILED(audio->QueryInterface(IID_ILAVAudioStatus, reinterpret_cast<void **>(&info))) || !info) return;
+    Com<ILAVAudioStatus> status(info);
+    int channels = 0;
+    DWORD mask = 0;
+    // Only standard 5.1 and 7.1 PCM layouts need explicit folding. Avoid
+    // upmix, LFE injection, normalization and changes to encoded bitstreams.
+    const bool decoded = status->GetDecodeDetails(nullptr, nullptr, &channels, nullptr, &mask) == S_OK;
+    if (decoded && mask) layoutChecks = 0;
+    const auto levels = decoded ? audio_reference::surroundLevel(channels, mask) : 0;
+    const auto surround = levels && stereoEndpoint() ? levels : 0;
+    if (!surround && !stereoFold) return;
+    auto settings = query<ILAVAudioSettings>(audio.get(), IID_ILAVAudioSettings);
+    if (stereoFold) {
+      require(settings->SetMixingEnabled(FALSE), L"Release previous stereo mix");
+      stereoFold = false;
+    }
+    // All changes are runtime-only. Enable the mix last so that an
+    // unsupported setting leaves normal output negotiation available.
+    if (surround && settings->SetMixingLayout(0x3) == S_OK &&
+        settings->SetMixingMode(MatrixEncoding_None) == S_OK &&
+        settings->SetMixingFlags(LAV_MIXING_FLAG_UNTOUCHED_STEREO | LAV_MIXING_FLAG_CLIP_PROTECTION) == S_OK &&
+        settings->SetMixingLevels(7071, surround, 0) == S_OK)
+      stereoFold = settings->SetMixingEnabled(TRUE) == S_OK;
+  }
 
   ~NativeGraph() {
     if (videoWindow) {
@@ -355,6 +464,8 @@ struct NativeGraph {
       source = load(runtime / L"LAVFilters64" / L"LAVSplitter.ax", sourceClass);
       auto sourceSettings = query<ILAVFSettings>(source.get(), IID_ILAVFSettings);
       require(sourceSettings->SetRuntimeConfig(TRUE), L"Set splitter runtime configuration");
+      if (local_read::boundedPrefetch(path) && sourceSettings->GetMaxQueueSize() > local_read::queuePackets)
+        sourceSettings->SetMaxQueueSize(local_read::queuePackets); // optional hint, retain defaults on refusal
       require(sourceSettings->SetSubtitleMode(LAVSubtitleMode_Default), L"Enable local subtitle tracks");
       require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
       auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
@@ -423,6 +534,7 @@ struct NativeGraph {
       output.reset(filter);
       require(graph->AddFilter(output.get(), L"Windows DirectSound Output"), L"Add audio output");
       connect(graph.get(), source.get(), audio.get(), audioMajor);
+      if (!disc) configureStereoFold();
       connect(graph.get(), audio.get(), output.get());
     }
     cancelled();
@@ -522,9 +634,7 @@ struct NativeGraph {
   HRESULT setVolume(int value, bool muted) {
     return directshow_detail::applyGraphVolume(static_cast<bool>(output), [&]() -> HRESULT {
       if (!basicAudio) return E_NOINTERFACE;
-      long db =
-          muted || value <= 0 ? -10000 : static_cast<long>(std::round(2000 * std::log10(value / 100.0)));
-      return basicAudio->put_Volume(std::clamp(db, -10000L, 0L));
+      return basicAudio->put_Volume(audio_reference::directShow(value, muted));
     });
   }
   HRESULT setRate(double rate) {
@@ -567,8 +677,10 @@ struct NativeGraph {
   void audioTrack(int id) {
     if (dvdControl && id >= 0)
       require(dvdControl->SelectAudioStream(id, DVD_CMD_FLAG_None, nullptr), L"Select DVD audio");
-    else if (streams && id >= 0)
+    else if (streams && id >= 0) {
       require(streams->Enable(static_cast<long>(id), AMSTREAMSELECTENABLE_ENABLE), L"Select audio stream");
+      configureStereoFold();
+    }
   }
   std::vector<Track> subtitleTracks() const {
     std::vector<Track> choices;
@@ -677,6 +789,7 @@ struct NativeGraph {
                          : dvdControl->PlayNextChapter(DVD_CMD_FLAG_Flush, nullptr);
   }
   Snapshot poll(Snapshot snapshot) {
+    if (layoutChecks > 0) configureStereoFold(false);
     if (compositionHost) require(updateCompositionSize(), L"Fit the MPC composition source");
     long event = 0;
     LONG_PTR one = 0, two = 0;
@@ -793,6 +906,7 @@ struct Shared {
   std::mutex mutex;
   Snapshot snapshot;
   TrackList audio, subtitles;
+  directshow_detail::ActiveFormats formats;
   NavigationChoices navigation;
   std::shared_ptr<text_subtitles::Timeline> textTimeline;
   std::deque<Command> commands;
@@ -825,12 +939,14 @@ struct Shared {
     if (wake)
       CloseHandle(wake);
   }
-  void publish(unsigned generationId, Snapshot value, TrackList tracks = {}) {
+  void publish(unsigned generationId, Snapshot value, TrackList tracks = {},
+               directshow_detail::ActiveFormats current = {}) {
     std::lock_guard lock(mutex);
     if (generationId != generation.load())
       return;
     snapshot = std::move(value);
     audio = std::move(tracks);
+    formats = current;
   }
   void publishNavigation(unsigned generationId, NavigationChoices choices, TrackList tracks,
                          std::shared_ptr<text_subtitles::Timeline> timeline = {}) {
@@ -1121,7 +1237,9 @@ DWORD WINAPI worker(void *argument) noexcept {
             state->publishNavigation(activeGeneration, {}, subtitleCache, graph->textTimeline);
             subtitlesChanged = false;
           }
-          state->publish(activeGeneration, snapshot, trackCache);
+          if (snapshot.status == Status::playing || snapshot.status == Status::paused)
+            graph->sampleFormats();
+          state->publish(activeGeneration, snapshot, trackCache, graph->formats);
         } catch (const std::exception &failure) {
           graph.reset();
           snapshot.status = Status::error;
@@ -1290,6 +1408,7 @@ public:
       state_->cancelPendingLocked();
       state_->lastApplied.reset();
       state_->audio.reset();
+      state_->formats = {};
       state_->subtitles.reset();
       state_->navigation = {};
       state_->textTimeline.reset();
@@ -1347,7 +1466,7 @@ public:
   }
   bool scrub(double seconds, bool final) override { return submitScrub(seconds, final); }
   CommandAdmission submitVolume(int value) override {
-    value = std::clamp(value, 0, 100);
+    value = audio_reference::percent(value);
     std::lock_guard lock(state_->mutex);
     if (!thread_) {
       state_->desiredVolume = state_->snapshot.volume = value;
@@ -1381,6 +1500,12 @@ public:
     return result;
   }
   void rate(double value) override { submitRate(value); }
+  directshow_detail::ActiveFormats activeFormats() const {
+    std::lock_guard lock(state_->mutex);
+    if (state_->stopping || (state_->snapshot.status != Status::playing &&
+                            state_->snapshot.status != Status::paused)) return {};
+    return state_->formats;
+  }
   std::vector<Track> audioTracks() override {
     TrackList tracks;
     { std::lock_guard lock(state_->mutex); tracks = state_->audio; }
@@ -1511,6 +1636,11 @@ std::optional<directshow_detail::Result> directShowCommandAfter(
 std::wstring directShowSubtitleAt(const Backend& backend, double seconds) {
   if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
     if (const auto timeline = player->subtitles()) return timeline->at(seconds);
+  return {};
+}
+directshow_detail::ActiveFormats directShowActiveFormats(const Backend& backend) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    return player->activeFormats();
   return {};
 }
 std::optional<std::wstring> directShowSubtitleUpdate(const Backend& backend, double seconds, std::uint64_t& serial) {

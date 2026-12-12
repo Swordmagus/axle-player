@@ -1,4 +1,6 @@
 #include "vlc_backend.h"
+#include "audio_reference.h"
+#include "local_read_policy.h"
 #include "backend_runtime.h"
 #include "utf_conversion.h"
 #include <vlc/vlc.h>
@@ -65,7 +67,7 @@ struct VlcApi {
     HMODULE core = nullptr, library = nullptr;
 #define VLC_FUNCTIONS(X) \
     X(libvlc_new) X(libvlc_release) X(libvlc_get_version) X(libvlc_errmsg) \
-    X(libvlc_media_new_path) X(libvlc_media_new_location) X(libvlc_media_release) \
+    X(libvlc_media_new_path) X(libvlc_media_new_location) X(libvlc_media_add_option) X(libvlc_media_release) \
     X(libvlc_media_player_new) X(libvlc_media_player_release) X(libvlc_media_player_set_media) \
     X(libvlc_media_player_set_hwnd) X(libvlc_video_set_key_input) X(libvlc_video_set_mouse_input) \
     X(libvlc_media_player_play) X(libvlc_media_player_can_pause) X(libvlc_media_player_set_pause) X(libvlc_media_player_stop) \
@@ -161,6 +163,7 @@ struct VlcBackend::Impl {
     explicit Impl(std::filesystem::path path) : runtime(std::move(path)) {}
     const std::filesystem::path runtime;
     bool stopIssued=false;
+    unsigned levelRetries=0;
     std::atomic<bool> openingNative{};
     std::unique_lock<std::mutex> discreteLock() { return std::unique_lock(nativeMutex,std::try_to_lock); }
     mutable std::mutex nativeMutex, snapshotMutex;
@@ -231,7 +234,14 @@ struct VlcBackend::Impl {
         // A control changed during asynchronous initialization is applied by the next poll.
         // exchange() leaves a concurrently posted update pending for the following poll.
         const unsigned controls = pendingControls.exchange(0);
-        if (controls & volumeControl) api.libvlc_audio_set_volume(player, desiredVolume.load());
+        if (controls & volumeControl) levelRetries = 8;
+        if (levelRetries) {
+            // libVLC may not have created its output on the first asynchronous
+            // play call. Retry only during startup or an explicit level change.
+            const int level = audio_reference::vlc(desiredVolume.load());
+            if (api.libvlc_audio_set_volume(player, level) == 0) levelRetries = 0;
+            else --levelRetries;
+        }
         if (controls & muteControl) api.libvlc_audio_set_mute(player, desiredMute.load() ? 1 : 0);
         if (controls & rateControl) api.libvlc_media_player_set_rate(player, static_cast<float>(desiredRate.load()));
         if ((controls & playControl) && !desiredPaused.load()) {
@@ -256,6 +266,11 @@ struct VlcBackend::Impl {
             auto media = isLocation(path) ? api.libvlc_media_new_location(instance, mediaName.c_str())
                 : api.libvlc_media_new_path(instance, mediaName.c_str());
             if (!media) throw std::runtime_error(utf8(api.error(L"VLC could not open this media.")));
+            // Per-item options cannot leak into a later disc or network open.
+            if (local_read::boundedPrefetch(path)) {
+                api.libvlc_media_add_option(media, local_read::bufferOption);
+                api.libvlc_media_add_option(media, local_read::readOption);
+            }
             player = api.libvlc_media_player_new(instance);
             if (!player) { api.libvlc_media_release(media); throw std::runtime_error("VLC could not create a player."); }
             api.libvlc_media_player_set_media(player, media);
@@ -411,7 +426,7 @@ Snapshot VlcBackend::poll() {
     int currentVolume = impl_->api.libvlc_audio_get_volume(impl_->player);
     int currentMute = impl_->api.libvlc_audio_get_mute(impl_->player);
     float currentRate = impl_->api.libvlc_media_player_get_rate(impl_->player);
-    if (currentVolume >= 0) state.volume = currentVolume;
+    if (currentVolume >= 0) state.volume = audio_reference::fromVlc(currentVolume, impl_->desiredVolume.load());
     if (currentMute >= 0) state.muted = currentMute != 0;
     if (currentRate > 0) state.rate = currentRate;
     if (state.status == Status::error && state.error.empty()) state.error = L"VLC could not decode or present this media.";
@@ -445,7 +460,7 @@ void VlcBackend::seek(double seconds) {
     if (lock) impl_->applySeek();
 }
 void VlcBackend::volume(int value) {
-    value = std::clamp(value, 0, 200); impl_->desiredVolume.store(value);
+    value = audio_reference::percent(value); impl_->desiredVolume.store(value);
     impl_->pendingControls.fetch_or(Impl::volumeControl);
     std::unique_lock lock(impl_->nativeMutex, std::try_to_lock);
     if (lock) impl_->applyControls();

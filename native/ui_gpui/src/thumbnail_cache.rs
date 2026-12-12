@@ -33,6 +33,9 @@ impl Policy {
         &mut self,
         files: impl Iterator<Item = (&'a Path, Option<SystemTime>)>,
     ) -> Vec<PathBuf> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         let mut stale = self
             .entries
             .keys()
@@ -46,6 +49,9 @@ impl Policy {
                     .is_some_and(|e| e.modified == revision)
             {
                 stale.remove(path);
+                if stale.is_empty() {
+                    return Vec::new();
+                }
             }
         }
         stale.into_iter().map(|path| self.discard(&path)).collect()
@@ -75,6 +81,9 @@ impl Policy {
         limit: usize,
     ) -> Vec<PathBuf> {
         let mut drop_list = Vec::new();
+        if let Some(old) = self.entries.remove(path) {
+            self.bytes -= old.cost;
+        }
         let mut negatives = self.entries.values().filter(|e| e.retry.is_some()).count();
         while self.bytes.saturating_add(cost) > MAX_BYTES
             || self.entries.len() >= limit
@@ -113,6 +122,22 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_refresh_and_replacements_do_not_scan_or_double_charge() {
+        let mut p = Policy::default();
+        assert!(p.refresh(std::iter::from_fn(|| panic!("no thumbnail to refresh"))).is_empty());
+        let path = Path::new("A");
+        let revision = Some(SystemTime::UNIX_EPOCH);
+        for cost in [1024, 2048, 0, 512] {
+            p.insert(path, cost, revision, &[], Instant::now(), 128);
+            assert_eq!(p.bytes, cost);
+            assert_eq!(p.entries.len(), 1);
+        }
+        let files = std::iter::once((path, revision))
+            .chain(std::iter::from_fn(|| panic!("already verified all thumbnails")));
+        assert!(p.refresh(files).is_empty());
+    }
+
     #[test]
     fn evicts_oldest_offscreen_by_cost_and_reuses_unchanged_files() {
         let mut p = Policy::default();

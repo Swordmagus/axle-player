@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <cstring>
 #include "media_probe.h"
 #include "media_address.h"
 #include "backend.h"
@@ -21,7 +22,6 @@
 #include <optional>
 #include <string_view>
 #include <array>
-#include <fstream>
 
 namespace media {
 namespace {
@@ -83,33 +83,55 @@ struct MediaProbe::Impl {
         if(!next.create||!next.destroy||!next.open||!next.close||!next.get||!next.option||!next.count){FreeLibrary(candidate);throw std::runtime_error("The metadata library has an incompatible interface.");}
         api=next;module=candidate;
     }
-    bool inspectBuffer(void* handle, const std::filesystem::path& path, ProbeBudget& budget, ULONGLONG start) {
+    bool inspectBuffer(void* handle, const std::filesystem::path& path, ProbeBudget& budget,
+                       ULONGLONG start, HANDLE borrowedFile, bool durationOnly) {
         if (!api.bufferInit || !api.bufferContinue || !api.bufferSeek || !api.bufferFinish) return false;
-        const auto attributes=GetFileAttributesW(path.c_str());
-        if (attributes==INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_OFFLINE |
-            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN))) return false;
-        std::ifstream file(path,std::ios::binary|std::ios::ate);
-        const auto end=file.tellg();
-        if (end<=0) return false;
-        const auto length=static_cast<std::uint64_t>(end);
-        file.seekg(0);
-        if (!file) return false;
+        constexpr DWORD skip=FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+            FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_DIRECTORY;
+        struct LocalFile {
+            HANDLE value=INVALID_HANDLE_VALUE;
+            ~LocalFile(){ if(value!=INVALID_HANDLE_VALUE) CloseHandle(value); }
+        } owned;
+        HANDLE file=borrowedFile;
+        if (!file) {
+            if (GetFileAttributesW(path.c_str()) & skip) return false;
+            file=owned.value=CreateFileW(path.c_str(),GENERIC_READ,
+                FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        LARGE_INTEGER end{};
+        if (file==INVALID_HANDLE_VALUE || GetFileType(file)!=FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file,&info) || (info.dwFileAttributes & skip) ||
+            !GetFileSizeEx(file,&end) || end.QuadPart<=0 || GetTickCount64()-start>=ProbeBudget::maxMilliseconds)
+            return false;
+        const auto length=static_cast<std::uint64_t>(end.QuadPart);
         api.bufferInit(handle,length,0);
         std::array<MediaInfo_int8u,ProbeBudget::maxBytes/ProbeBudget::maxReads> buffer;
         std::uint64_t at=0;
         bool complete=false;
-        while (budget.reads<ProbeBudget::maxReads && GetTickCount64()-start<ProbeBudget::maxMilliseconds) {
-            file.read(reinterpret_cast<char*>(buffer.data()),static_cast<std::streamsize>(buffer.size()));
-            const auto bytes=file.gcount();
-            if (bytes<=0) break;
+        unsigned readLimit = ProbeBudget::maxReads;
+        while (budget.reads<readLimit && GetTickCount64()-start<ProbeBudget::maxMilliseconds) {
+            LARGE_INTEGER offset{};
+            offset.QuadPart=static_cast<LONGLONG>(at);
+            DWORD bytes{};
+            const auto requested=static_cast<DWORD>(std::min<std::uint64_t>(length-at,buffer.size()));
+            if(!SetFilePointerEx(file,offset,nullptr,FILE_BEGIN) ||
+                !ReadFile(file,buffer.data(),requested,&bytes,nullptr) || bytes!=requested) {
+                budget.limited=true;
+                return false;
+            }
+            // ISO BMFF metadata may follow the media data. Allow the duration
+            // worker eight extra blocks to finish identification after a tail
+            // seek. Do not change the automatic routing or elapsed-time limits.
+            if (durationOnly && !budget.reads && bytes>=12 &&
+                std::memcmp(buffer.data()+4,"ftyp",4)==0)
+                readLimit = ProbeBudget::maxReads + 8;
             ++budget.reads; budget.bytesRead+=static_cast<unsigned>(bytes); at+=bytes;
             const auto state=api.bufferContinue(handle,buffer.data(),static_cast<std::size_t>(bytes));
             if (state&8) { complete=true; break; } // MediaInfo's finished flag
             const auto next=api.bufferSeek(handle);
             if (next!=UINT64_MAX && next!=at) {
                 if (next>=length) break;
-                file.clear(); file.seekg(static_cast<std::streamoff>(next));
-                if (!file) break;
                 api.bufferInit(handle,length,next); at=next;
             } else if (at==length) { complete=true; break; }
         }
@@ -120,7 +142,7 @@ struct MediaProbe::Impl {
 };
 MediaProbe::MediaProbe(std::filesystem::path runtime):impl_(std::make_unique<Impl>(std::move(runtime))){}
 MediaProbe::~MediaProbe()=default;
-MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters, ProbeBudget* budget, bool durationOnly){
+MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters, ProbeBudget* budget, bool durationOnly, void* borrowedFile){
     MediaDetails result;
     const auto start=GetTickCount64();
     const auto text=path.wstring();
@@ -131,7 +153,8 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
         const auto full=std::filesystem::absolute(path,error);
         if (error || GetDriveTypeW(full.root_path().c_str())==DRIVE_REMOTE) return result;
     }
-    if(!std::filesystem::is_regular_file(path,error)||error){result.error=L"The media file is unavailable.";return result;}
+    if (borrowedFile && !budget) return result;
+    if(!borrowedFile && (!std::filesystem::is_regular_file(path,error)||error)){result.error=L"The media file is unavailable.";return result;}
     try {
         std::call_once(impl_->initialization,[this]{impl_->load();});
         const auto& api=impl_->api;
@@ -139,7 +162,7 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
         std::unique_ptr<void,decltype(deleter)> handle(api.create(),deleter);
         if(!handle)throw std::runtime_error("Could not allocate metadata reader.");
         api.option(handle.get(),L"ParseSpeed",L"0.0");
-        const bool opened=budget ? impl_->inspectBuffer(handle.get(),path,*budget,start)
+        const bool opened=budget ? impl_->inspectBuffer(handle.get(),path,*budget,start,borrowedFile,durationOnly)
                                  : api.open(handle.get(),text.c_str())!=0;
         if(!opened){result.error=L"No readable media metadata was found.";return result;}
         auto get=[&](MediaInfo_stream_C kind,const wchar_t* key,size_t index=0){
@@ -147,7 +170,11 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
             if (!value) return std::wstring{};
             return budget ? std::wstring(value,navigation::boundedLength(value,256)) : std::wstring(value);
         };
-        result.durationMilliseconds=get(MediaInfo_Stream_General,L"Duration");
+        // Finalizing a partial buffer may synthesize a duration from the
+        // bitrate of just the intro. That is not a measured end timestamp.
+        // Retain the bounded format evidence, never cache this estimate.
+        if (!budget || !budget->limited)
+            result.durationMilliseconds=get(MediaInfo_Stream_General,L"Duration");
         if (durationOnly) {
             result.available=!result.durationMilliseconds.empty();
             return result;

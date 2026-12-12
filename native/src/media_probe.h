@@ -44,7 +44,9 @@ public:
     ~MediaProbe();
     MediaProbe(const MediaProbe&)=delete;
     MediaProbe& operator=(const MediaProbe&)=delete;
-    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false, ProbeBudget* budget=nullptr, bool durationOnly=false);
+    // A borrowed file must be a synchronous disk reader reserved for this
+    // call. Its position may change. Never reopen its path to obtain bytes.
+    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false, ProbeBudget* budget=nullptr, bool durationOnly=false, void* borrowedFile=nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

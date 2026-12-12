@@ -119,6 +119,7 @@ pub struct BrowserData {
 
 pub struct Browser {
     pub data: BrowserData,
+    caches_parked: bool,
     gallery_cache: RefCell<projection::GalleryCache>,
     queue_cache: projection::QueueCache,
     pub(crate) gallery_trace: Option<(u64, usize, usize)>,
@@ -145,6 +146,7 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             data: BrowserData::default(),
+            caches_parked: false,
             gallery_cache: RefCell::default(),
             queue_cache: projection::QueueCache::default(),
             gallery_trace: None,
@@ -406,6 +408,34 @@ impl MediaApp {
         }
     }
 
+    // The gallery and Home covers are never displayed in Now Playing. Release
+    // their decoded pixels and GPUI atlas entries once, on the transition.
+    // A later return requests the same source-quality thumbnails on demand.
+    pub(crate) fn sync_library_cache(&mut self, cx: &mut Context<Self>) {
+        if self.browser.caches_parked == self.now_playing {
+            return;
+        }
+        self.browser.caches_parked = self.now_playing;
+        if !self.now_playing {
+            return;
+        }
+        self.browser.release_projections();
+        // Do not permit an old thumbnail task to publish if the user switches
+        // pages again while it runs. Its slot stays occupied until completion.
+        self.thumbnail_requests.epoch = self.thumbnail_requests.epoch.wrapping_add(1);
+        self.thumbnail_policy = Default::default();
+        if !self.thumbnails.is_empty() {
+            let retired = std::mem::take(&mut self.thumbnails);
+            // During render the current window is absent from App.windows.
+            // Defer until its atlas is reachable too.
+            cx.defer(move |cx| {
+                for image in retired.into_values().flatten() {
+                    cx.drop_image(image, None);
+                }
+            });
+        }
+    }
+
     pub(crate) fn refresh_libraries(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.options.profile.clone() else {
             return;
@@ -415,17 +445,20 @@ impl MediaApp {
             return;
         }
         self.browser.scanning = true;
+        let scan_sort = self.browser.sort;
         cx.spawn(async move |view, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let snapshot = library::snapshot(&profile)?;
-                    let items = |paths: Vec<PathBuf>| paths.into_iter().map(MediaItem::new).collect::<Vec<_>>();
-                    let music = items(snapshot.music);
-                    let videos = items(snapshot.videos);
+                    let snapshot = library::snapshot_items(&profile)?;
+                    let mut music = snapshot.music;
+                    let mut videos = snapshot.videos;
                     let locations = snapshot.locations;
                     let playlists = snapshot.playlists;
                     let video_folders = folders::index(&locations[1], &videos);
+                    // Keep large, comparator-heavy sorts off the UI thread.
+                    MediaItem::sort(&mut music, scan_sort);
+                    MediaItem::sort(&mut videos, scan_sort);
                     let warning = snapshot.partial.then(|| {
                         let suffix = if snapshot.truncated {
                             " The scan reached its limit. Choose fewer or smaller folders."
@@ -476,8 +509,10 @@ impl MediaApp {
                             "The library scan returned partial results.", warning.into(),
                         ));
                     }
-                    MediaItem::sort(&mut data.music, browser.sort);
-                    MediaItem::sort(&mut data.videos, browser.sort);
+                    if scan_sort != browser.sort {
+                        MediaItem::sort(&mut data.music, browser.sort);
+                        MediaItem::sort(&mut data.videos, browser.sort);
+                    }
                     if !browser.selected.is_empty() {
                         let present: HashSet<_> = data
                             .music

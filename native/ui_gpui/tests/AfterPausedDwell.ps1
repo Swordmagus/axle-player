@@ -69,6 +69,39 @@ function Read-MenuRowPixels($bounds,[switch]$Closed){
         bounds=@($left,$top,$width,$height)}
 }
 Confirm-PlayerForeground -Expose
+if($DragTitle){
+    $viewBox=(Find-Control 'View' -Type $item -Enabled).Current.BoundingRectangle
+    $minBox=(Find-Control 'Minimize' -Type $button -Enabled).Current.BoundingRectangle
+    if($minBox.Left-$viewBox.Right -lt 32*$scale){throw 'No blank caption space for an owned drag.'}
+    $xx=[int](($minBox.Left+$viewBox.Right)/2)
+    $yy=[int]($minBox.Top+$minBox.Height/2)
+    $original=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
+    if([GpuiWindowKeys]::HitCode($handle,$player.Id,$xx,$yy) -ne 2){throw 'Expected an actual HTCAPTION hit.'}
+    $held=[GpuiWindowKeys]::BeginScrub($handle,$player.Id,$xx,$yy)
+    if(!$held){throw 'Title drag did not acquire the verified player.'}
+    try{
+        Start-Sleep -Milliseconds 110
+        for($step=1;$step -le 22;$step++){
+            if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id) -or
+              [GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,($xx+5*$step),($yy+2*$step)) -ne $handle){
+                throw 'Lost the owner during the real drag.'
+            }
+            Start-Sleep -Milliseconds 17
+        }
+    }finally{[GpuiWindowKeys]::EndScrub()}
+    Start-Sleep -Milliseconds 230
+    $dragged=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
+    $proof.titleDrag=@{before=$original;after=$dragged}
+    # UIA reports screen coordinates. Capture crops and the next pointer move
+    # must use the actual new client origin even when width and height match.
+    $box=$dragged
+    $cxScreen=[int](($box[0]+$box[2])/2)
+    $cyScreen=[int](($box[1]+$box[3])/2)
+    if([Math]::Abs($dragged[0]-$original[0]) -lt 50 -or
+        $dragged[2]-$dragged[0] -ne $original[2]-$original[0] -or
+        $dragged[3]-$dragged[1] -ne $original[3]-$original[1]){throw 'Title drag did not move the unchanged client.'}
+    $proof.checks.Add('Physical title drag moved the client without changing either dimension')
+}
 Reveal-Transport
 $null=Wait-For {Find-Control 'Play' -Type $button} 'paused glyph after the background dwell'
 $returned=Get-PaintedGlyph 'Play' 'returned-paused'
@@ -129,10 +162,18 @@ foreach($heading in 'Media','Playback','Audio','Video','Subtitle','View'){
     if(!$entry){throw "No visible row to sample for $heading."}
     $rowName=$entry.Current.Name
     $rowBox=Wait-For {
-        $first=$entry.Current.BoundingRectangle
+        # The flyout window can be recreated while its reveal animation settles.
+        # Keep the same row name and owner when reacquiring the accessible node.
+        $live=Find-Control $heading -Type $menu
+        if(!$live){return}
+        $row=$live.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$rowName))
+        if(!$row -or $row.Current.ProcessId -ne $player.Id){return}
+        $first=$row.Current.BoundingRectangle
+        if(!$first -or $first.IsEmpty){return}
         Start-Sleep -Milliseconds 45
-        $next=$entry.Current.BoundingRectangle
-        if($first.Equals($next) -and $next.Top -ge $headingBounds.Bottom-1 -and
+        $next=$row.Current.BoundingRectangle
+        if($next -and $first.Equals($next) -and $next.Top -ge $headingBounds.Bottom-1 -and
            $next.Left -ge $box[0] -and $next.Right -le $box[2] -and $next.Bottom -le $box[3]){return $next}
     } "stable $heading row below the title bar"
     $openPixels=Wait-For {

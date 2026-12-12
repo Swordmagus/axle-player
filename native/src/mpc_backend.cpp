@@ -2,6 +2,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "mpc_backend.h"
+#include "audio_reference.h"
 #include "mpc_backend_composition.h"
 #include "mpc_picture_clock.h"
 #include "mpc_video_tracks.h"
@@ -718,6 +719,12 @@ class MpcBackend final:public Backend {
         // with PCM time stretching. DirectSound can stall the graph at
         // 4x. An explicitly configured renderer or endpoint stays in charge.
         if (useDefaultAudio) line+=L" /audiorenderer 3";
+        // Seed the private process before the first sample. Later changes
+        // continue through the acknowledged slave commands.
+        if (!pendingSettings_) {
+            line+=L" /volume "+std::to_wstring(desiredVolume_);
+            if (desiredMute_) line+=L" /mute";
+        }
         STARTUPINFOW startup{};
         startup.cb=sizeof(startup);
         startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_FORCEOFFFEEDBACK;
@@ -1664,7 +1671,7 @@ public:
         dispatchingSeek_=false;
     }
     void volume(int value) override {
-        desiredVolume_=std::clamp(value,0,100);
+        desiredVolume_=audio_reference::percent(value);
         if (!player_) state_.volume=desiredVolume_;
         if (loaded_ && !shuttingDown_) { updateStatus(SET_VOLUME,std::to_wstring(desiredVolume_)); updateStatus(GET_VOLUME); }
     }

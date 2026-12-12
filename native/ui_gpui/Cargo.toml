@@ -8,6 +8,7 @@ build = false
 [dependencies]
 media-player-client = { path = "../playback_client" }
 anyhow = "1"
+futures-channel = "=0.3.34"
 gpui = { path = "../../zed/crates/gpui", default-features = false, features = ["windows-manifest"] }
 gpui_windows = { path = "../../zed/crates/gpui_windows", default-features = false }
 image = { version = "=0.25.10", default-features = false }

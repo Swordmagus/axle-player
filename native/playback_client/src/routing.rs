@@ -1,6 +1,6 @@
 //! Source eligibility for the native engines shipped with this player.
 use crate::Engine;
-pub use crate::source_evidence::{probe_local, ProbeStatus, SourceEvidence};
+pub use crate::source_evidence::{probe_local, probe_open_local, ProbeStatus, SourceEvidence};
 pub use crate::output_evidence::OutputEvidence;
 use std::path::Path;
 
@@ -58,6 +58,15 @@ pub struct Route {
     pub reason: &'static str,
 }
 
+impl Route {
+    /// Only installed, distinct, eligible engines count as launch candidates.
+    /// The controller can try the alternative after a typed startup failure.
+    /// The external compatibility player is never a silent third attempt.
+    pub fn order(self) -> impl Iterator<Item = Engine> {
+        std::iter::once(self.engine).chain(self.alternative.filter(|e| *e != self.engine))
+    }
+}
+
 pub fn select(source: SourceKind, pinned: Option<Engine>, installed: &[Engine]) -> Option<Route> {
     select_with(source, pinned, installed, &SourceEvidence::default())
 }
@@ -105,6 +114,66 @@ pub fn select_for_output(source: SourceKind, pinned: Option<Engine>, installed: 
 mod tests {
     use super::*;
     use Engine::*;
+    #[test]
+    fn bounded_bdav_and_av1_headers_drive_qualified_hdr_without_inventing_dv() {
+        let hdr = OutputEvidence::from_windows(Some((12, 10, 1, 1)));
+        let sdr = OutputEvidence::from_windows(Some((0, 8, 1, 0)));
+        for (container, videos, codec) in [("BDAV", 2, "HEVC"), ("MPEG-4", 1, "AV1")] {
+            let video = SourceEvidence {
+                status: ProbeStatus::Limited, reads: 16, bytes: 1_048_576, videos,
+                selected_video: Some(0), container: container.into(), codec: codec.into(),
+                width: 3840, height: 2160, depth: 10, pq: true, transfer: "PQ".into(),
+                primaries: "BT.2020".into(), hdr_compatibility: "HDR10".into(),
+                ..Default::default()
+            };
+            let select = |e: &SourceEvidence, output| select_for_output(
+                SourceKind::Local, None, &Engine::ALL, e, output
+            ).unwrap();
+            assert_eq!(select(&video, hdr).order().collect::<Vec<_>>(), [MpcNative, Vlc]);
+            assert_eq!(select(&video, hdr).reason, "source-hdr10");
+            assert_eq!(select(&video, sdr).reason, "source-hdr-on-sdr");
+            assert!(video.trace().contains("probe_scope=bounded-hdr-header"));
+            assert!(!video.presentation(MpcNative, hdr).contains("Dolby Vision"));
+            for depth in [8, 10, 12] {
+                let mut incomplete = video.clone();
+                incomplete.depth = depth;
+                assert_eq!(incomplete.qualified_video(), depth >= 10);
+                incomplete.height = 0;
+                assert_eq!(select(&incomplete, hdr).reason, "ordinary-local");
+            }
+            let mut conflicting = video.clone();
+            conflicting.hlg = true;
+            assert!(!conflicting.qualified_video());
+            let mut other = video.clone();
+            other.videos = 2;
+            other.container = "Matroska".into();
+            assert!(!other.qualified_video());
+            other = video;
+            other.encrypted = true;
+            assert!(select_for_output(SourceKind::Local, None, &Engine::ALL, &other, hdr).is_none());
+        }
+    }
+
+    #[test]
+    fn every_automatic_candidate_has_a_winning_case_and_replay_is_deterministic() {
+        let mut winners = Vec::new();
+        for subset in 0..8 {
+            let installed: Vec<_> = Engine::ALL.into_iter().enumerate()
+                .filter_map(|(i, e)| (subset & (1 << i) != 0).then_some(e)).collect();
+            for source in [SourceKind::Local, SourceKind::Dvd, SourceKind::Address,
+                SourceKind::Share, SourceKind::SharedDvd, SourceKind::UnsupportedDvd] {
+                let Some(route) = select(source, None, &installed) else { continue };
+                let replay = select(source, None, &installed).unwrap();
+                assert!(route.order().eq(replay.order()));
+                assert!(route.order().all(|e| installed.contains(&e) && e != Mpc && source.accepts(e)));
+                assert_ne!(route.alternative, Some(route.engine));
+                if subset == 7 && !winners.contains(&route.engine) {
+                    winners.push(route.engine);
+                }
+            }
+        }
+        assert_eq!(winners, [Vlc, MpcNative]);
+    }
     #[test]
     fn monitor_mode_changes_the_hdr_route_without_changing_manual_or_ordinary_playback() {
         let mut video = SourceEvidence {

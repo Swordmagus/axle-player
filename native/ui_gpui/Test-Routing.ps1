@@ -76,10 +76,13 @@ public static class RoutingWindow {
 $pins=[ordered]@{}
 foreach($inputFile in $PSCommandPath,$receipt,$fixturePath){$pins[$inputFile]=(Get-FileHash -LiteralPath $inputFile).Hash}
 $pins[$build.shell]=$build.shellSha256
-$pins[$build.componentPackage.shell]=$build.shellSha256
 $pins[$build.worker]=$build.workerSha256
 $pins[(Join-Path (Split-Path $build.shell) 'MediaPlayer.PlaybackBridge.dll')]=$build.bridgeSha256
-$pins[(Join-Path (Split-Path $build.componentPackage.shell) 'MediaPlayer.PlaybackBridge.dll')]=$build.bridgeSha256
+if($Cases -contains 'Portable' -or $Cases -contains 'PortableNetwork'){
+    if(!$build.componentPackage.shell){throw 'Portable cases require the component package in this receipt.'}
+    $pins[$build.componentPackage.shell]=$build.shellSha256
+    $pins[(Join-Path (Split-Path $build.componentPackage.shell) 'MediaPlayer.PlaybackBridge.dll')]=$build.bridgeSha256
+}
 if($Cases -contains 'Tracker'){
     Pin $fixturePath 'ABC6D0C3DAC6ED067457F0F5203286171BB4196889D18435A1331A4383E8450E'
     $vlcRoot=[IO.Path]::GetFullPath((Join-Path (Split-Path $build.shell) '../../runtimes/vlc-x64'))
@@ -192,7 +195,12 @@ foreach($name in $Cases){
         $lines=@($text -split '\r?\n');$run.attempts=@($lines|Where-Object {$_ -like 'route attempt *'})
         if($name -eq 'HdrRemux'){
             $decisions=@($lines|Where-Object {$_ -like 'route decision *'})
-            if($decisions.Count -ne 1 -or $decisions[0] -notmatch 'probe=Observed ' -or
+            $complete=($decisions.Count -eq 1 -and $decisions[0] -match 'probe=Observed ')
+            $bounded=($decisions.Count -eq 1 -and $decisions[0] -match 'probe=Limited ' -and
+                $decisions[0] -match 'probe_scope=bounded-hdr-header\b' -and
+                $decisions[0] -match 'bytes=(\d+) reads=(\d+)' -and
+                [long]$Matches[1] -gt 0 -and [long]$Matches[1] -le 1048576 -and [int]$Matches[2] -in 1..16)
+            if((!$complete -and !$bounded) -or
                 $decisions[0] -notmatch 'size=3840x2160 depth=10 ' -or $decisions[0] -notmatch 'hdr10_base=HDR10-signalled '){
                 throw 'Automatic routing did not identify the real 4K HDR10 remux.'
             }

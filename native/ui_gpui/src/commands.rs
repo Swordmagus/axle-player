@@ -1,4 +1,4 @@
-//! Library and settings actions after owner, modal and menu validation.
+//! Player, library and settings actions after owner, modal and menu validation.
 use super::*;
 
 impl MediaApp {
@@ -180,6 +180,189 @@ impl MediaApp {
                 self.enqueue(self.browser.card_media(self.page, card), next);
             }
             _ => unreachable!("validated command group"),
+        }
+    }
+
+    pub(super) fn toggle_menu(&mut self, menu: Menu, previous_anchor: Option<Menu>, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_menu();
+        if previous_anchor != Some(menu) {
+            if let Menu::Playlist(row) = menu {
+                if self.browser.playlist_selection(row).is_none() {
+                    self.playlist_action(row, PlaylistAction::Select, window, cx);
+                }
+                if self.browser.playlist_selection(row).is_some()
+                    && self.page == Page::Playlists
+                    && !self.now_playing
+                {
+                    self.prepare_menu(menu);
+                }
+            } else {
+                self.prepare_menu(menu);
+            }
+        }
+    }
+
+    pub(super) fn enter_submenu(&mut self, menu: Menu, previous_menu: Option<Menu>) {
+        if let Some(parent) = previous_menu
+            && parent != menu
+        {
+            self.menu_parents.push(MenuParent {
+                menu: parent,
+                row: self.menu_index.unwrap_or(0),
+                generation: self.menu_generation,
+                opened_at: self.menu_opened_at,
+            });
+        }
+        self.prepare_menu(menu);
+    }
+
+    pub(super) fn select_track(&mut self, generation: u64, action: Action, id: i32) {
+        let accepted = self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.session_command(generation, action, id.into()));
+        self.options
+            .record(&format!("command {action:?} {id} accepted {accepted}"));
+        if accepted {
+            self.watch_track_change(generation, action, id);
+        } else {
+            self.error = Some(self.reports.issue("playback", "MediaApp::select_track", "That track is no longer available."));
+        }
+    }
+
+    pub(super) fn set_caption_style(&mut self, style: CaptionStyle) {
+        if self
+            .appearance
+            .set_captions(self.options.profile.as_deref(), style)
+            .is_err()
+        {
+            self.error = Some(self.reports.issue("playback", "MediaApp::set_caption_style", "Could not save the subtitle style."));
+        }
+    }
+
+    pub(super) fn open_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = &self.current {
+            let mut fields = vec![("Location", path.display().to_string()),
+                ("Duration", controls::clock(self.state.duration))];
+            if self.state.extent != 0 {
+                fields.push(("Resolution", format!("{} × {}", self.state.extent >> 16, self.state.extent & 0xffff)));
+            }
+            if let Some(explanation) = self.route_work.explanation(self.engine) {
+                fields.push(("Playback route", explanation));
+            }
+            if let Some((output, presentation)) = self.describe_presentation() {
+                fields.push(("Current Windows display", output));
+                fields.push(("Source presentation", presentation));
+            }
+            self.show_properties("Media properties", fields, window, cx);
+        }
+    }
+
+    pub(super) fn open_equalizer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.state.generation;
+        let settings = self
+            .confirmed_equalizer
+            .filter(|(confirmed, _)| *confirmed == generation)
+            .map_or_else(EqualizerConfig::default, |(_, settings)| settings);
+        self.equalizer = Some(EqualizerPanel {
+            generation,
+            settings,
+            advanced: false,
+            linked: true,
+            preset_open: false,
+            drag_lane: None,
+            pending: false,
+            error: false,
+        });
+        window.focus(&self.equalizer_focus, cx);
+    }
+
+    pub(super) fn edit_equalizer(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.equalizer.as_mut().filter(|editor| !editor.pending) {
+            match command {
+                Command::EqToggle => editor.settings.enabled ^= 1,
+                Command::EqGain(lane, gain) => editor.set_gain(lane, gain),
+                Command::EqLink => editor.linked = !editor.linked,
+                Command::EqAdvanced => editor.advanced = !editor.advanced,
+                Command::EqPreset => editor.preset_open = !editor.preset_open,
+                Command::EqReset => {
+                    editor.preset_open = false;
+                    editor.settings.preamp = 0;
+                    editor.settings.bands = [0; 10];
+                }
+                Command::EqApply => {
+                    editor.pending = self.player.as_ref().is_some_and(|player| {
+                        player.apply_equalizer(editor.generation, &editor.settings)
+                    });
+                    editor.error = !editor.pending;
+                }
+                Command::EqClose => {
+                    self.equalizer = None;
+                    window.focus(&self.focus, cx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn toggle_playing_page(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_scrub(cx);
+        if self.current.is_some() {
+            self.now_playing = matches!(command, Command::ShowPlaying) || !self.now_playing;
+            if !self.now_playing {
+                self.restore_mini(window);
+            }
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(super) fn request_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Focus the persistent root before the initiating button
+        // disappears. F11 and Escape must work in the new mode.
+        window.focus(&self.focus, cx);
+        if !window.is_fullscreen() && self.current.is_some() {
+            self.now_playing = true;
+        }
+        self.cancel_scrub(cx);
+        self.chrome_protected_until = Instant::now() + Duration::from_millis(500);
+        window.toggle_fullscreen();
+        self.options.record("fullscreen-request");
+    }
+
+    pub(super) fn toggle_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_scrub(cx);
+        if !window.is_fullscreen() {
+            window.focus(&self.focus, cx);
+            if self.compact_restore.is_some() {
+                self.restore_mini(window);
+            } else {
+                self.compact_restore = Some(window.viewport_size());
+                self.now_playing = true;
+                window.resize(size(px(450.0), px(300.0)));
+            }
+        }
+    }
+
+    pub(super) fn toggle_pin(&mut self) {
+        let pinned = !self.pinned;
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|player| player.set_window_pin(pinned))
+        {
+            self.pinned = pinned;
+        }
+    }
+
+    pub(super) fn invoke_navigation(&mut self, kind: NavigationKind, id: i32) {
+        if let (Some(player), Some(choices)) = (&self.player, &self.navigation) {
+            let accepted = player.navigate(choices, kind, id);
+            if !accepted {
+                self.error = Some(self.reports.issue("playback", "MediaApp::invoke_navigation", "That navigation choice is no longer available"));
+            }
+            self.options
+                .record(&format!("navigation {kind:?} {id} accepted {accepted}"));
+            self.next_navigation = Instant::now();
         }
     }
 }

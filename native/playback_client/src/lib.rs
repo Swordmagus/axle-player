@@ -15,4 +15,4 @@ pub mod viewport;
 
 pub use model::*;
 pub use native_diagnostic::NativeDiagnostic;
-pub use session::Player;
+pub use session::{ActiveFormats, Player};
