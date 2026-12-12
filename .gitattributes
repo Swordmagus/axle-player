@@ -27,3 +27,4 @@ native/tests/library_tests.cpp text eol=lf
 native/src/audio_reference.h text eol=lf
 native/src/local_read_policy.h text eol=lf
 native/tests/audio_reference_tests.cpp text eol=lf
+native/src/audio_endpoint.h text eol=lf

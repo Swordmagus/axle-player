@@ -1,6 +1,7 @@
 // clang-format off
 #include "directshow_backend.h"
 #include "audio_reference.h"
+#include "audio_endpoint.h"
 #include "local_read_policy.h"
 #include "directshow_command_queue.h"
 #include "backend_debug.h"
@@ -54,30 +55,6 @@ template <class T> struct Release {
   }
 };
 template <class T> using Com = std::unique_ptr<T, Release<T>>;
-// Read the actual shared format. Never change an endpoint or the mixer.
-// Leave the decoder native if default device roles disagree or are unavailable.
-bool stereoEndpoint() noexcept {
-  IMMDeviceEnumerator *raw = nullptr;
-  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&raw))) || !raw) return false;
-  Com<IMMDeviceEnumerator> devices(raw);
-  for (auto role : {eConsole, eMultimedia}) {
-    IMMDevice *dev = nullptr;
-    if (FAILED(devices->GetDefaultAudioEndpoint(eRender, role, &dev)) || !dev) return false;
-    Com<IMMDevice> device(dev);
-    IAudioClient *client = nullptr;
-    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
-                                reinterpret_cast<void **>(&client))) || !client) return false;
-    Com<IAudioClient> owner(client);
-    WAVEFORMATEX *format = nullptr;
-    if (FAILED(client->GetMixFormat(&format)) || !format) return false;
-    const auto channels = format->nChannels;
-    CoTaskMemFree(format);
-    if (channels != 2) return false;
-  }
-  return true;
-}
-
 struct Module {
   HMODULE value;
   explicit Module(HMODULE p) : value(p) {}
@@ -301,7 +278,7 @@ struct NativeGraph {
     const bool decoded = status->GetDecodeDetails(nullptr, nullptr, &channels, nullptr, &mask) == S_OK;
     if (decoded && mask) layoutChecks = 0;
     const auto levels = decoded ? audio_reference::surroundLevel(channels, mask) : 0;
-    const auto surround = levels && stereoEndpoint() ? levels : 0;
+    const auto surround = levels && audio_endpoint::stereoDefaults() ? levels : 0;
     if (!surround && !stereoFold) return;
     auto settings = query<ILAVAudioSettings>(audio.get(), IID_ILAVAudioSettings);
     if (stereoFold) {

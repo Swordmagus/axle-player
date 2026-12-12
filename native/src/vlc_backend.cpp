@@ -1,5 +1,6 @@
 #include "vlc_backend.h"
 #include "audio_reference.h"
+#include "audio_endpoint.h"
 #include "local_read_policy.h"
 #include "backend_runtime.h"
 #include "utf_conversion.h"
@@ -215,10 +216,16 @@ struct VlcBackend::Impl {
             // File modification times may differ after materializing its private cache.
             , "--no-plugins-scan"
 #endif
+            // VLC 3 otherwise inserts its own binaural effect when mmdevice
+            // detects headphones. Use the ordinary matrix on verified stereo
+            // headsets only. Other endpoints keep normal format negotiation.
+            , "--stereo-mode=1"
         };
         // VLC 3 set_hwnd() later clears per-player hw/vout overrides (lib/media_player.c:1222).
         // These are instance defaults; actual embedded output is selected by VLC's module loader.
-        instance = api.libvlc_new(static_cast<int>(std::size(arguments)), arguments);
+        const int argc = static_cast<int>(std::size(arguments)) -
+            (audio_endpoint::stereoHeadphones() ? 0 : 1);
+        instance = api.libvlc_new(argc, arguments);
         if (!instance) throw std::runtime_error(utf8(api.error(L"VLC initialization failed.")));
         version = wide(api.libvlc_get_version());
     }
