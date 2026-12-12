@@ -1,5 +1,6 @@
 #include "isolated_vlc_backend.h"
 #include "backend_debug.h"
+#include "backend_runtime.h"
 #include "vlc_composition_contract.h"
 #include "vlc_worker_protocol.h"
 #include "vlc_worker_request_queue.h"
@@ -264,6 +265,20 @@ class IsolatedVlcBackend final:public Backend {
         return DefWindowProcW(window,message,wp,lp);
     }
     void rejectProtocol() {std::lock_guard lock(mutex_);++diagnostics_.protocolRejected;}
+    diagnostic::Origin workerErrorOrigin() const {
+        // The legacy worker error packet has no category. Check the same
+        // app-local requirements as VlcBackend::open on this IPC thread.
+        // Neither decoder messages nor the media path influence routing.
+        for (const auto* component : {L"libvlc.dll", L"libvlccore.dll", L"plugins"}) {
+            const auto path = runtime_ / component;
+            if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                const auto code = GetLastError();
+                if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
+                    return MEDIA_ORIGIN(runtimeMissing).with(diagnostic::Code::win32, code);
+            }
+        }
+        return MEDIA_ORIGIN(workerReported);
+    }
     LRESULT receive(HWND sender,const COPYDATASTRUCT* data) noexcept {
         try {
             if(!data || data->dwData!=wire::magic || !data->lpData || data->cbData>wire::maxPacketBytes ||
@@ -309,7 +324,7 @@ class IsolatedVlcBackend final:public Backend {
             }
             if(packet->op==wire::Op::status) {
                 auto observed=wire::readStatus(packet->payload);
-                if (observed.status==Status::error) observed.origin=MEDIA_ORIGIN(workerReported);
+                if (observed.status==Status::error) observed.origin=workerErrorOrigin();
                 std::lock_guard lock(mutex_);
                 if(!closing_.load()) {
                     if (observed.origin) diagnosticSink_.publish(observed.origin);
@@ -364,10 +379,11 @@ class IsolatedVlcBackend final:public Backend {
             }
             if(packet->op==wire::Op::error) {
                 wire::Reader in(packet->payload);auto error=in.string();in.done();
+                const auto origin=workerErrorOrigin();
                 std::lock_guard lock(mutex_);
                 if (!closing_.load()) {
                     state_.status=Status::error;
-                    state_.origin=MEDIA_ORIGIN(workerReported);
+                    state_.origin=origin;
                     diagnosticSink_.publish(state_.origin);
                     state_.error=std::move(error);
                     notificationPending_=true;
@@ -411,6 +427,9 @@ class IsolatedVlcBackend final:public Backend {
     }
     bool enqueue(wire::Op operation,std::vector<std::uint8_t> payload={}) {
         return submit(operation,std::move(payload)).has_value();
+    }
+    static CommandAdmission admission(std::optional<std::uint64_t> request) {
+        return request ? CommandAdmission{Admission::queued,0,*request} : CommandAdmission{};
     }
     std::optional<wire::AckRecord> optionalResultLocked(std::uint64_t request,wire::Op operation) {
         if(auto index=optionalIndex(operation);index && optionalResults_[*index] &&
@@ -558,8 +577,18 @@ class IsolatedVlcBackend final:public Backend {
         startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_FORCEOFFFEEDBACK;
         startup.wShowWindow=SW_HIDE;
         PROCESS_INFORMATION child{};
+        std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(
+            GetEnvironmentStringsW(), &FreeEnvironmentStringsW);
+        if (!inherited) {
+            const auto code = GetLastError();
+            failure(L"Cannot prepare the isolated VLC environment.",
+                    MEDIA_ORIGIN(workerTransport).with(diagnostic::Code::win32, code));
+            return false;
+        }
+        auto environment = backend_runtime::vlcChildEnvironment(inherited.get());
+        inherited.reset();
         if(!CreateProcessW(executable_.c_str(),line.data(),nullptr,nullptr,FALSE,
-            CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT,nullptr,executable_.parent_path().c_str(),&startup,&child)) {
+            CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT,environment.data(),executable_.parent_path().c_str(),&startup,&child)) {
             const auto code=GetLastError();
             failure(L"Cannot launch the isolated VLC worker ("+std::to_wstring(code)+L").",MEDIA_ORIGIN(workerLaunch).with(diagnostic::Code::win32,code));return false;
         }
@@ -569,7 +598,7 @@ class IsolatedVlcBackend final:public Backend {
         {std::lock_guard lock(mutex_);diagnostics_.processId=pid_;}
         if(!jobAssigned_) {
             const auto code=GetLastError();terminationSent_=TerminateProcess(process_,ERROR_PROCESS_ABORTED)!=FALSE;CloseHandle(child.hThread);
-            failure(L"Cannot establish exclusive VLC worker job ownership ("+std::to_wstring(code)+L").",MEDIA_ORIGIN(workerLaunch).with(diagnostic::Code::win32,code));
+            failure(L"Cannot establish exclusive VLC worker job ownership ("+std::to_wstring(code)+L").",MEDIA_ORIGIN(workerTransport).with(diagnostic::Code::win32,code));
             closing_.store(true);closeAt_=GetTickCount64();return true;
         }
         if (surface_ && (!DuplicateHandle(GetCurrentProcess(),surface_,process_,&childSurface_,0,FALSE,DUPLICATE_SAME_ACCESS) ||
@@ -657,9 +686,9 @@ class IsolatedVlcBackend final:public Backend {
         try {
             WNDCLASSW type{};type.lpfnWndProc=windowProc;type.hInstance=GetModuleHandleW(nullptr);
             type.lpszClassName=L"MediaPlayer.IsolatedVlc.Ipc.v1";
-            if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) {failure(L"Cannot register the VLC IPC window.",MEDIA_ORIGIN(workerLaunch));finish();return;}
+            if(!RegisterClassW(&type) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) {failure(L"Cannot register the VLC IPC window.",MEDIA_ORIGIN(initialization).with(diagnostic::Code::win32,GetLastError()));finish();return;}
             endpoint_.store(CreateWindowExW(0,type.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,type.hInstance,this));
-            if(!endpoint_.load()) {failure(L"Cannot create the VLC IPC window.",MEDIA_ORIGIN(workerLaunch));finish();return;}
+            if(!endpoint_.load()) {failure(L"Cannot create the VLC IPC window.",MEDIA_ORIGIN(initialization).with(diagnostic::Code::win32,GetLastError()));finish();return;}
             if(!launch()) {
                 if(closing_.load()) {std::lock_guard lock(mutex_);state_.status=Status::stopped;diagnostics_.exitConfirmed=true;}
                 finish();return;
@@ -763,7 +792,7 @@ class IsolatedVlcBackend final:public Backend {
     }
 public:
     IsolatedVlcBackend(std::filesystem::path runtime,std::filesystem::path executable)
-        :runtime_(std::filesystem::absolute(std::move(runtime))),executable_(std::filesystem::absolute(std::move(executable))) {
+        :runtime_(std::move(runtime)),executable_(std::move(executable)) {
         wake_=CreateEventW(nullptr,FALSE,FALSE,nullptr);finished_=CreateEventW(nullptr,TRUE,TRUE,nullptr);
         acknowledged_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if(!wake_ || !finished_ || !acknowledged_) {if(wake_)CloseHandle(wake_);if(finished_)CloseHandle(finished_);if(acknowledged_)CloseHandle(acknowledged_);throw std::runtime_error("Cannot create VLC transport events.");}
@@ -786,8 +815,14 @@ public:
     Capabilities capabilities()const override{return {true,true,true,true,true,false};}
     bool open(const std::wstring& path,HWND video,HWND controller,std::wstring& error) override {
         error.clear();
+        openingOrigin_={};
         std::lock_guard lock(mutex_);
         if(opened_ || closing_.load()){error=L"This VLC worker session cannot be reopened.";return false;}
+        if (!backend_runtime::localPath(runtime_) || !backend_runtime::localPath(executable_)) {
+            openingOrigin_=MEDIA_ORIGIN(workerTransport);
+            error=L"The VLC worker and runtime require absolute local paths.";
+            return false;
+        }
         if(!validText(path) || !windowOwned(video,GetCurrentProcessId()) || !windowOwned(controller,GetCurrentProcessId())) {
             error=L"A source and parent-owned video/controller windows are required.";return false;
         }
@@ -853,6 +888,7 @@ public:
             diagnostics_.exitConfirmed=true;
             SetEvent(finished_);
             state_.status=Status::error;
+            openingOrigin_=MEDIA_ORIGIN(initialization);
             state_.error=error=L"Cannot initialize the isolated VLC session.";
             return false;
         }
@@ -868,56 +904,88 @@ public:
             packet->op!=wire::Op::poll || !packet->payload.empty())return false;
         ++diagnostics_.uiWakeups;return true;
     }
-    bool submitPaused(bool paused) override { return enqueue(paused ? wire::Op::pause : wire::Op::play); }
+    CommandAdmission submitTransport(bool paused) override {
+        std::lock_guard lock(mutex_);
+        if (!opened_ || closing_.load()) return {};
+        const auto id = submitLocked(paused ? wire::Op::pause : wire::Op::play, {}, false);
+        if (!id && (queue_.hasDeferredRelease() || queue_.count() >= wire::RequestQueue::capacity ||
+                    queue_.count() + outstanding_.count() >= outstandingBound)) return {Admission::busy};
+        return admission(id);
+    }
+    bool submitPaused(bool paused) override { return submitTransport(paused); }
     void play() override { submitPaused(false); }
     void pause() override { submitPaused(true); }
-    void stop()override{enqueue(wire::Op::stop);}
-    void seek(double value)override{if(std::isfinite(value)){wire::Writer out;out.f64(std::max(0.0,value));enqueue(wire::Op::seek,out.take());}}
-    bool scrub(double seconds,bool final) override {
-        if(!std::isfinite(seconds)) return false;
+    CommandAdmission submitStop() override { return admission(submit(wire::Op::stop)); }
+    void stop() override { submitStop(); }
+    CommandAdmission submitSeek(double value) override {
+        if(!std::isfinite(value)) return {};
+        wire::Writer out; out.f64(std::max(0.0,value));
+        return admission(submit(wire::Op::seek,out.take()));
+    }
+    void seek(double value) override { submitSeek(value); }
+    CommandAdmission submitScrub(double seconds,bool final) override {
+        if(!std::isfinite(seconds)) return {};
         wire::Writer out; out.f64(std::max(0.,seconds));
         std::lock_guard lock(mutex_);
-        if(!opened_ || closing_.load()) return false;
+        if(!opened_ || closing_.load()) return {};
         auto payload=out.take();
         if(final && queue_.hasDeferredRelease() && !promoteReleaseLocked()) {
             ++diagnostics_.rejected;
-            return false;
+            return {Admission::busy};
         }
         if(final && (queue_.count()>=wire::RequestQueue::capacity+1 ||
                     queue_.count()+outstanding_.count()>=outstandingBound)) {
-            if(!queue_.replacePreview(session_,payload,true) && !queue_.deferRelease(session_,std::move(payload)))
-                return false;
+            const auto sealed=queue_.replacePreview(session_,payload,true);
+            if(!sealed && !queue_.deferRelease(session_,std::move(payload)))
+                return {Admission::busy};
             SetEvent(wake_);
-            return true;
+            return sealed ? admission(sealed) : CommandAdmission{Admission::deferred};
         }
-        return submitLocked(wire::Op::seek,std::move(payload),false,final).has_value();
+        const auto id=submitLocked(wire::Op::seek,std::move(payload),false,final);
+        if(!id && (queue_.hasDeferredRelease() || queue_.count()>=wire::RequestQueue::capacity+unsigned(final) ||
+                   queue_.count()+outstanding_.count()>=outstandingBound)) return {Admission::busy};
+        return admission(id);
     }
-    void volume(int value) override {
+    bool scrub(double seconds,bool final) override { return submitScrub(seconds,final); }
+    CommandAdmission submitVolume(int value) override {
         std::lock_guard lock(mutex_);
-        desiredVolume_=std::clamp(value,0,200);
-        if(!opened_) {state_.volume=desiredVolume_;return;}
-        wire::Writer out;out.i32(desiredVolume_);
-        submitLocked(wire::Op::volume,out.take(),false);
+        value=std::clamp(value,0,200);
+        if(!opened_) {state_.volume=desiredVolume_=value;return {Admission::applied};}
+        wire::Writer out;out.i32(value);
+        const auto result=admission(submitLocked(wire::Op::volume,out.take(),false));
+        if(result) desiredVolume_=value;
+        return result;
     }
-    void mute(bool value) override {
+    void volume(int value) override { submitVolume(value); }
+    CommandAdmission submitMute(bool value) override {
         std::lock_guard lock(mutex_);
-        desiredMute_=value;
-        if(!opened_) {state_.muted=value;return;}
+        if(!opened_) {state_.muted=desiredMute_=value;return {Admission::applied};}
         wire::Writer out;out.boolean(value);
-        submitLocked(wire::Op::mute,out.take(),false);
+        const auto result=admission(submitLocked(wire::Op::mute,out.take(),false));
+        if(result) desiredMute_=value;
+        return result;
     }
-    void rate(double value) override {
-        if(!std::isfinite(value) || value<0.25 || value>4) return;
+    void mute(bool value) override { submitMute(value); }
+    CommandAdmission submitRate(double value) override {
+        if(!validPlaybackRate(value)) return {};
         std::lock_guard lock(mutex_);
-        desiredRate_=value;
-        if(!opened_) {state_.rate=value;return;}
+        if(!opened_) {state_.rate=desiredRate_=value;return {Admission::applied};}
         wire::Writer out;out.f64(value);
-        submitLocked(wire::Op::rate,out.take(),false);
+        const auto result=admission(submitLocked(wire::Op::rate,out.take(),false));
+        if(result) desiredRate_=value;
+        return result;
     }
+    void rate(double value) override { submitRate(value); }
     std::vector<Track> audioTracks()override{std::lock_guard lock(mutex_);return audio_;}
     std::vector<Track> subtitleTracks()override{std::lock_guard lock(mutex_);return subtitles_;}
-    void audioTrack(int id)override{wire::Writer out;out.i32(id);enqueue(wire::Op::audioTrack,out.take());}
-    void subtitleTrack(int id)override{wire::Writer out;out.i32(id);enqueue(wire::Op::subtitleTrack,out.take());}
+    CommandAdmission submitAudioTrack(int id) override {
+        wire::Writer out;out.i32(id);return admission(submit(wire::Op::audioTrack,out.take()));
+    }
+    CommandAdmission submitSubtitleTrack(int id) override {
+        wire::Writer out;out.i32(id);return admission(submit(wire::Op::subtitleTrack,out.take()));
+    }
+    void audioTrack(int id) override { submitAudioTrack(id); }
+    void subtitleTrack(int id) override { submitSubtitleTrack(id); }
     void resize(int width, int height) override {
         std::lock_guard lock(mutex_);
         if(closing_.load()) return;
@@ -929,8 +997,12 @@ public:
     }
     bool addSubtitle(const std::wstring& path)override{return booleanOperation(wire::Op::addSubtitle,path);}
     bool snapshot(const std::wstring& path)override{return booleanOperation(wire::Op::snapshot,path);}
-    void nextFrame()override{enqueue(wire::Op::nextFrame);}
-    void chapter(int direction)override{wire::Writer out;out.i32(direction);enqueue(wire::Op::chapter,out.take());}
+    CommandAdmission submitNextFrame() override { return admission(submit(wire::Op::nextFrame)); }
+    CommandAdmission submitChapter(int direction) override {
+        wire::Writer out;out.i32(direction);return admission(submit(wire::Op::chapter,out.take()));
+    }
+    void nextFrame() override { submitNextFrame(); }
+    void chapter(int direction) override { submitChapter(direction); }
     bool equalizerSupported() const override {
         std::lock_guard lock(mutex_);
         return equalizerSupported_ && diagnostics_.connected && !closing_.load();

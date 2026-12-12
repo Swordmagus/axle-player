@@ -1,7 +1,13 @@
 use super::*;
 use gpui::Task;
 use routing::{OutputEvidence, ProbeStatus, SourceEvidence};
-use std::{collections::VecDeque, os::windows::fs::MetadataExt as _};
+use std::{
+    collections::VecDeque,
+    os::windows::{
+        fs::{MetadataExt as _, OpenOptionsExt as _},
+        io::AsRawHandle as _,
+    },
+};
 
 mod pending;
 use pending::{BUDGET, Pending, observation_in_time};
@@ -41,6 +47,9 @@ impl Request {
 
 #[derive(Eq, PartialEq)]
 struct FileStamp {
+    volume_id: u64,
+    file_id: [u8; 16],
+    change_time: i64,
     created: u64,
     modified: u64,
     length: u64,
@@ -48,8 +57,60 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(path: &Path) -> Option<Self> {
-        let m = fs::metadata(path).ok()?;
+        // File ID protects against a replacement with copied timestamps.
+        // ChangeTime catches same-length edits with restored LastWriteTime.
+        #[repr(C)]
+        struct FileId {
+            volume: u64,
+            id: [u8; 16],
+        }
+        #[repr(C)]
+        struct Basic {
+            times: [i64; 4],
+            attributes: u32,
+        }
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: *mut std::ffi::c_void,
+                kind: i32,
+                buffer: *mut std::ffi::c_void,
+                bytes: u32,
+            ) -> i32;
+        }
+        let file = fs::OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(7)
+            .open(path)
+            .ok()?;
+        let m = file.metadata().ok()?;
+        let mut id = FileId {
+            volume: 0,
+            id: [0; 16],
+        };
+        let mut basic = Basic {
+            times: [0; 4],
+            attributes: 0,
+        };
+        let info = |kind, pointer, size| unsafe {
+            GetFileInformationByHandleEx(file.as_raw_handle(), kind, pointer, size) != 0
+        };
+        if !info(
+            18,
+            (&raw mut id).cast(),
+            std::mem::size_of::<FileId>() as u32,
+        ) || !info(
+            0,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<Basic>() as u32,
+        ) || id.id == [0; 16]
+            || basic.times[3] == 0
+        {
+            return None;
+        }
         m.is_file().then(|| Self {
+            volume_id: id.volume,
+            file_id: id.id,
+            change_time: basic.times[3],
             created: m.creation_time(),
             modified: m.last_write_time(),
             length: m.file_size(),
@@ -98,12 +159,19 @@ pub(super) struct RouteWork {
     pending: Pending<Request>,
     timer: Option<Task<()>>,
     cache: ProbeCache,
+    cache_revision: u64,
+    reader: Option<(u64, Instant)>,
     preparing_mpc: bool,
     prepared_mpc: Option<PathBuf>,
     current: Option<Accepted>,
 }
 
 impl RouteWork {
+    pub(super) fn invalidate_files(&mut self) {
+        self.cache_revision = self.cache_revision.wrapping_add(1);
+        self.cache.0.clear();
+    }
+
     pub(super) fn reason(&self) -> Option<&'static str> {
         self.current.as_ref().map(|accepted| accepted.route.reason)
     }
@@ -157,7 +225,9 @@ impl RouteWork {
 
 impl MediaApp {
     fn window_output(&self) -> OutputEvidence {
-        OutputEvidence::from_windows(gpui_windows::WindowsPlatform::window_output_color(self.hwnd))
+        OutputEvidence::from_windows(gpui_windows::WindowsPlatform::window_output_color(
+            self.hwnd,
+        ))
     }
 
     pub(super) fn automatic_for_current(&self) -> Option<Route> {
@@ -206,6 +276,7 @@ impl MediaApp {
         queue: OpenQueue,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_import();
         let pin = self
             .route_work
             .pending
@@ -310,10 +381,21 @@ impl MediaApp {
             return;
         }
         let path = request.path.clone();
+        let queued = request.started.elapsed();
         if !self.route_work.pending.claim_worker(id) {
+            if let Some((owner, started)) = self.route_work.reader
+                && self.options.trace.is_some()
+            {
+                self.options.record(&format!(
+                    "probe queued id={id} reader={owner} age_us={}",
+                    started.elapsed().as_micros()
+                ));
+            }
             return;
         }
         let runtime = self.options.runtime.clone();
+        let revision = self.route_work.cache_revision;
+        self.route_work.reader = Some((id, Instant::now()));
         let mut cache = std::mem::take(&mut self.route_work.cache);
         let work = cx.background_executor().spawn(async move {
             let (evidence, via) = cache.read(&runtime, &path);
@@ -322,7 +404,18 @@ impl MediaApp {
         cx.spawn(async move |entity, cx| {
             let (cache, evidence, via) = work.await;
             let _ = entity.update(cx, |view, cx| {
-                view.route_work.cache = cache;
+                if let Some((_, started)) = view.route_work.reader.take()
+                    && view.options.trace.is_some()
+                {
+                    view.options.record(&format!(
+                        "probe finished id={id} queued_us={} work_us={}",
+                        queued.as_micros(),
+                        started.elapsed().as_micros()
+                    ));
+                }
+                if view.route_work.cache_revision == revision {
+                    view.route_work.cache = cache;
+                }
                 view.route_work.pending.release_worker(id);
                 view.finish_route(id, evidence, via, cx);
                 view.start_pending_probe(cx);
@@ -344,8 +437,11 @@ impl MediaApp {
                 }
             } else {
                 self.route_work.cancel();
-                self.error =
-                    Some(self.reports.issue("routing", "MediaApp::prepare_route_mpc", "The playback controller rejected the private MPC-HC directory."));
+                self.error = Some(self.reports.issue(
+                    "routing",
+                    "MediaApp::prepare_route_mpc",
+                    "The playback controller rejected the private MPC-HC directory.",
+                ));
                 cx.notify();
             }
             return;
@@ -376,7 +472,12 @@ impl MediaApp {
                     }
                     Err(error) if needed => {
                         view.route_work.cancel();
-                        view.error = Some(view.reports.ui_error("routing", "MediaApp::prepare_route_mpc", "The private MPC-HC runtime could not be prepared.", format!("Could not prepare the private MPC-HC profile. {error}").into()));
+                        view.error = Some(view.reports.ui_error(
+                            "routing",
+                            "MediaApp::prepare_route_mpc",
+                            "The private MPC-HC runtime could not be prepared.",
+                            format!("Could not prepare the private MPC-HC profile. {error}").into(),
+                        ));
                         cx.notify();
                     }
                     Err(_) => {}
@@ -405,6 +506,12 @@ impl MediaApp {
             evidence = SourceEvidence::timed_out(elapsed.as_micros() as u64);
             via = "deadline";
         }
+        if via == "deadline" && self.options.trace.is_some() {
+            let waiting = self.route_work.reader.is_some_and(|(owner, _)| owner != id);
+            self.options.record(&format!(
+                "probe deadline id={id} waiting_for_reader={waiting}"
+            ));
+        }
         let source = request.source();
         if matches!(request.change, Change::Preference(Some(_)))
             && request.pin.is_some()
@@ -427,7 +534,12 @@ impl MediaApp {
                 if self.options.trace.is_some() {
                     self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine=none reason=protected-source {} {}", elapsed.as_micros(), evidence.trace(), output.trace()));
                 }
-                self.error = Some(self.reports.ui_error("routing", "MediaApp::finish_route", "No authorized playback route was available for the source.", reason.into()));
+                self.error = Some(self.reports.ui_error(
+                    "routing",
+                    "MediaApp::finish_route",
+                    "No authorized playback route was available for the source.",
+                    reason.into(),
+                ));
                 self.dismiss_menu();
                 cx.notify();
             } else {
@@ -446,27 +558,8 @@ impl MediaApp {
                 {
                     return;
                 }
-                if !self.accept_source(request.path, request.disc, route, cx) {
+                if !self.accept_source(request.path, request.disc, route, queue, cx) {
                     return;
-                }
-                match queue {
-                    OpenQueue::Replace(paths) => {
-                        self.queue.replace(paths);
-                        self.record_slot("queue-start");
-                        let save = Instant::now();
-                        self.save_queue_profile();
-                        if self.options.trace.is_some() {
-                            self.options.record(&format!(
-                                "route queue_profile_us={}",
-                                save.elapsed().as_micros()
-                            ));
-                        }
-                    }
-                    OpenQueue::Select(slot) => {
-                        self.queue.select(slot);
-                        self.record_slot("queue-start");
-                    }
-                    OpenQueue::Keep => {}
                 }
             }
             Change::Preference(generation) => {
@@ -480,7 +573,11 @@ impl MediaApp {
                         .as_ref()
                         .is_some_and(|p| p.change_engine(route.engine))
                 {
-                    self.error = Some(self.reports.issue("routing", "MediaApp::finish_route", "The playback engine could not switch this source."));
+                    self.error = Some(self.reports.issue(
+                        "routing",
+                        "MediaApp::finish_route",
+                        "The playback engine could not switch this source.",
+                    ));
                     cx.notify();
                     return;
                 }
@@ -511,5 +608,29 @@ impl MediaApp {
         self.pinned_engine = request.pin;
         self.route_work.current = Some(Accepted { route, evidence });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn replacement_with_same_name_length_and_timestamp_invalidates_cached_probe() {
+        let root = PathBuf::from(std::env::var_os("MEDIA_PLAYER_TEST_ROOT").unwrap());
+        let old = root.join("same-name.mp4");
+        let other = root.join("replacement.mp4");
+        fs::write(&old, b"aaaa").unwrap();
+        fs::write(&other, b"bbbb").unwrap();
+        let stamp = fs::metadata(&old).unwrap().modified().unwrap();
+        let replacement = fs::File::options().write(true).open(&other).unwrap();
+        replacement.set_modified(stamp).unwrap();
+        drop(replacement);
+        let before = FileStamp::read(&old).unwrap();
+        fs::rename(&other, &old).unwrap();
+        let after = FileStamp::read(&old).unwrap();
+        assert_eq!(before.length, after.length);
+        assert_eq!(before.modified, after.modified);
+        assert!(before.file_id != after.file_id && before != after);
     }
 }

@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Build-Inputs.ps1"
 $Runtime = (Resolve-Path -LiteralPath $Runtime).ProviderPath
 $Destination = [IO.Path]::GetFullPath($Destination)
 if ($Destination -eq $Runtime) {
@@ -26,13 +27,18 @@ $files = @(
     "$mpcFolder/MPCVR/MpcVideoRenderer64.ax",
     "$mpcFolder/MPCVR/COPYING.txt"
 )
-$files += Get-ChildItem -LiteralPath (Join-Path $Runtime $lavFolder) -File |
-    Where-Object Extension -In '.ax','.dll','.manifest','.txt','.md' |
-    Sort-Object Name |
-    ForEach-Object { "$lavFolder/$($_.Name)" }
-foreach ($filter in 'LAVSplitter.ax','LAVVideo.ax','LAVAudio.ax') {
-    if ("$lavFolder/$filter" -notin $files) { throw "Missing required component $filter" }
+# Pinned LAV set for this runtime. A dependency upgrade requires a manifest
+# update, never a wildcard copy of any DLL present in the cache.
+$files += @('avcodec-lav-63.dll','avfilter-lav-12.dll','avformat-lav-63.dll','avutil-lav-61.dll',
+    'IntelQuickSyncDecoder.dll','LAVAudio.ax','LAVFilters.Dependencies.manifest','LAVSplitter.ax',
+    'LAVVideo.ax','libbluray.dll','swresample-lav-7.dll','swscale-lav-10.dll') |
+    ForEach-Object { "$lavFolder/$_" }
+foreach ($file in $files) {
+    if (!(Test-Path -LiteralPath (Join-Path $Runtime $file) -PathType Leaf)) { throw "Missing required component $file" }
 }
+$layout=$files+@('Launch Media Player.cmd','component-manifest.json')
+New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+Assert-ClosedLayout $Destination $layout -AllowMissing
 
 $hashes = foreach ($relative in $files) {
     $source = Join-Path $Runtime $relative
@@ -44,25 +50,29 @@ $hashes = foreach ($relative in $files) {
     if ($hash -ne (Get-FileHash -LiteralPath $source).Hash) {
         throw "Component package copy differs at $relative"
     }
-    [ordered]@{ path = $relative; sha256 = $hash }
+    [ordered]@{ path = $relative; sha256 = $hash; length = [IO.FileInfo]::new($target).Length }
 }
 $exe = Join-Path $Destination "$binaryFolder/MediaPlayer.GPUI.exe"
-$otherExecutables = Get-ChildItem -LiteralPath $Destination -Recurse -File -Filter '*.exe' |
-    Where-Object FullName -NE $exe
-if ($otherExecutables) {
-    throw 'The component-only package has additional executables'
-}
 $launcher = Join-Path $Destination 'Launch Media Player.cmd'
 @'
 @echo off
 start "" "%~dp0artifacts\native-gpui\MediaPlayer.GPUI.exe" %*
 '@ | Set-Content -LiteralPath $launcher -Encoding ascii
 $receipt = Join-Path $Destination 'component-manifest.json'
-[ordered]@{ engine = 'mpc-native'; files = @($hashes) } |
-    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
 [ordered]@{
+    edition = 'mpc-components'; engine = 'mpc-native'; capabilities = @('directshow')
+    compiledAdapters = @('directshow','vlc','mpc-hc')
+    files = @($hashes); launcherSha256 = (Get-FileHash -LiteralPath $launcher).Hash
+} |
+    ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
+Assert-ClosedLayout $Destination $layout
+[ordered]@{
+    edition = 'mpc-components'
+    capabilities = @('directshow')
+    payloadBytes = ($hashes | ForEach-Object { $_['length'] } | Measure-Object -Sum).Sum
     root = $Destination
     shell = $exe
     launcher = $launcher
     manifest = $receipt
+    manifestSha256 = (Get-FileHash -LiteralPath $receipt).Hash
 }

@@ -4,6 +4,8 @@
 #include "media_address.h"
 #include "windows_file_path.h"
 #include <fstream>
+#include <charconv>
+#include <string_view>
 #include <algorithm>
 #include <cwctype>
 #include <sstream>
@@ -43,75 +45,106 @@ struct Store {
     bool rememberRecent = true;
     std::wstring backend = L"vlc";
     int volume = 70;
-    explicit Store(std::filesystem::path p) : root(std::move(p)) { load(); }
-    void load() {
-        // An ordinary Windows file stream denies delete sharing. A reader of
-        // the previous snapshot must allow another instance to publish its new
-        // snapshot while this handle continues to read the complete old file.
-        class ProfileInput final : public std::streambuf {
-            HANDLE file_;
-            std::array<char, 8192> bytes_;
+    static constexpr size_t maxQueue = 10000;
+    enum class Load { Missing, Valid, Unavailable, Invalid, TooLarge };
+    Load status = Load::Unavailable;
+    bool complete() const { return status == Load::Valid || status == Load::Missing; }
 
-            int_type underflow() override {
-                DWORD count{};
-                if (file_ == INVALID_HANDLE_VALUE ||
-                    !ReadFile(file_, bytes_.data(), static_cast<DWORD>(bytes_.size()), &count, nullptr) || !count)
-                    return traits_type::eof();
-                setg(bytes_.data(), bytes_.data(), bytes_.data() + count);
-                return traits_type::to_int_type(*gptr());
-            }
-        public:
-            explicit ProfileInput(const std::filesystem::path& path)
-                : file_(CreateFileW(extendedFilePath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)) {
-                LARGE_INTEGER size{};
-                if (file_!=INVALID_HANDLE_VALUE && (!GetFileSizeEx(file_,&size) || size.QuadPart<0 ||
-                    size.QuadPart>static_cast<LONGLONG>(maxProfileBytes))) {
-                    CloseHandle(file_); file_=INVALID_HANDLE_VALUE;
+    // A profile is a single snapshot. Never let a partial parse become the
+    // base of a later field update or opt someone into history by default.
+    explicit Store(std::filesystem::path p) : root(std::move(p)) {
+        status = readSnapshot();
+        if (!complete()) {
+            rememberRecent = false;
+            recent.clear(); folders.clear(); musicFolders.clear(); videoFolders.clear(); queue.clear();
+            volume = 70; backend = L"vlc";
+        } else if (!rememberRecent) {
+            recent.clear();
+        }
+    }
+    static bool validRow(const std::wstring& value) {
+        return !value.empty() && value.size() <= 32767 &&
+               value.find_first_of(L"\r\n\0", 0, 3) == std::wstring::npos;
+    }
+private:
+    Load readSnapshot() {
+        const auto path = extendedFilePath(root / L"userdata" / L"library.txt");
+        // Share deletion so publishing a new snapshot cannot disrupt this reader.
+        struct Reader {
+            HANDLE h;
+            ~Reader() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } reader{INVALID_HANDLE_VALUE};
+        // There can be a short interval between an atomic rename and closing
+        // the writer handle. Retry only that sharing conflict. Never permit
+        // an in-place writer while reading a snapshot.
+        for (int attempt=0; ; ++attempt) {
+            reader.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (reader.h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION || attempt == 5) break;
+            Sleep(1);
+        }
+        if (reader.h == INVALID_HANDLE_VALUE) {
+            const auto error = GetLastError();
+            return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                ? Load::Missing : Load::Unavailable;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(reader.h, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return Load::Unavailable;
+        if (info.nFileSizeHigh || info.nFileSizeLow > maxProfileBytes) return Load::TooLarge;
+        std::string bytes(info.nFileSizeLow, '\0');
+        for (DWORD offset = 0; offset < bytes.size();) {
+            DWORD count{};
+            if (!ReadFile(reader.h, bytes.data()+offset, info.nFileSizeLow-offset, &count, nullptr) || !count)
+                return Load::Unavailable;
+            offset += count;
+        }
+        char tail{};
+        DWORD extra{};
+        if (!ReadFile(reader.h, &tail, 1, &extra, nullptr) || extra) return Load::Unavailable;
+        if (bytes.empty() || bytes.back() != '\n') return Load::Invalid;
+        bool historySet=false, volumeSet=false, backendSet=false;
+        size_t records=0;
+        for (size_t start=0; start<bytes.size();) {
+            if (++records > maxProfileRecords) return Load::TooLarge;
+            const auto end=bytes.find('\n',start);
+            std::string_view row(bytes.data()+start,end-start);
+            start=end+1;
+            if (row.ends_with('\r')) row.remove_suffix(1);
+            if (row.size() > maxProfileLine) return Load::TooLarge;
+            if (row.size() < 3 || row[1] != '\t') return Load::Invalid;
+            auto value = utf16(std::string(row.substr(2)));
+            if (!validRow(value)) return Load::Invalid;
+            switch (row[0]) {
+                case 'R': recent.emplace_back(std::move(value)); break;
+                case 'F': folders.emplace_back(std::move(value)); break;
+                case 'M': musicFolders.emplace_back(std::move(value)); break;
+                case 'D': videoFolders.emplace_back(std::move(value)); break;
+                case 'Q':
+                    if (queue.size() >= maxQueue) return Load::TooLarge;
+                    queue.emplace_back(std::move(value)); break;
+                case 'H':
+                    if (historySet || (value != L"0" && value != L"1")) return Load::Invalid;
+                    historySet=true; rememberRecent=value==L"1"; break;
+                case 'B':
+                    if (backendSet || (value!=L"mpc" && value!=L"vlc")) return Load::Invalid;
+                    backendSet=true; backend=std::move(value); break;
+                case 'V': {
+                    const auto last=row.data()+row.size();
+                    const auto number=std::from_chars(row.data()+2,last,volume);
+                    if (volumeSet || number.ec!=std::errc{} || number.ptr!=last || volume<0 || volume>100)
+                        return Load::Invalid;
+                    volumeSet=true; break;
                 }
-            }
-            ProfileInput(const ProfileInput&) = delete;
-            ProfileInput& operator=(const ProfileInput&) = delete;
-            ~ProfileInput() override { if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_); }
-        } input(root / L"userdata" / L"library.txt");
-        std::istream f(&input);
-        std::vector<char> buffer(maxProfileLine+2);
-        size_t records=0, bytes=0;
-        while (records++<maxProfileRecords && bytes<maxProfileBytes) {
-            const auto capacity=std::min(buffer.size(),maxProfileBytes-bytes+1);
-            f.getline(buffer.data(),static_cast<std::streamsize>(capacity));
-            const auto count=static_cast<size_t>(f.gcount());
-            bytes+=count;
-            if (!count || f.bad() || bytes>maxProfileBytes) break;
-            if (f.fail()) {
-                // An oversized record has already consumed part of the
-                // budget. Ignore only its tail before restoring later settings.
-                if (f.eof() || bytes==maxProfileBytes) break;
-                f.clear();
-                f.ignore(static_cast<std::streamsize>(maxProfileBytes-bytes),'\n');
-                bytes+=static_cast<size_t>(f.gcount());
-                continue;
-            }
-            std::string line(buffer.data(),count-(f.eof()?0:1));
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.size() < 3 || line.size()>maxProfileLine || line[1] != '\t' ||
-                line.find('\0') != line.npos || line.find('\r') != line.npos) continue;
-            auto v = utf16(line.substr(2));
-            if (v.empty()) continue;
-            switch (line[0]) {
-                case 'R': recent.push_back(v); break;
-                case 'F': folders.push_back(v); break;
-                case 'M': musicFolders.push_back(v); break;
-                case 'D': videoFolders.push_back(v); break;
-                case 'H': rememberRecent = v != L"0"; break;
-                case 'Q': queue.push_back(v); break;
-                case 'B': if (v == L"mpc" || v == L"vlc") backend = v; break;
-                case 'V': try { volume = std::clamp(std::stoi(v), 0, 100); } catch (...) {} break;
+                default: return Load::Invalid; // Keep newer/unknown profiles intact.
             }
         }
-        if (!rememberRecent) recent.clear();
+        return Load::Valid;
     }
+public:
     bool save() const {
+        if (!complete() || queue.size()>maxQueue || volume<0 || volume>100 ||
+            (backend!=L"mpc" && backend!=L"vlc")) return false;
         std::error_code ec;
         const auto absolute=std::filesystem::absolute(root/L"userdata",ec);
         if(ec) return false;
@@ -124,7 +157,7 @@ struct Store {
         auto write = [&](char kind, const auto& entries) {
             if (!f) return;
             for (const auto& v : entries) {
-                if (v.empty() || v.find_first_of(L"\r\n")!=std::wstring::npos) continue;
+                if (!validRow(v)) { f.setstate(std::ios::failbit); return; }
                 const auto encoded=utf8(v);
                 if (encoded.empty() || encoded.size()+2>maxProfileLine || ++records>maxProfileRecords ||
                     f.tellp()+std::streamoff(encoded.size()+6)>static_cast<std::streamoff>(maxProfileBytes)) {
@@ -194,10 +227,21 @@ struct Store {
         }
         return file.published;
     }
-    void remember(const std::wstring& path) {
-        if (!rememberRecent) return;
-        std::erase(recent, path); recent.insert(recent.begin(), path);
-        if (recent.size() > 80) recent.resize(80); save();
+    bool addRecent(const std::wstring& path) {
+        if (!complete() || !validRow(path)) return false;
+        if (!rememberRecent) return true;
+        std::erase(recent, path);
+        recent.insert(recent.begin(), path);
+        if (recent.size() > 80) recent.resize(80);
+        return true;
+    }
+    bool remember(const std::wstring& path) {
+        if (!complete()) return false;
+        if (!rememberRecent) return true;
+        auto before=recent;
+        if (addRecent(path) && save()) return true;
+        recent=std::move(before);
+        return false;
     }
     std::vector<std::wstring> foldersFor(bool audio) const {
         auto result = folders;
@@ -222,6 +266,7 @@ struct Store {
         std::erase_if(audio ? musicFolders : videoFolders, equal);
     }
     bool setRememberRecent(bool value) {
+        if (!complete()) return false;
         rememberRecent = value;
         if (!value) recent.clear();
         return save();
@@ -265,14 +310,21 @@ struct Store {
                 while (!directory.has_filename() && directory != directory.root_path()) directory = directory.parent_path();
                 if (!seenFolders.insert(lower(directory.wstring())).second) continue;
                 std::error_code openError;
-                auto it = std::filesystem::directory_iterator(directory, openError);
+                auto it = std::filesystem::recursive_directory_iterator(directory, openError);
                 if (openError) { ++result.errorCount; continue; }
-                while (it != std::filesystem::directory_iterator()) {
+                while (it != std::filesystem::recursive_directory_iterator()) {
                     if (cancelled()) { stop = true; break; }
                     if (result.visited >= limits.maxVisited) { result.truncated = true; stop = true; break; }
                     ++result.visited;
                     std::error_code entryError;
-                    const bool regular = it->is_regular_file(entryError);
+                    // Existing music roots represent albums. Video roots include
+                    // nested folders. Both obey identical quotas and skip junctions.
+                    const auto attr = GetFileAttributesW(extendedFilePath(it->path()).c_str());
+                    if (audio || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+                        it.disable_recursion_pending();
+                    if (attr == INVALID_FILE_ATTRIBUTES) ++result.errorCount;
+                    const bool regular = attr != INVALID_FILE_ATTRIBUTES &&
+                        !(attr & FILE_ATTRIBUTE_REPARSE_POINT) && it->is_regular_file(entryError);
                     if (entryError) ++result.errorCount;
                     else if (regular && mediaFile(it->path()) && audioFile(it->path()) == audio) {
                         auto path = it->path().lexically_normal();

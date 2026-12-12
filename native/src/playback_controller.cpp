@@ -19,6 +19,31 @@ std::wstring normalizedChoice(std::wstring choice) {
     return choice;
 }
 bool validChoice(const std::wstring& choice) { return choice == L"vlc" || choice == L"mpc" || choice == L"directshow"; }
+StartupFailure classifyStartup(std::wstring_view engine, diagnostic::Origin origin) noexcept {
+    using diagnostic::Cause;
+    using diagnostic::Code;
+    using diagnostic::File;
+    if (origin.cause == Cause::sourceRejected || origin.cause == Cause::sourceUnavailable)
+        return StartupFailure::source;
+    if (origin.cause == Cause::decoderOrOutput) return StartupFailure::decoder;
+    // The controlled external player has no automatic alternative. Only
+    // failures of a local host or component qualify, never media error text.
+    if (engine == L"mpc" || origin.severity == diagnostic::Severity::warning)
+        return StartupFailure::other;
+    const bool packageCode = origin.domain == Code::none || (origin.domain == Code::win32 &&
+        (origin.code == ERROR_FILE_NOT_FOUND || origin.code == ERROR_PATH_NOT_FOUND ||
+         origin.code == ERROR_BAD_FORMAT || origin.code == ERROR_MOD_NOT_FOUND ||
+         origin.code == ERROR_PROC_NOT_FOUND || origin.code == ERROR_BAD_EXE_FORMAT ||
+         origin.code == ERROR_EXE_MACHINE_TYPE_MISMATCH));
+    if (origin.cause == Cause::runtimeMissing && packageCode) return StartupFailure::host;
+    if (engine == L"directshow" && origin.file == File::directshow &&
+        origin.cause == Cause::workerLaunch) return StartupFailure::host;
+    if (engine == L"vlc" && origin.file == File::isolatedVlc &&
+        (origin.cause == Cause::workerTimeout || origin.cause == Cause::initialization ||
+         (origin.cause == Cause::workerLaunch && origin.domain == Code::win32 && packageCode)))
+        return StartupFailure::host;
+    return StartupFailure::other;
+}
 struct ChangingGuard {
     bool& value;
     bool previous;
@@ -60,7 +85,11 @@ bool PlaybackController::retireForTransition() noexcept {
             if (status == BackendRetirement::pending) return true;
             state_.status = Status::error;
             recordDiagnostic(MEDIA_ORIGIN(retirement));
-            try { state_.error = L"The previous playback engine is still closing."; } catch (...) {}
+            try {
+                state_.error = L"The previous playback engine is still closing.";
+                if (const auto operation = active_->lastCompletedOperation(); !operation.empty())
+                    state_.error += L" Last completed operation was " + operation + L".";
+            } catch (...) {}
             return false;
         }
     }
@@ -96,8 +125,11 @@ void PlaybackController::recordDiagnostic(diagnostic::Origin origin) noexcept {
 }
 void PlaybackController::fail(const std::wstring& error, diagnostic::Origin origin) noexcept {
     recordDiagnostic(origin);
+    startupFailure_ = startupPending_ ? classifyStartup(choice_, origin) : StartupFailure::none;
+    startupPending_ = false;
+    state_.origin = origin;
     restore_.reset();
-    if (!retireForTransition()) return;
+    if (!retireForTransition()) { startupFailure_ = StartupFailure::other; return; }
     state_.status = Status::error;
     state_.position = state_.duration = 0;
     try { state_.error = error.empty() ? L"Playback could not start." : error; } catch (...) {}
@@ -106,6 +138,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     const std::wstring& choice, const Snapshot& desired, bool restorePosition,
     bool restorePaused, std::wstring& error) {
     error.clear();
+    startupFailure_ = StartupFailure::none;
     if (changing_) { error = L"The playback engine is changing. Try again after it finishes."; return false; }
     if (deferredClose_) { error = L"Playback is closing."; return false; }
     const auto selected = normalizedChoice(choice);
@@ -123,6 +156,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     }
     if (deferredClose_) { error = L"Playback is closing."; return false; }
     ++generation_;
+    startupPending_ = true;
     restore_.reset();
     pendingSeek_.reset();
     lastPausedIntent_ = restorePaused;
@@ -131,7 +165,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     state_.path = path;
     state_.volume = std::clamp(desired.volume, 0, 100);
     state_.muted = desired.muted;
-    state_.rate = std::isfinite(desired.rate) && desired.rate >= 0.25 && desired.rate <= 4 ? desired.rate : 1;
+    state_.rate = validPlaybackRate(desired.rate) ? desired.rate : 1;
     try {
         state_.title = std::filesystem::path(path).filename().wstring();
         state_.status = Status::opening;
@@ -170,9 +204,12 @@ bool PlaybackController::openSelected(std::wstring& error) {
         else active_ = makeDirectShow(root_ / L"runtimes" / L"mpc-hc-x64");
         active_->setDiagnosticSink({diagnostics_,generation_,diagnostic::History::engineId(active_->id())});
         // Seed audio controls before opening to avoid inheriting an unrelated player's state.
-        active_->volume(state_.volume);
-        active_->mute(state_.muted);
-        active_->rate(state_.rate);
+        if (!active_->submitVolume(state_.volume) || !active_->submitMute(state_.muted) ||
+            !active_->submitRate(state_.rate)) {
+            error = L"The playback engine could not accept its initial audio settings.";
+            fail(error, MEDIA_ORIGIN(transportRejected));
+            return false;
+        }
         if (!active_->open(path_, video_, controller_, error)) {
             const auto origin=active_->openingDiagnostic();
             fail(error,origin ? origin : MEDIA_ORIGIN(sourceRejected));
@@ -188,6 +225,7 @@ bool PlaybackController::openSelected(std::wstring& error) {
 }
 bool PlaybackController::open(const std::wstring& path, HWND video, HWND controller,
     const std::wstring& choice, std::wstring& error) {
+    startupFailure_ = StartupFailure::none;
     if (changing_) { error = L"The playback engine is changing."; return false; }
     Snapshot desired = restore_ ? restore_->desired : poll();
     return begin(path, video, controller, choice, desired, false, false, error);
@@ -223,7 +261,11 @@ Snapshot PlaybackController::pollBackend() {
     if (!active_) return state_;
     if (retiring_) {
         ChangingGuard guard(changing_);
-        if (!retireForTransition()) restore_.reset();
+        if (!retireForTransition()) {
+            restore_.reset();
+            startupPending_ = false;
+            startupFailure_ = StartupFailure::other;
+        }
         else if (!retiring_ && restore_ && !deferredClose_) {
             std::wstring error;
             openSelected(error);
@@ -244,6 +286,7 @@ Snapshot PlaybackController::pollBackend() {
             const auto error = state_.error;
             ChangingGuard guard(changing_); fail(error,state_.origin ? state_.origin : MEDIA_ORIGIN(backendError)); return state_;
         }
+        if (state_.status != Status::opening) startupPending_ = false;
         if (restore_ && restore_->generation == generation_) {
             if (restore_->positionIssuedAt) {
                 observeRestorePosition();
@@ -262,8 +305,12 @@ Snapshot PlaybackController::pollBackend() {
                     state_.status == Status::playing) {
                     const auto now = GetTickCount64();
                     if (!restore_->pauseRequestedAt) {
+                        if (!active_->submitPaused(true)) {
+                            ChangingGuard guard(changing_);
+                            fail(L"The playback engine could not accept the saved pause.",MEDIA_ORIGIN(transportRejected));
+                            return state_;
+                        }
                         restore_->pauseRequestedAt = now;
-                        active_->pause();
                         return state_;
                     }
                     // A newer Play must follow an already-dispatched Pause.
@@ -275,22 +322,33 @@ Snapshot PlaybackController::pollBackend() {
                     }
                 }
                 const Restore restore = *restore_;
-                if (restore.seek) {
-                    // Preserve the requested handoff position until the new
-                    // backend reports it, including asynchronous playing seeks.
+                auto controlsAccepted = bool(checked(active_->submitVolume(restore.desired.volume)));
+                controlsAccepted &= bool(checked(active_->submitMute(restore.desired.muted)));
+                controlsAccepted &= bool(checked(active_->submitRate(restore.desired.rate)));
+                const bool issued = restore.seek && checked(active_->submitSeek(restore.desired.position));
+                if (issued) {
+                    // A deferred intent becomes an acknowledgement only on
+                    // admission to the new backend in the same generation.
                     restore_->positionIssuedAt = GetTickCount64();
                     restore_->positionBeforeSeek = state_.position;
+                    (void)pendingSeek_.request(restore.desired.position, std::nullopt,
+                                               seekContext(*restore_->positionIssuedAt));
                 } else restore_.reset();
-                active_->volume(restore.desired.volume);
-                active_->mute(restore.desired.muted);
-                active_->rate(restore.desired.rate);
-                if (restore.seek) active_->seek(restore.desired.position);
                 // Applying a speed can start a newly opened graph. Reassert the saved pause after seeking.
-                if (restore.paused) active_->pause();
-                if (!restore.paused && (state_.status == Status::paused || restore.pauseRequestedAt)) active_->play();
+                if (restore.paused || state_.status == Status::paused || restore.pauseRequestedAt)
+                    controlsAccepted &= active_->submitPaused(restore.paused);
                 auto observed=active_->poll();
                 if (observedGeneration != generation_) return state_;
                 if (observed.title.empty()) observed.title=state_.title;
+                if (observed.status != Status::error && observed.error.empty()) {
+                    if (!state_.error.empty() && state_.origin.severity == diagnostic::Severity::warning) {
+                        observed.error = state_.error;
+                        observed.origin = state_.origin;
+                    } else if ((restore.seek && !issued) || !controlsAccepted) {
+                        observed.error = L"The playback engine declined a saved control. Please try again.";
+                        observed.origin = MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected);
+                    }
+                }
                 if (observed.status!=Status::error && observed.origin && observed.origin!=state_.origin)
                     recordDiagnostic(observed.origin);
                 state_=std::move(observed);
@@ -298,7 +356,7 @@ Snapshot PlaybackController::pollBackend() {
                 if (state_.status == Status::error) {
                     const auto error = state_.error;
                     ChangingGuard guard(changing_); fail(error,state_.origin ? state_.origin : MEDIA_ORIGIN(backendError));
-                } else if (restore.seek && !restore.paused) {
+                } else if (issued && !restore.paused) {
                     observeRestorePosition();
                 }
             } else {
@@ -317,6 +375,7 @@ Snapshot PlaybackController::pollBackend() {
 }
 bool PlaybackController::switchBackend(const std::wstring& choice, std::wstring& error) {
     error.clear();
+    startupFailure_ = StartupFailure::none;
     if (changing_) { error = L"The playback engine is changing."; return false; }
     const auto target = normalizedChoice(choice);
     if (!validChoice(target)) { error = L"Choose VLC, MPC-HC or the experimental DirectShow engine."; return false; }
@@ -346,31 +405,30 @@ bool PlaybackController::copyData(HWND sender, const COPYDATASTRUCT& data) {
     // Never poll or send native commands from synchronous WM_COPYDATA callbacks.
     return active_ && active_->copyData(sender, data);
 }
-bool PlaybackController::play() {
-    if (changing_ || cleanupPending_) return false;
+CommandAdmission PlaybackController::play() {
+    if (changing_ || cleanupPending_ || deferredClose_) return {};
+    CommandAdmission result{Admission::deferred, generation_};
     if (restore_) {
         if (restore_->pauseRequestedAt || restore_->positionIssuedAt) {
-            if (!active_->submitPaused(false)) {
-                recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
-                return false;
-            }
+            if (!active_ || retiring_) return {};
+            result = checked(active_->submitTransport(false));
+            if (!result) return result;
             restore_->pauseRequestedAt=0;
         }
         restore_->paused = false;
     } else if (active_ && !retiring_) {
-        if (!active_->submitPaused(false)) {
-                recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
-                return false;
-            }
+        result = checked(active_->submitTransport(false));
+        if (!result) return result;
     } else {
-        if (path_.empty()) return false;
+        if (path_.empty()) return {};
         const Snapshot desired = state_;
         const auto path = path_, choice = choice_;
         std::wstring error;
-        return begin(path, video_, controller_, choice, desired, false, false, error);
+        if (!begin(path, video_, controller_, choice, desired, false, false, error)) return {};
+        result.generation = generation_;
     }
     lastPausedIntent_ = false;
-    return true;
+    return result;
 }
 bool PlaybackController::pause() {
     if (changing_ || cleanupPending_) return false;
@@ -389,55 +447,91 @@ bool PlaybackController::pause() {
     lastPausedIntent_ = true;
     return true;
 }
-void PlaybackController::stop() {
-    if (changing_) return;
-    ++generation_;
-    pendingSeek_.reset();
+CommandAdmission PlaybackController::checked(CommandAdmission result) noexcept {
+    result.generation = generation_;
+    if (!result) recordDiagnostic(MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected));
+    return result;
+}
+CommandAdmission PlaybackController::stop(bool releaseGraph) {
+    if (changing_ || deferredClose_) return {};
     const bool opening = restore_.has_value();
+    CommandAdmission submitted{Admission::applied};
+    if (!opening && !cleanupPending_ && !retiring_ && active_) {
+        submitted = checked(active_->submitStop());
+        if (!submitted) return submitted;
+    }
+    ++generation_;
+    startupPending_ = false;
+    startupFailure_ = StartupFailure::none;
+    pendingSeek_.reset();
     restore_.reset(); lastPausedIntent_ = false;
-    if (opening || cleanupPending_ || retiring_) { ChangingGuard guard(changing_); if (!retireForTransition()) return; }
-    else if (active_) active_->stop();
+    // A deliberate Stop in the desktop player releases graph surfaces and
+    // the child process. Keep path, window and settings so Play can reopen.
+    // Pause never takes this path and retains its exact frame.
+    if (releaseGraph || opening || cleanupPending_ || retiring_) {
+        ChangingGuard guard(changing_);
+        if (!retireForTransition()) return {};
+        if (retiring_) submitted.status = Admission::deferred;
+    }
     state_.status = Status::stopped; state_.position = 0; state_.error.clear();
+    submitted.generation = generation_;
+    return submitted;
 }
 SeekAcknowledgementContext PlaybackController::seekContext(ULONGLONG now, bool closing) const noexcept {
     return {generation_, now, active_ != nullptr, state_.status == Status::error,
             state_.status == Status::stopped || state_.status == Status::ended, closing, std::nullopt,
             state_.status == Status::playing ? state_.rate : 0., state_.position};
 }
-void PlaybackController::seek(double seconds) {
-    if (changing_ || !std::isfinite(seconds)) return;
+CommandAdmission PlaybackController::seek(double seconds) {
+    if (changing_ || cleanupPending_ || deferredClose_ || !std::isfinite(seconds)) return {};
     const std::optional<double> duration = std::isfinite(state_.duration) && state_.duration > 0
         ? std::optional<double>{state_.duration} : std::nullopt;
-    const auto target = pendingSeek_.request(seconds, duration, seekContext(GetTickCount64()));
-    if (!target) pendingSeek_.reset();
-    seconds = target.value_or(std::max(0.0, seconds));
+    seconds = std::max(0.0, seconds);
+    if (duration) seconds = std::min(seconds, *duration);
     if (restore_) {
+        pendingSeek_.reset();
         restore_->desired.position = seconds;
         restore_->seek = true;
         restore_->positionIssuedAt.reset();
         restore_->pauseRequestedAt = 0;
+        return {Admission::deferred, generation_};
     }
-    else if (active_ && !retiring_) active_->seek(seconds);
+    if (!active_ || retiring_) return {};
+    const auto result = checked(active_->submitSeek(seconds));
+    if (result) (void)pendingSeek_.request(seconds, duration, seekContext(GetTickCount64()));
+    return result;
 }
-void PlaybackController::volume(int value) {
-    if (changing_) return;
-    state_.volume = std::clamp(value, 0, 100);
-    if (restore_) restore_->desired.volume = state_.volume;
-    if (active_ && !retiring_) active_->volume(state_.volume);
+CommandAdmission PlaybackController::volume(int value) {
+    if (changing_ || deferredClose_ || cleanupPending_ || (retiring_ && !restore_)) return {};
+    value = std::clamp(value, 0, 100);
+    const auto result = active_ && !retiring_ ? checked(active_->submitVolume(value))
+        : CommandAdmission{restore_ ? Admission::deferred : Admission::applied, generation_};
+    if (!result) return result;
+    if (restore_) restore_->desired.volume = value;
+    if (restore_ || !active_ || result.status == Admission::applied) state_.volume = value;
+    return result;
 }
-void PlaybackController::mute(bool value) {
-    if (changing_) return;
-    state_.muted = value;
+CommandAdmission PlaybackController::mute(bool value) {
+    if (changing_ || deferredClose_ || cleanupPending_ || (retiring_ && !restore_)) return {};
+    const auto result = active_ && !retiring_ ? checked(active_->submitMute(value))
+        : CommandAdmission{restore_ ? Admission::deferred : Admission::applied, generation_};
+    if (!result) return result;
     if (restore_) restore_->desired.muted = value;
-    if (active_ && !retiring_) active_->mute(value);
+    if (restore_ || !active_ || result.status == Admission::applied) state_.muted = value;
+    return result;
 }
-void PlaybackController::rate(double value) {
-    if (changing_ || !std::isfinite(value) || value < 0.25 || value > 4) return;
+CommandAdmission PlaybackController::rate(double value) {
+    if (changing_ || deferredClose_ || cleanupPending_ || (retiring_ && !restore_) ||
+        !validPlaybackRate(value)) return {};
+    const auto result = active_ && !retiring_ && (!restore_ || restore_->positionIssuedAt)
+        ? checked(active_->submitRate(value))
+        : CommandAdmission{restore_ ? Admission::deferred : Admission::applied, generation_};
+    if (!result) return result;
     const auto before = seekContext(GetTickCount64());
-    state_.rate = value;
-    pendingSeek_.rateChanged(before,seekContext(before.nowMs).advancingRate);
+    pendingSeek_.rateChanged(before, state_.status == Status::playing ? value : 0.);
     if (restore_) restore_->desired.rate = value;
-    if (active_ && !retiring_ && (!restore_ || restore_->positionIssuedAt)) active_->rate(value);
+    if (restore_ || !active_ || result.status == Admission::applied) state_.rate = value;
+    return result;
 }
 timing::Outcome PlaybackController::setTimingDelay(timing::Request const& request) {
     const timing::Context context{
@@ -466,6 +560,8 @@ void PlaybackController::close(bool cooperative) noexcept {
         return;
     }
     deferredClose_ = false;
+    startupPending_ = false;
+    startupFailure_ = StartupFailure::none;
     ChangingGuard guard(changing_);
     ++generation_;
     restore_.reset();

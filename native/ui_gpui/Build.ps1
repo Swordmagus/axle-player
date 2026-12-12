@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/Build-Inputs.ps1"
 $BuildRoot=[IO.Path]::GetFullPath($BuildRoot)
 if (!$OutputRoot) { $OutputRoot=$BuildRoot }
 $OutputRoot=[IO.Path]::GetFullPath($OutputRoot)
@@ -25,10 +26,20 @@ $ControllerSource=(Resolve-Path -LiteralPath $ControllerSource).Path
 $runtime=Join-Path $OutputRoot 'runtime'
 $bin=Join-Path $runtime 'artifacts/native-gpui'
 $cargoSource=Join-Path $BuildRoot 'native/ui_gpui'
+$sourceRuntimes=Get-Item -LiteralPath "$($WorkerReceipt.cache)/runtimes"
+$sourceRuntimes=if ($sourceRuntimes.LinkType) { $sourceRuntimes.ResolveLinkTarget($true).FullName } else { $sourceRuntimes.FullName }
+$runtimeFiles=@('MediaPlayer.GPUI.exe','MediaPlayer.PlaybackBridge.dll','libMediaPlayer.PlaybackBridge.dll.a',
+    'MediaPlayer.VlcWorker.exe','reference-assets/MediaPlayerIcons.ttf','reference-assets/MediaPlayerAppList.png',
+    'reference-assets/HomeGradient.png') | ForEach-Object { "artifacts/native-gpui/$_" }
+New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+Assert-ClosedLayout $runtime $runtimeFiles -RuntimeTarget $sourceRuntimes -AllowMissing
 New-Item -ItemType Directory -Force -Path $bin,(Join-Path $cargoSource 'src') | Out-Null
 
 $zed=Join-Path $BuildRoot 'zed'
 $revision='d62d34e7670e83f6972ce583a54530bab66e8d9e'
+if ((Test-Path -LiteralPath $zed) -and (Get-Item -LiteralPath $zed).LinkType) {
+    throw 'Use a private GPUI checkout in BuildRoot, not a link to a shared cache'
+}
 if (!(Test-Path -LiteralPath "$zed/.git")) {
     if ($Offline) { throw "Offline build needs the pinned GPUI checkout at $zed" }
     git init -q $zed
@@ -44,23 +55,24 @@ $actual=(git -C $zed rev-parse HEAD).Trim()
 if ($LASTEXITCODE -or $actual -ne $revision) { throw 'Unexpected GPUI source revision' }
 
 $patch=Join-Path $PSScriptRoot 'gpui_windows/player.patch'
-if (Test-Path -LiteralPath $patch) {
-    git -C $zed apply --reverse --check $patch 2>$null
-    if ($LASTEXITCODE) {
-        git -C $zed apply --check $patch
-        if ($LASTEXITCODE) { throw 'The GPUI playback patch could not be applied cleanly' }
-        git -C $zed apply $patch
-        if ($LASTEXITCODE) { throw 'Could not apply the GPUI playback patch' }
-    }
+git -C $zed apply --check $patch 2>$null
+if (!$LASTEXITCODE) {
+    git -C $zed apply $patch
+    if ($LASTEXITCODE) { throw 'Could not apply the GPUI playback patch' }
 }
-Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/video_plane.rs" -Destination "$zed/crates/gpui_windows/src/video_plane.rs"
-foreach ($file in 'display_color.rs','display_color.cpp','window_corners.rs') {
-    Copy-Item -LiteralPath "$PSScriptRoot/gpui_windows/$file" -Destination "$zed/crates/gpui_windows/src/$file"
+$copies=[ordered]@{}
+foreach ($file in 'video_plane.rs','display_color.rs','display_color.cpp','window_corners.rs') {
+    $copies["crates/gpui_windows/src/$file"]="$PSScriptRoot/gpui_windows/$file"
 }
-Copy-Item -LiteralPath "$PSScriptRoot/../playback_client/src/viewport.rs" -Destination "$zed/crates/gpui_windows/src/player_viewport.rs"
+$copies['crates/gpui_windows/src/player_viewport.rs']="$PSScriptRoot/../playback_client/src/viewport.rs"
+foreach ($copy in $copies.GetEnumerator()) {
+    Copy-Item -LiteralPath $copy.Value -Destination (Join-Path $zed $copy.Key)
+}
+$gpuiInputs=@(Assert-ZedInputs $zed $revision $patch $copies)
 
 # Stage both crates from the same revision. Identical input lists feed the receipt.
 $client=(Resolve-Path -LiteralPath "$PSScriptRoot/../playback_client").Path
+$stagedRust=[ordered]@{}
 $rustInputs=@(foreach ($source in $PSScriptRoot,$client) {
     $destination=Join-Path "$BuildRoot/native" (Split-Path $source -Leaf)
     $files=@('Cargo.toml','Cargo.lock')
@@ -69,8 +81,9 @@ $rustInputs=@(foreach ($source in $PSScriptRoot,$client) {
         ForEach-Object { [IO.Path]::GetRelativePath($source,$_.FullName) })
     foreach ($file in $files) {
         $inputFile=Join-Path $source $file
+        $target=Join-Path $destination $file
+        $stagedRust[[IO.Path]::GetFullPath($inputFile)]=$target
         if ($source -ne $destination) {
-            $target=Join-Path $destination $file
             New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
             Copy-Item -LiteralPath $inputFile -Destination $target
         }
@@ -102,26 +115,37 @@ $inputs+=@('vlc_backend.cpp','isolated_vlc_backend.cpp','mpc_backend.cpp','media
     ForEach-Object { Join-Path "$NativeSource/src" $_ })
 $localDirectShow=Join-Path $ControllerSource 'directshow_backend.cpp'
 $inputs+=if (Test-Path -LiteralPath $localDirectShow) { $localDirectShow } else { Join-Path "$NativeSource/src" 'directshow_backend.cpp' }
-# Include the project's shared policies and transitive controller headers.
-# The upstream headers and external playback runtimes are separate inputs.
-$nativeInputs=@(Get-ChildItem -File -Filter '*.h' -LiteralPath $ControllerSource,
-    "$NativeSource/src","$NativeSource/ui_winui","$SharedProject/native/src" |
-    Select-Object -ExpandProperty FullName -Unique)
-$sourceFiles=$inputs+$nativeInputs+$rustInputs+@(
-    "$PSScriptRoot/bridge.h","$PSScriptRoot/Compile-GpuiShader.cpp",
-    "$PSScriptRoot/Build.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
+# Only shipping translation units and their actual include closure belong here.
+$nativeInputs=@(Get-BridgeDependencies $clang $flags $inputs "$BuildRoot/bridge-dependencies.log")
+$sourceFiles=$nativeInputs+$rustInputs+$gpuiInputs+@(
+    "$PSScriptRoot/Compile-GpuiShader.cpp",
+    "$PSScriptRoot/Build.ps1","$PSScriptRoot/Build-Inputs.ps1","$PSScriptRoot/Stage-MpcComponents.ps1",
     "$PSScriptRoot/gpui_windows/player.patch","$PSScriptRoot/gpui_windows/video_plane.rs",
     "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp",
     "$PSScriptRoot/gpui_windows/window_corners.rs")
-$inputHashes=@(Get-FileHash -LiteralPath $sourceFiles | Select-Object Path,Hash)
-# Bind local diagnostic locations to the exact input set in the build receipt.
-$sourceDigest=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(
-    (($inputHashes.Hash | Sort-Object) -join [char]10)))
-$env:MEDIA_PLAYER_SOURCE_ID=[Convert]::ToHexString($sourceDigest)
+$sourceRoots=[ordered]@{
+    native=$NativeSource; controller=$ControllerSource; frontend=$PSScriptRoot; client=$client
+    upstream="$SharedProject/upstream"; generated=$ffmpegConfig; zed=$zed; shared="$SharedProject/native/src"
+}
+$inputHashes=@(Get-InputRecords $sourceFiles $sourceRoots)
+$env:MEDIA_PLAYER_SOURCE_ID=Get-SourceIdentity $inputHashes
+function Assert-StagedInputs {
+    foreach ($record in $inputHashes) {
+        if ((Get-FileHash -LiteralPath $record.Path).Hash -ne $record.Hash) {
+            throw "Changed build input $($record.Path)"
+        }
+        if ($stagedRust.Contains($record.Path) -and
+            (Get-FileHash -LiteralPath $stagedRust[$record.Path]).Hash -ne $record.Hash) {
+            throw "Rust stage differs from $($record.Path)"
+        }
+    }
+}
+Assert-StagedInputs
+$linkMap=Join-Path $BuildRoot 'bridge.map'
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
     '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
-    "-Wl,--out-implib,$bin/libMediaPlayer.PlaybackBridge.dll.a",'-o',"$bin/MediaPlayer.PlaybackBridge.dll"
+    "-Wl,-Map,$linkMap","-Wl,--out-implib,$bin/libMediaPlayer.PlaybackBridge.dll.a",'-o',"$bin/MediaPlayer.PlaybackBridge.dll"
 )
 & $clang @flags @inputs @output *> "$BuildRoot/bridge-build.log"
 if ($LASTEXITCODE) { Get-Content "$BuildRoot/bridge-build.log" -Tail 45; throw 'Playback bridge compilation failed' }
@@ -160,7 +184,6 @@ if ((Get-FileHash -LiteralPath $WorkerReceipt.worker).Hash -ne $WorkerReceipt.wo
 }
 Copy-Item -LiteralPath $WorkerReceipt.worker -Destination $worker
 
-$sourceRuntimes=(Resolve-Path -LiteralPath "$($WorkerReceipt.cache)/runtimes").Path
 $linkedRuntimes=Join-Path $runtime 'runtimes'
 if (!(Test-Path -LiteralPath $linkedRuntimes)) {
     New-Item -ItemType Junction -Path $linkedRuntimes -Target $sourceRuntimes | Out-Null
@@ -183,13 +206,20 @@ $imports=@(& $readobj --coff-imports $shell | ForEach-Object {
 if ($LASTEXITCODE -or !$imports -or $imports -match '(?i)(microsoft\.ui\.|windowsappruntime)') {
     throw 'The executable import check failed'
 }
+Assert-ClosedLayout $runtime $runtimeFiles -RuntimeTarget $sourceRuntimes
 $componentPackage = if (!$SkipComponentPackage) {
     & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components')
 }
-foreach ($record in $inputHashes) {
-    if ((Get-FileHash -LiteralPath $record.Path).Hash -ne $record.Hash) {
-        throw "Source changed during the build. Rebuild from a fixed revision of $($record.Path)"
-    }
+Assert-StagedInputs
+$null=Assert-ZedInputs $zed $revision $patch $copies
+$runtimeInputs=@(Get-InputRecords @(Get-ChildItem -LiteralPath $sourceRuntimes -File -Recurse -Force |
+    Select-Object -ExpandProperty FullName) ([ordered]@{runtimes=$sourceRuntimes}))
+$materials=[ordered]@{
+    clang=(& $clang --version | Select-Object -First 1); rustc=(rustc --version); cargo=(cargo --version)
+    target='x86_64-pc-windows-gnullvm'; bridgeFlags=$flags; bridgeLink=$output; cargoArguments=$args
+    shaderCompiler=$env:GPUI_FXC_PATH; linkMap=$linkMap; linkMapSha256=(Get-FileHash -LiteralPath $linkMap).Hash
+    runtimeReceiptSha256=(Get-FileHash -LiteralPath $RuntimeReceipt).Hash
+    runtimeFiles=$runtimeInputs; runtimeTarget=$sourceRuntimes
 }
 [ordered]@{
     shell=$shell; shellSha256=(Get-FileHash -LiteralPath $shell).Hash;
@@ -198,5 +228,8 @@ foreach ($record in $inputHashes) {
     mpcSha=$WorkerReceipt.mpcSha; vlcSha=$WorkerReceipt.vlcSha;
     componentPackage=$componentPackage;
     gpuiRevision=$revision; configuration=$Configuration; imports=$imports;
-    sourceId=$env:MEDIA_PLAYER_SOURCE_ID;inputHashes=$inputHashes
-} | ConvertTo-Json -Depth 5 | Tee-Object -FilePath "$OutputRoot/build-$Configuration.json"
+    sourceId=$env:MEDIA_PLAYER_SOURCE_ID; sourceIdVersion=2; inputHashes=$inputHashes
+    edition='full'; capabilities=@('directshow','vlc','mpc-hc'); compiledAdapters=@('directshow','vlc','mpc-hc')
+    materials=$materials
+    importLibrarySha256=(Get-FileHash -LiteralPath "$bin/libMediaPlayer.PlaybackBridge.dll.a").Hash
+} | ConvertTo-Json -Depth 8 | Tee-Object -FilePath "$OutputRoot/build-$Configuration.json"

@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateSet('vlc','mpc-native')][string[]]$Engine=@('vlc','mpc-native'),
     [switch]$Library,
+    [switch]$LibraryQueueFailure,
+    [ValidateSet('Stationary','Moved','Refocus','Physical')][string]$LibraryInput='Stationary',
     [switch]$LibraryMenus,
     [switch]$LibraryCheckbox,
     [ValidateSet('Physical','OwnedMessages')][string]$CheckboxInput='Physical',
@@ -39,6 +41,10 @@ param(
     [ValidateSet('Dark','Light')][string]$LibraryTheme
 )
 $ErrorActionPreference='Stop'
+if($LibraryQueueFailure){
+    if($LibraryCheckbox -or $LibraryMenus){throw '-LibraryQueueFailure requires its own private library workflow.'}
+    $Library=$true
+}
 if($CaptionSoak -and !$CaptionMenus){throw '-CaptionSoak needs -CaptionMenus and a video longer than 45 seconds.'}
 if($MenuContrast -and (!$ExpectedDpi -or !$ExpectedContrast)){throw '-MenuContrast requires -ExpectedDpi 144|192 and -ExpectedContrast On|Off.'}
 if($TitleMotion -and (!$Menus -or !$FrameTool)){throw '-TitleMotion requires -Menus and its window-only -FrameTool.'}
@@ -58,6 +64,9 @@ if($LibraryMenus){
     $DialogSampler=(Resolve-Path -LiteralPath $DialogSampler).Path
 }
 if($LibraryTheme -and !$Library){throw 'Choose a library workflow when specifying its test profile theme.'}
+if($LibraryInput -ne 'Stationary' -and (!$Library -or $LibraryCheckbox -or $LibraryMenus)){
+    throw '-LibraryInput applies only to -Library.'
+}
 if(@($CaptionMenus,$ReturnFromApp,$ScrubDrag,$PausedAway,$FilmScrub,$BugReports,$Library,$Compact,$Menus,$Flyouts,$Properties,$PointerCheck,$MenuContrast).Where({$_}).Count -gt 1){throw 'Choose only one UI workflow.'}
 if(($ReturnFromApp -or $ScrubDrag -or $PausedAway -or $FilmScrub) -and !$DialogSampler){throw 'The playback interaction checks require the HDR window sampler.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -80,6 +89,10 @@ public static class GpuiWindowKeys {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    public static uint ForegroundPid() {
+        GetWindowThreadProcessId(GetForegroundWindow(),out uint id);
+        return id;
+    }
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     public static bool IsOwnedForeground(IntPtr hwnd, uint owner) {
         return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out uint actual) != 0 &&
@@ -1141,6 +1154,11 @@ function Test-TransportFlyouts {
     $proof.checks.Add('More was open in its own window when closing the player')
 }
 
+function Test-HiddenPlaybackChrome([string]$TraceState,[bool]$Transport,[bool]$Bar,[bool]$Collapsed,[bool]$Heading){
+    return $TraceState -match '^chrome eligible true .* hidden true$' -and
+        !$Transport -and !$Bar -and !$Collapsed -and !$Heading
+}
+
 function Test-Menus {
     $button=[System.Windows.Automation.ControlType]::Button
     $menuItem=[System.Windows.Automation.ControlType]::MenuItem
@@ -1149,15 +1167,52 @@ function Test-Menus {
     $null=Wait-For { Select-String -LiteralPath $trace -SimpleMatch "video-ready $traceId" -Quiet } 'video readiness' 19000
     Send-OwnedKey 0x24
     $root=Wait-AccessiblePlayer 'More options'
-    Set-Client ([int](920*$scale)) ([int](560*$scale))
-    $windowBounds=$root.Current.BoundingRectangle
-    if(![GpuiWindowKeys]::Hover($handle,$player.Id,[int]($windowBounds.X+$windowBounds.Width/2),[int]($windowBounds.Y+$windowBounds.Height/2))){throw 'Owned picture hover failed.'}
-    $null=Wait-For { !(Find-Control 'Playback position') } 'the playing transport to finish hiding' 14000
-    Assert-MenuBar
-    $proof.checks.Add('Wide playback menu stays visible when the transport is fully hidden')
-    Send-OwnedKey 0x24
-    $null=Invoke-Control 'Pause' $button
-    $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} 'paused transport for clean menu frames'
+    $proof.idleChrome=[Collections.Generic.List[object]]::new()
+    foreach($widthDip in 390,1280,920){
+        Set-Client ([int]($widthDip*$scale)) ([int](560*$scale))
+        Send-OwnedKey 0x24
+        $null=Wait-For {Find-Control 'Pause' -Enabled -Type $button} "playing transport at $widthDip DIP"
+        $windowBounds=$root.Current.BoundingRectangle
+        # Using a menu or transport command can keep keyboard focus on the
+        # controls. Click inside the picture before testing pointer idle.
+        $x=[int]($windowBounds.X+$windowBounds.Width/2)
+        $y=[int]($windowBounds.Y+$windowBounds.Height/2)
+        if(![GpuiWindowKeys]::OwnedMouse($handle,$handle,$player.Id,0x200,$false,$x,$y)){throw 'Owned picture hover failed.'}
+        if(![GpuiWindowKeys]::OwnedMouse($handle,$handle,$player.Id,0x201,$true,$x,$y)){throw 'Owned picture press failed.'}
+        if(![GpuiWindowKeys]::OwnedMouse($handle,$handle,$player.Id,0x202,$false,$x,$y)){throw 'Owned picture release failed.'}
+        $state=[ordered]@{widthDip=$widthDip;trace='';transport=$true;bar=$true;collapsed=$true;heading=$true}
+        $proof.idleChrome.Add($state)
+        $null=Wait-For {
+            $state.trace=(Select-String -LiteralPath $trace -Pattern '^chrome ' | Select-Object -Last 1).Line
+            if($state.trace -notmatch ' hidden true$'){return $false}
+            $state.transport=[bool](Find-Control 'Playback position')
+            $state.bar=[bool](Find-Control 'Playback menu bar' -Type ([System.Windows.Automation.ControlType]::MenuBar))
+            $state.collapsed=[bool](Find-Control 'Menus' -Type $button)
+            $state.heading=$false
+            foreach($name in 'Media','Playback','Audio','Video','Subtitle','View'){
+                if(Find-Control $name -Type $menuItem){$state.heading=$true;break}
+            }
+            Test-HiddenPlaybackChrome $state.trace $state.transport $state.bar $state.collapsed $state.heading
+        } "zero opacity with both title and transport absent at $widthDip DIP" 14000
+        Send-OwnedKey 0x24
+        $null=Wait-For {Find-Control 'Playback position' -Enabled} "revealed timeline at $widthDip DIP"
+        $null=Invoke-Control 'Pause' $button
+        $null=Wait-For {Find-Control 'Play' -Enabled -Type $button} "paused transport at $widthDip DIP"
+        if($widthDip -eq 390){
+            $null=Invoke-Control 'Menus' $button
+            foreach($name in 'Media','Playback','Audio','Video','Subtitle','View'){
+                $null=Wait-For {Find-Control $name -Type $menuItem} "revealed compact $name group"
+            }
+        }else{
+            Assert-MenuBar
+            $null=Invoke-Control 'View' $menuItem
+            $null=Wait-For {Find-Control 'Tools' -Type $menuItem} "revealed View menu at $widthDip DIP"
+        }
+        Send-OwnedKey 0x1b
+        $null=Wait-For {!(Find-Control 'Tools' -Type $menuItem) -and !(Find-Control 'Now playing' -Type $menuItem) -and ![GpuiWindowKeys]::MenuWindows($handle,$player.Id).Length} 'menu dismissal after reveal'
+        $proof.checks.Add("Playing at $widthDip DIP hides the title and transport at rest. Both return and pause and menu commands work.")
+        if($widthDip -ne 920){$null=Invoke-Control 'Play' $button}
+    }
     function Focused([string]$Name) {
         if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
             throw 'The owned player lost foreground during the keyboard focus check.'
@@ -1206,10 +1261,18 @@ function Test-Menus {
         }
         $null=Wait-For { [GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id) } 'owned HWND foreground for the keyboard focus check' 2000
     }
+    # Dismissing a title popup may restore its invoking heading. In that
+    # state F10 exits menu mode. Check Escape returns focus first so this
+    # test starts outside the bar and F10 has exactly one expected action.
+    $names=@('Media','Playback','Audio','Video','Subtitle','View')
+    $proof.focusedHeadingAfterDismiss=@($names | Where-Object {Focused $_})
+    if($proof.focusedHeadingAfterDismiss.Count){
+        Send-OwnedKey 0x1b
+        $null=Wait-For { !@($names | Where-Object {Focused $_}).Count } 'Escape to leave the title bar before F10'
+    }
     Send-OwnedKey 0x79 # F10
     $null=Wait-For { Focused 'Media' } 'F10 focuses the first menu heading'
     $tipNames=@('M','P','A','V','S','W'); $tipWidths=@(19,15,16,16,15,20)
-    $names=@('Media','Playback','Audio','Video','Subtitle','View')
     $frame=$root.Current.BoundingRectangle
     $proof.menuKeyTips=@(for($i=0;$i -lt $tipNames.Count;$i++){
         $tip=Wait-For { Find-Control "Access key $($tipNames[$i])" -Type ([System.Windows.Automation.ControlType]::ToolTip) } "key tip $($tipNames[$i])"
@@ -1467,11 +1530,112 @@ function Test-Compact {
     $proof.checks.Add('Minimum-size Home exposes file opening, its flyout and navigation')
 }
 
+function Read-LibraryRender {
+    $row=(Select-String -LiteralPath $trace -Pattern '^library-render ' | Select-Object -Last 1).Line
+    if($row -match '^library-render seq=(\d+) revision=(\d+) root=(\S+) cards=(\S*)$'){
+        return [ordered]@{sequence=[long]$Matches[1];revision=[long]$Matches[2];root=$Matches[3];cards=@($Matches[4] -split ',')}
+    }
+}
+
+function Wait-PlaylistName([string]$Expected) {
+    # Windows translates ordinary keydown into later WM_CHAR messages. Wait
+    # for those edits before posting Enter or invoking Create through UIA.
+    $null=Wait-For {
+        try{
+            $field=Find-Control 'Create a new playlist' -Type ([System.Windows.Automation.ControlType]::Edit)
+            $pattern=$null
+            $field -and $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and
+                $pattern.Current.Value -ieq $Expected
+        }catch [System.Windows.Automation.ElementNotAvailableException]{$false}
+    } "the playlist editor to contain $Expected"
+}
+
+function Test-LibraryQueueFailure {
+    $proof.queueFailureDriver=$true
+    $baseline=(Get-FileHash -LiteralPath $libraryFile).Hash
+    $proof.queueOriginalSha256=$baseline
+    $capacity='The play queue can contain up to 10,000 items. 1 slot available. Select fewer items or free space and try again.'
+    $save='Could not save the play queue. The queue is unchanged. Check profile access and try again.'
+    function Confirm-Retained([string]$Message){
+        $null=Wait-For {Find-Control $Message} "the rejection alert ($Message)"
+        Send-OwnedKey 0x1b
+        $null=Wait-For {
+            !(Find-Control $Message) -and (Test-Selected 'Select Zulu' $true $checkbox) -and
+                (Test-Selected 'Select Alpha' $true $checkbox)
+        } 'the same two checked cards after error dismissal'
+        if((Get-FileHash -LiteralPath $libraryFile).Hash -ne $baseline){throw 'An unsuccessful queue edit changed the private profile.'}
+    }
+    $null=Invoke-Control 'Add to' $button
+    $null=Invoke-Control 'Play queue' ([System.Windows.Automation.ControlType]::MenuItem)
+    Confirm-Retained $capacity
+    Save-LibraryState 'over-capacity-selection-retained'
+    $proof.checks.Add('A 9,999-entry queue reports its one free slot and retains both selected cards.')
+    # Zulu can be promoted without a new slot, leaving the last slot for
+    # Alpha. Deny replacement only on the disposable, verified test file.
+    $blocked=[IO.File]::Open($libraryFile,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+        $null=Invoke-Control 'Play next' $button
+        Confirm-Retained $save
+        Save-LibraryState 'failed-save-selection-retained'
+    }finally{$blocked.Dispose()}
+    $proof.checks.Add('Denying replacement preserves the original bytes and both selections for retry.')
+    $zulu="Q`t$video\Zulu.mp4";$alpha="Q`t$video\Alpha.mp4"
+    $null=Invoke-Control 'Play next' $button
+    $null=Wait-For {!(Find-Control 'Select all') -and (Test-Selected 'Select Alpha' $false $checkbox)} 'the saved selection to clear'
+    $rows=@((Read-ProfileText $libraryFile) -split '\r?\n' | Where-Object { $_ -like "Q`t*" })
+    if($rows.Count -ne 10000 -or $rows[0] -cne $zulu -or $rows[1] -cne $alpha){throw 'Retry failed to promote Zulu and insert Alpha in descending order.'}
+    $null=Invoke-Control 'Select Alpha' $checkbox
+    $null=Wait-For {Test-Selected 'Select Alpha' $true $checkbox} 'a fresh Alpha selection'
+    $null=Invoke-Control 'Play next' $button
+    $null=Wait-For {!(Find-Control 'Select all') -and (Test-Selected 'Select Alpha' $false $checkbox)} 'full queue promotion'
+    $rows=@((Read-ProfileText $libraryFile) -split '\r?\n' | Where-Object { $_ -like "Q`t*" })
+    if($rows.Count -ne 10000 -or $rows[0] -cne $alpha -or $rows[1] -cne $zulu -or
+        @($rows | Where-Object {$_ -ceq "Q`t$secondVideo\Bravo.mp4"}).Count -ne 9998){
+        throw 'Promotion at full capacity lost a duplicate queue slot or added an extra copy.'
+    }
+    $proof.queueSavedSha256=(Get-FileHash -LiteralPath $libraryFile).Hash
+    $proof.checks.Add('Retry fills the queue exactly. Promoting Alpha uses no additional slot and preserves all 9,998 Bravo copies.')
+}
+
+function Save-LibraryState([string]$Action){
+    $state=[ordered]@{
+        action=$Action;timestamp=[Diagnostics.Stopwatch]::GetTimestamp()
+        foregroundPid=[GpuiWindowKeys]::ForegroundPid();pointer=[GpuiWindowKeys]::PhysicalPointer()
+        render=Read-LibraryRender
+        controls=@(foreach($tree in Get-PlayerTrees){
+            try{
+                foreach($element in $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)){
+                    try{
+                        $node=$element.Current
+                        if($node.ProcessId -ne $player.Id -or ($node.Name -notmatch 'Alpha|Bravo|Zulu|Videos A|Videos B|folder|Sort by' -and !$node.HasKeyboardFocus)){continue}
+                        $toggle=$null
+                        $checked=if($node.ControlType -eq [System.Windows.Automation.ControlType]::CheckBox -and
+                            $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$toggle)){
+                            $toggle.Current.ToggleState.ToString()
+                        }
+                        [ordered]@{name=$node.Name;role=$node.ControlType.ProgrammaticName;runtimeId=@($element.GetRuntimeId())
+                            bounds=$node.BoundingRectangle.ToString();focus=$node.HasKeyboardFocus
+                            enabled=$node.IsEnabled;offscreen=$node.IsOffscreen;checked=$checked}
+                    }catch [System.Windows.Automation.ElementNotAvailableException]{[ordered]@{expired=$true}}
+                }
+            }catch [System.Windows.Automation.ElementNotAvailableException]{[ordered]@{expiredTree=$true}}
+        })
+    }
+    $proof.libraryActions.Add($state)
+    $state | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath (Join-Path $folder 'library-actions.jsonl')
+}
+
 function Test-Library {
     Set-Client 1440 980
+    $proof.libraryActions=[Collections.Generic.List[object]]::new()
+    $proof.libraryInput=$LibraryInput
     $proof.priorTopmost=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
     $libraryBox=[GpuiWindowKeys]::PhysicalBox($handle,$player.Id,$false)
-    $null=[GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$libraryBox[0]+18,$libraryBox[1]+68)
+    $origin=[GpuiWindowKeys]::PhysicalPointer()
+    $px=$libraryBox[0]+18
+    $py=$libraryBox[1]+68
+    if([GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$px,$py) -ne $handle){throw 'Cannot park the pointer inside the owned library.'}
+    $proof.libraryPointer=[ordered]@{origin=$origin;x=$px;y=$py}
     $root=Wait-AccessiblePlayer 'Music library'
     Mark-LibraryCapture 'music-empty'
     $null=Invoke-Control 'Music library'
@@ -1495,19 +1659,68 @@ function Test-Library {
     }
     $proof.checks.Add('Real scanned videos are reordered by the Sort menu')
 
-    $null=Invoke-Control 'Video folders'
-    $null=Invoke-Control 'All folders'
-    $null=Invoke-Control $video
-    $null=Wait-For {Find-Control ([IO.Path]::GetFileName($video)) -Enabled} 'the selected folder filter'
-    $null=Wait-For {Find-Control 'Select Zulu' -Enabled} 'Zulu selection checkbox'
-    if(Find-Control 'Bravo'){throw 'Folder selection leaked a video from a different folder.'}
-    Mark-LibraryCapture 'video-selection'
-    $null=Invoke-Control 'Select Zulu'
-    $null=Wait-For { Test-Selected 'Select Zulu' $true } 'the selected Zulu checkbox'
+    $checkbox=[System.Windows.Automation.ControlType]::CheckBox
+    $button=[System.Windows.Automation.ControlType]::Button
+    try{
+        Save-LibraryState 'sorted'
+        $null=Invoke-Control 'Video folders' ([System.Windows.Automation.ControlType]::TabItem)
+        $before=Wait-For {
+            $render=Read-LibraryRender
+            if($render.root -eq 'all' -and (Find-Control 'All folders' -Enabled -Type $button)){return $render}
+        } 'the all-folders revision'
+        Save-LibraryState 'folder-view'
+        $null=Invoke-Control 'All folders' $button
+        $null=Wait-For {Find-Control $video -Enabled -Type ([System.Windows.Automation.ControlType]::MenuItem)} 'the saved Videos A menu row'
+        Save-LibraryState 'folder-menu'
+        $null=Invoke-Control $video ([System.Windows.Automation.ControlType]::MenuItem)
+        $null=Wait-For {
+            $render=Read-LibraryRender
+            $render.sequence -gt $before.sequence -and $render.revision -gt $before.revision -and
+                $render.root -match '^\d+$' -and $render.cards.Count -eq 2 -and
+                (Find-Control ([IO.Path]::GetFileName($video)) -Enabled -Type $button) -and
+                !(Find-Control $video -Type ([System.Windows.Automation.ControlType]::MenuItem))
+        } 'a newer rendered folder revision for Videos A with exactly two cards'
+        Save-LibraryState 'folder-selected'
+        $zuluBox=Wait-For {
+            if((Test-Selected 'Select Alpha' $false $checkbox) -and (Test-Selected 'Select Zulu' $false $checkbox)){
+                Find-Control 'Select Zulu' -Enabled -Type $checkbox
+            }
+        } 'Alpha and Zulu unchecked in the new revision'
+        if((Find-Control 'Bravo') -or (Find-Control 'Select Bravo')){throw 'Folder selection leaked a video from a different folder.'}
+        $r=$zuluBox.Current.BoundingRectangle
+        $x=[int]($r.Left+$r.Width/2);$y=[int]($r.Top+$r.Height/2)
+        $pointer=[GpuiWindowKeys]::PhysicalPointer()
+        if($pointer[0] -ne $px -or $pointer[1] -ne $py){throw 'The pointer moved during the folder transition.'}
+        if($LibraryInput -eq 'Moved'){
+            if([GpuiWindowKeys]::HoverOwnedAt($handle,$player.Id,$x,$y) -ne $handle){throw 'Zulu hover did not reach the owned window.'}
+            $proof.libraryPointer.x=$x
+            $proof.libraryPointer.y=$y
+        }elseif($LibraryInput -eq 'Refocus'){
+            (Find-Control 'Search this page' -Enabled).SetFocus()
+            $null=Wait-For { (Find-Control 'Search this page' -Enabled).Current.HasKeyboardFocus } 'focus to leave the folder toolbar for Search'
+            Save-LibraryState 'search-focused'
+            $zuluBox=Find-Control 'Select Zulu' -Enabled -Type $checkbox
+            $zuluBox.SetFocus()
+            $null=Wait-For { (Find-Control 'Select Zulu' -Enabled -Type $checkbox).Current.HasKeyboardFocus } 'focus to return to Select Zulu'
+        }
+        Save-LibraryState 'before-zulu-toggle'
+        Mark-LibraryCapture 'video-selection'
+        if($LibraryInput -eq 'Physical'){
+            if(![GpuiWindowKeys]::ClickOwnedControl($handle,$player.Id,$x,$y,1)){throw 'Physical Zulu click failed the ownership or hit test.'}
+        }else{
+            $null=Invoke-Control 'Select Zulu' $checkbox
+        }
+        $null=Wait-For { (Test-Selected 'Select Zulu' $true $checkbox) -and (Test-Selected 'Select Alpha' $false $checkbox) } 'only Zulu selected after one toggle'
+        Save-LibraryState 'zulu-selected'
+    }catch{
+        Save-LibraryState 'folder-action-failed'
+        throw
+    }
     $null=Wait-For {Find-Control 'Select all' -Enabled} 'the selected Video toolbar'
     Wait-LibraryCapture
     $null=Invoke-Control 'Select all'
     $null=Wait-For { (Test-Selected 'Select Zulu' $true) -and (Test-Selected 'Select Alpha' $true) } 'all visible videos selected'
+    if($LibraryQueueFailure){Test-LibraryQueueFailure;return}
     $null=Invoke-Control 'Clear selection'
     $null=Wait-For {
         (Test-Selected 'Select Zulu' $false) -and (Test-Selected 'Select Alpha' $false) -and !(Find-Control 'Play next')
@@ -1523,6 +1736,10 @@ function Test-Library {
     $null=Invoke-Control 'Add to'
     $null=Invoke-Control 'Play queue' ([System.Windows.Automation.ControlType]::MenuItem)
     $null=Wait-For { Test-ProfileRecord "Q`t$video\Zulu.mp4" } 'additional queue write'
+    $savedQueue=@((Read-ProfileText $libraryFile) -split '\r?\n' | Where-Object {$_ -like "Q`t*"})
+    if(($savedQueue -join "`n") -cne (@("Q`t$video\Alpha.mp4","Q`t$video\Zulu.mp4") -join "`n")){
+        throw 'Expected one Alpha and one Zulu in that order after selection and retry.'
+    }
     $proof.checks.Add('Folder filter, selection, clear, Play next and Add to queue update the view and profile')
 
     $null=Invoke-Control 'Play queue'
@@ -1533,7 +1750,7 @@ function Test-Library {
     $nameField=Wait-For {Find-Control 'Create a new playlist' -Type ([System.Windows.Automation.ControlType]::Edit)} 'the playlist name edit'
     $nameField.SetFocus()
     foreach($key in [char[]]'regression'){Send-OwnedKey ([uint32][char]::ToUpperInvariant($key))}
-    # Submit through the same ordered input queue as the typed name.
+    Wait-PlaylistName 'regression'
     Send-OwnedKey 0x0d
     $null=Wait-For {Find-Control 'Play playlist' -Enabled} 'play saved playlist'
     $list=Wait-For {
@@ -1591,6 +1808,7 @@ function Test-Library {
     $null=Invoke-Control 'New playlist'
     $null=Wait-For {Find-Control 'Create' -Enabled} 'empty playlist name prompt'
     foreach($key in [char[]]'empty'){Send-OwnedKey ([uint32][char]::ToUpperInvariant($key))}
+    Wait-PlaylistName 'empty'
     $null=Invoke-Control 'Create'
     $null=Wait-For {Find-Control 'This playlist is empty. Add files to get started.'} 'empty playlist guidance'
     if((Find-Control 'Play playlist') -or (Find-Control 'Add to play queue')){
@@ -1644,6 +1862,8 @@ function Test-Library {
     $null=Invoke-Control 'Remember recent media'
     $null=Wait-For {Test-ProfileRecord "H`t0"} 'disabled recent history'
     if((Read-ProfileText $libraryFile) -match '(?m)^R\t'){throw 'Disabling recent history retained old entries.'}
+    $keptQueue=@((Read-ProfileText $libraryFile) -split '\r?\n' | Where-Object {$_ -like "Q`t*"})
+    if(($keptQueue -join "`n") -cne ($expected -join "`n")){throw 'Disabling recent history changed the play queue.'}
     $null=Invoke-Control 'Remember recent media'
     $null=Wait-For {Test-ProfileRecord "H`t1"} 'restored history setting'
     $proof.checks.Add('Recent history can be cleared, disabled and reenabled')
@@ -1707,6 +1927,9 @@ $results=@(foreach($backend in $Engine) {
         }
         Copy-Item -LiteralPath $Fixture -Destination (Join-Path $secondVideo 'Bravo.mp4')
         @("D`t$video","D`t$secondVideo","R`t$Fixture","H`t1")|Set-Content -LiteralPath $libraryFile -Encoding utf8
+        if($LibraryQueueFailure){
+            (@("Q`t$secondVideo\Bravo.mp4") * 9998 + @("Q`t$video\Zulu.mp4")) | Add-Content -LiteralPath $libraryFile -Encoding utf8
+        }
     }
     $arguments=@('--backend',$backend,'--trace',$trace,'--profile-root',$profile)
     if($BugReports -and $backend -eq 'vlc'){
@@ -1997,6 +2220,10 @@ $results=@(foreach($backend in $Engine) {
             })
         }
     } finally {
+        if($proof.Contains('libraryPointer')){
+            $parked=$proof.libraryPointer
+            [GpuiWindowKeys]::RestorePhysicalPointer($parked.x,$parked.y,$parked.origin[0],$parked.origin[1])
+        }
         if($proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
         if($PausedAway -and $proof.Contains('interruptedByPlayback') -and $proof.interruptedByPlayback){
             # A changed playback session belongs to the person who took over.
@@ -2028,7 +2255,7 @@ $results=@(foreach($backend in $Engine) {
 })
 $report=[ordered]@{shellSha256=$build.shellSha256;bridgeSha256=$build.bridgeSha256;library=[bool]$Library;compact=[bool]$Compact;menus=[bool]$Menus;flyouts=[bool]$Flyouts;pointerCheck=$PointerCheck;
     shellPath=$shell;componentOnly=[bool]$ComponentOnly;subtitled=[bool]$Subtitled;libraryCheckbox=[bool]$LibraryCheckbox;checkboxInput=$CheckboxInput;
-    libraryMenus=[bool]$LibraryMenus;libraryTheme=$LibraryTheme;
+    libraryMenus=[bool]$LibraryMenus;libraryTheme=$LibraryTheme;libraryQueueFailure=[bool]$LibraryQueueFailure;libraryInput=$LibraryInput;
     boundsToolSha256=(Get-FileHash -LiteralPath $BoundsTool).Hash;
     qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
     testSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash;

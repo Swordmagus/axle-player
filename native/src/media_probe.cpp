@@ -10,6 +10,7 @@
 #include "media_address.h"
 #include "backend.h"
 #include "backend_debug.h"
+#include "backend_runtime.h"
 // Official BSD-licensed C API declarations retained in the pinned MPC-HC source.
 // Only its typedefs/enums are used: its default DLL-search wrapper is never called.
 #include "../../upstream/mpc-hc/include/MediaInfo/MediaInfoDLL.h"
@@ -64,11 +65,11 @@ struct MediaProbe::Impl {
         MEDIAINFO_Open_Buffer_Continue_GoTo_Get bufferSeek=nullptr;
         MEDIAINFO_Open_Buffer_Finalize bufferFinish=nullptr;
     } api;
-    explicit Impl(std::filesystem::path path):runtime(std::filesystem::absolute(std::move(path))){}
+    explicit Impl(std::filesystem::path path):runtime(std::move(path)){}
     ~Impl(){if(module)FreeLibrary(module);}
     void load(){
         if(module)return;
-        HMODULE candidate=LoadLibraryExW((runtime/L"MediaInfo.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        HMODULE candidate=backend_runtime::loadModule(runtime/L"MediaInfo.dll");
         if(!candidate)throw std::runtime_error("The project-local metadata library is unavailable.");
         Api next;
 #define PROBE_EXPORT(field,name) next.field=reinterpret_cast<decltype(next.field)>(GetProcAddress(candidate,name))
@@ -119,7 +120,7 @@ struct MediaProbe::Impl {
 };
 MediaProbe::MediaProbe(std::filesystem::path runtime):impl_(std::make_unique<Impl>(std::move(runtime))){}
 MediaProbe::~MediaProbe()=default;
-MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters, ProbeBudget* budget){
+MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readChapters, ProbeBudget* budget, bool durationOnly){
     MediaDetails result;
     const auto start=GetTickCount64();
     const auto text=path.wstring();
@@ -146,6 +147,11 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
             if (!value) return std::wstring{};
             return budget ? std::wstring(value,navigation::boundedLength(value,256)) : std::wstring(value);
         };
+        result.durationMilliseconds=get(MediaInfo_Stream_General,L"Duration");
+        if (durationOnly) {
+            result.available=!result.durationMilliseconds.empty();
+            return result;
+        }
         result.videoStreams=api.count(handle.get(),MediaInfo_Stream_Video,static_cast<size_t>(-1));
         result.audioStreams=api.count(handle.get(),MediaInfo_Stream_Audio,static_cast<size_t>(-1));
         result.subtitleStreams=api.count(handle.get(),MediaInfo_Stream_Text,static_cast<size_t>(-1));
@@ -160,7 +166,6 @@ MediaDetails MediaProbe::inspect(const std::filesystem::path& path, bool readCha
             if (!result.videoStreams && result.audioStreams==1)
                 result.encrypted|=encrypted(get(MediaInfo_Stream_Audio,L"Encryption"));
         }
-        result.durationMilliseconds=get(MediaInfo_Stream_General,L"Duration");
         // Multiple Matroska editions can have separate timelines. Only expose
         // a single chronological table in this container-timestamp fallback.
         if (readChapters && api.getIndexed && api.count(handle.get(),MediaInfo_Stream_Menu,size_t(-1))==1) {

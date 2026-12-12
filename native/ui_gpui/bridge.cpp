@@ -27,40 +27,29 @@
 #include <stdexcept>
 
 namespace {
-std::mutex profileWrite;
-
-std::vector<std::wstring> scanVideoTree(const media::Store& store) {
-    namespace fs = std::filesystem;
-    const media::ScanLimits limits;
-    std::vector<std::wstring> result;
-    std::set<std::wstring> files, directories;
-    std::size_t visited = 0, roots = 0;
-    for (const auto& location : store.foldersFor(false)) {
-        if (roots++ == limits.maxFolders) break;
-        std::error_code error;
-        auto root = fs::absolute(location, error).lexically_normal();
-        if (error || !directories.insert(media::lower(root.wstring())).second) continue;
-        fs::recursive_directory_iterator item(root, fs::directory_options::skip_permission_denied, error);
-        const fs::recursive_directory_iterator end;
-        while (!error && item != end) {
-            if (visited++ == limits.maxVisited || result.size() == limits.maxFiles) return result;
-            const auto& path = item->path();
-            const auto attributes = GetFileAttributesW(path.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES) {
-                item.disable_recursion_pending();
-            } else if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
-                // A junction can revisit a parent or leave the selected library.
-                if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) item.disable_recursion_pending();
-            } else if (!media::audioFile(path) && media::mediaFile(path) && item->is_regular_file(error)) {
-                auto name = path.wstring();
-                if (files.insert(media::lower(name)).second) result.push_back(std::move(name));
-            }
-            error.clear();
-            item.increment(error);
+// Serialize the entire read/modify/replace transaction across player processes.
+// The handle (never a pid or a stale sentinel) owns the lease. Read-only calls
+// see one atomic snapshot and do not create files in a read-only profile.
+struct ProfileLease {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    explicit ProfileLease(const wchar_t* root, bool writing = true) {
+        if (!writing) return;
+        namespace fs = std::filesystem;
+        auto directory = media::extendedFilePath(fs::absolute(fs::path(root) / L"userdata").lexically_normal());
+        fs::create_directories(directory);
+        const auto path = fs::path(directory) / L".library.lock";
+        for (int attempt = 0; attempt != 100; ++attempt) {
+            file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (file != INVALID_HANDLE_VALUE) return;
+            if (GetLastError() != ERROR_SHARING_VIOLATION) break;
+            Sleep(2);
         }
+        throw std::runtime_error("Profile is busy or read-only");
     }
-    return result;
-}
+    ProfileLease(const ProfileLease&) = delete;
+    ~ProfileLease() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+};
 struct CloseHandleDeleter {
     void operator()(void* value) const noexcept { CloseHandle(value); }
 };
@@ -385,8 +374,8 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         switch (action) {
         case PlaybackAction::play: return controller.play();
         case PlaybackAction::pause: return controller.pause();
-        case PlaybackAction::stop: controller.stop(); return true;
-        case PlaybackAction::seek: controller.seek(value); return true;
+        case PlaybackAction::stop: return controller.stop(true);
+        case PlaybackAction::seek: return controller.seek(value);
         case PlaybackAction::back10:
         case PlaybackAction::forward30: {
             using namespace media::presentation;
@@ -394,12 +383,11 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
                 action == PlaybackAction::back10 ? SkipCommand::back10 : SkipCommand::forward30,
                 state.status == media::Status::playing || state.status == media::Status::paused);
             if (!target) return false;
-            controller.seek(*target);
-            return true;
+            return controller.seek(*target);
         }
-        case PlaybackAction::volume: controller.volume(static_cast<int>(std::clamp(value, 0., 100.))); return true;
-        case PlaybackAction::mute: controller.mute(value != 0); return true;
-        case PlaybackAction::rate: controller.rate(value); return true;
+        case PlaybackAction::volume: return controller.volume(static_cast<int>(std::clamp(value, 0., 100.)));
+        case PlaybackAction::mute: return controller.mute(value != 0);
+        case PlaybackAction::rate: return controller.rate(value);
         default: break;
         }
         if (!backend || controller.retiring()) return false;
@@ -414,9 +402,7 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
             const auto tracks = audio ? backend->audioTracks() : backend->subtitleTracks();
             if (std::none_of(tracks.begin(), tracks.end(), [id](const auto& t) { return t.id == id; }))
                 return false;
-            if (audio) backend->audioTrack(id);
-            else backend->subtitleTrack(id);
-            return true;
+            return audio ? backend->submitAudioTrack(id) : backend->submitSubtitleTrack(id);
         }
         case PlaybackAction::subtitleFile:
             if (!path || !capabilities.externalSubtitles) return false;
@@ -430,13 +416,11 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
             return false;
         case PlaybackAction::nextFrame:
             if (!capabilities.frameStep) return false;
-            backend->nextFrame();
-            return true;
+            return backend->submitNextFrame();
         case PlaybackAction::previousChapter:
         case PlaybackAction::nextChapter:
             if (!capabilities.chapters) return false;
-            backend->chapter(action == PlaybackAction::previousChapter ? -1 : 1);
-            return true;
+            return backend->submitChapter(action == PlaybackAction::previousChapter ? -1 : 1);
         case PlaybackAction::rendererSettings:
             if (!capabilities.nativeSettings) return false;
             backend->settings(player->window);
@@ -456,7 +440,7 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
 // The final packet seals the worker's replaceable preview and arms the same
 // generation-bound clock acknowledgement that guards A–B repeat and restoration.
 enum class ScrubMode { moving, settled, release };
-static bool submitScrub(Playback* player, std::uint64_t generation, double seconds, ScrubMode mode) noexcept {
+static bool submitScrub(Playback* player, std::uint64_t generation, double seconds, ScrubMode mode, bool* busy = nullptr) noexcept {
     if (!player || player->closing || !std::isfinite(seconds)) return false;
     try {
         auto& controller = player->controller;
@@ -470,9 +454,9 @@ static bool submitScrub(Playback* player, std::uint64_t generation, double secon
         const bool final = mode == ScrubMode::release;
         const bool restoring = controller.restoring();
         auto send = [&](double time) {
-            if (!restoring) return backend->scrub(time, final);
-            controller.seek(time);
-            return true;
+            const auto result = restoring ? controller.seek(time) : backend->submitScrub(time, final);
+            if (busy) *busy = result.status == media::Admission::busy;
+            return bool(result);
         };
         if (final) {
             player->scrubTargets = {};
@@ -497,6 +481,25 @@ static bool submitScrub(Playback* player, std::uint64_t generation, double secon
 
 bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool final) noexcept {
     return submitScrub(player, generation, seconds, final ? ScrubMode::release : ScrubMode::moving);
+}
+
+// 1 accepted, 0 busy (transient), -1 rejected. Never transport localized text as policy.
+int mp_finish_scrub(Playback* player, std::uint64_t generation, double target, bool resume) noexcept {
+    if (!player || player->closing || player->controller.generation() != generation ||
+        player->controller.retiring() || !player->controller.backend()) return -1;
+    try {
+        if (resume) {
+            auto result = player->controller.play();
+            return result ? 1 : result.status == media::Admission::busy ? 0 : -1;
+        }
+        bool busy = false;
+        return submitScrub(player, generation, target, ScrubMode::release, &busy) ? 1 : busy ? 0 : -1;
+    } catch (...) { return -1; }
+}
+
+bool mp_host_startup_failed(Playback* player, std::uint64_t generation) noexcept {
+    return player && !player->closing && player->controller.generation() == generation &&
+           player->controller.hostStartupFailed();
 }
 
 bool mp_refine_scrub(Playback* player, std::uint64_t generation, double seconds) noexcept {
@@ -527,6 +530,24 @@ void mp_tracks(Playback* player, bool audio, TrackVisitor visit, void* output) n
         for (const auto& track : audio ? backend->audioTracks() : backend->subtitleTracks())
             visit(output, track.id, track.name.data(), track.name.size(), track.selected);
     } catch (...) {}
+}
+
+bool mp_subtitle_update(Playback* player, std::uint64_t* cursor, wchar_t* text, std::size_t capacity,
+                        std::size_t* length) noexcept {
+    if (!player || !cursor || !text || !capacity || !length) return false;
+    *length = 0;
+    try {
+        if (!player->closing && !player->controller.retiring() &&
+            (player->state.status == media::Status::playing || player->state.status == media::Status::paused)) {
+            if (const auto* backend = player->controller.backend()) {
+                auto update = media::directShowSubtitleUpdate(*backend, player->state.position, *cursor);
+                if (!update) return false;
+                *length = update->copy(text, capacity);
+                return true;
+            }
+        }
+    } catch (...) {}
+    return std::exchange(*cursor, 0) != 0;
 }
 
 std::size_t mp_subtitle(Playback* player, wchar_t* text, std::size_t capacity) noexcept {
@@ -670,12 +691,40 @@ bool mp_recent_media(const wchar_t* root, const wchar_t* opened, HistoryVisitor 
                       void* output) noexcept {
     if (!root || !*root || !visit) return false;
     try {
-        const std::lock_guard lock(profileWrite);
-        media::Store store(root);
-        if (opened && *opened && store.rememberRecent) store.remember(opened);
-        const auto count = std::min<std::size_t>(30, store.recent.size());
-        for (std::size_t i = 0; i < count; ++i)
-            visit(output, store.recent[i].data(), store.recent[i].size());
+        std::vector<std::wstring> recent;
+        {
+            const ProfileLease lease(root, opened && *opened);
+            media::Store store(root);
+            if (!store.complete() || (opened && *opened && !store.remember(opened))) return false;
+            recent = std::move(store.recent);
+        }
+        // Visitors can re-enter the bridge, including from another language.
+        for (std::size_t i = 0; i < (std::min)(std::size_t{30}, recent.size()); ++i)
+            visit(output, recent[i].data(), recent[i].size());
+        return true;
+    } catch (...) { return false; }
+}
+
+bool mp_library_snapshot(const wchar_t* root, LibraryVisitor visit, void* output,
+                         std::size_t* unavailable, bool* truncated) noexcept {
+    if (!root || !*root || !visit || !unavailable || !truncated) return false;
+    try {
+        const media::Store store(root);
+        if (!store.complete()) return false;
+        auto music = store.scanDetailed(true);
+        auto videos = store.scanDetailed(false);
+        auto playlists = media::playlist_creation::listOwnedPlaylists(root);
+        *unavailable = music.errorCount + videos.errorCount + !playlists.ok;
+        *truncated = music.truncated || videos.truncated;
+        auto send = [&](LibraryList kind, const auto& paths) {
+            for (const auto& path : paths)
+                visit(output, static_cast<std::uint32_t>(kind), path.data(), path.size());
+        };
+        send(LibraryList::musicFolders, store.foldersFor(true));
+        send(LibraryList::videoFolders, store.foldersFor(false));
+        send(LibraryList::music, music.files);
+        send(LibraryList::video, videos.files);
+        if (playlists.ok) send(LibraryList::playlists, playlists.paths);
         return true;
     } catch (...) { return false; }
 }
@@ -684,12 +733,13 @@ bool mp_library_list(const wchar_t* root, LibraryList kind, HistoryVisitor visit
     if (!root || !*root || !visit) return false;
     try {
         media::Store store(root);
+        if (kind != LibraryList::playlists && !store.complete()) return false;
         std::vector<std::wstring> paths;
         switch (kind) {
         case LibraryList::musicFolders: paths = store.foldersFor(true); break;
         case LibraryList::videoFolders: paths = store.foldersFor(false); break;
         case LibraryList::music: paths = store.scan(true); break;
-        case LibraryList::video: paths = scanVideoTree(store); break;
+        case LibraryList::video: paths = store.scan(false); break;
         case LibraryList::queue: paths = std::move(store.queue); break;
         case LibraryList::playlists: {
             auto result = media::playlist_creation::listOwnedPlaylists(root);
@@ -767,7 +817,8 @@ void mp_probe_source(const wchar_t* runtime, const wchar_t* path, SourceProbe* o
 std::uint64_t mp_file_duration(const wchar_t* runtime, const wchar_t* path) noexcept {
     if (!runtime || !*runtime || !path || !*path) return 0;
     try {
-        const auto text = media::utf8(mediaProbe(runtime)->inspect(path).durationMilliseconds);
+        media::ProbeBudget budget;
+        const auto text = media::utf8(mediaProbe(runtime)->inspect(path, false, &budget, true).durationMilliseconds);
         double ms = 0;
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), ms);
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
@@ -781,33 +832,48 @@ bool mp_library_folder(const wchar_t* root, bool audio, bool add, const wchar_t*
     try {
         std::error_code error;
         if (add && !std::filesystem::is_directory(path, error)) return false;
-        const std::lock_guard lock(profileWrite);
+        const ProfileLease lease(root);
         media::Store store(root);
+        if (!store.complete()) return false;
         if (add) store.addFolder(audio, path);
         else store.removeFolder(audio, path);
         return store.save();
     } catch (...) { return false; }
 }
 
-bool mp_write_queue(const wchar_t* root, const wchar_t* const* paths, std::size_t count) noexcept {
-    if (!root || !*root || (count && !paths) || count > 10000) return false;
+bool mp_commit_playback(const wchar_t* root, const wchar_t* opened, bool replaceQueue,
+                        const wchar_t* const* paths, std::size_t count, bool* remembered) noexcept {
+    if (!root || !*root || (opened && !*opened) || (count && (!paths || !replaceQueue)) ||
+        count > media::Store::maxQueue) return false;
     try {
-        const std::lock_guard lock(profileWrite);
+        const ProfileLease lease(root);
         media::Store store(root);
-        store.queue.clear();
-        for (std::size_t index = 0; index < count; ++index) {
-            if (!paths[index] || !*paths[index]) return false;
-            store.queue.emplace_back(paths[index]);
+        if (!store.complete()) return false;
+        if (replaceQueue) {
+            store.queue.clear();
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!paths[i] || !*paths[i]) return false;
+                store.queue.emplace_back(paths[i]);
+            }
         }
-        return store.save();
+        const bool add = opened && store.rememberRecent;
+        if (add && !store.addRecent(opened)) return false;
+        if ((replaceQueue || add) && !store.save()) return false;
+        if (remembered) *remembered = add;
+        return true;
     } catch (...) { return false; }
+}
+
+bool mp_write_queue(const wchar_t* root, const wchar_t* const* paths, std::size_t count) noexcept {
+    return mp_commit_playback(root, nullptr, true, paths, count, nullptr);
 }
 
 int mp_remember_recent(const wchar_t* root, int enabled) noexcept {
     if (!root || !*root || enabled < -1 || enabled > 1) return -1;
     try {
-        const std::lock_guard lock(profileWrite);
+        const ProfileLease lease(root, enabled != -1);
         media::Store store(root);
+        if (!store.complete()) return -1;
         if (enabled != -1 && !store.setRememberRecent(enabled != 0)) return -1;
         return store.rememberRecent ? 1 : 0;
     } catch (...) { return -1; }

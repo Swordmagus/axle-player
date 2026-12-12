@@ -25,9 +25,7 @@ use crate::{
 
 // Dark playback surface in the pre-GPUI project's reference transport palette.
 const VIDEO_OVERLAY: u32 = 0x1c1c1cb3;
-const ACCENT: u32 = 0xff8232;
 const INK: u32 = 0xffffff;
-const MUTED: u32 = 0xc6c6c6;
 const TRANSPORT_HIDE_OFFSET: f32 = 104.0;
 
 pub(crate) fn track_menu_anchor(
@@ -131,7 +129,47 @@ fn flyout_surface(panel: Stateful<Div>, palette: Palette) -> Stateful<Div> {
         .shadow_lg()
 }
 
+fn player_mark(edge: f32) -> Div {
+    div()
+        .size(px(edge))
+        .rounded_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(rgb(0xff8436), 0.0),
+            gpui::linear_color_stop(rgb(0xa02eac), 1.0),
+        ))
+        .child(
+            div()
+                .size(px(edge * 0.82))
+                .rounded_full()
+                .bg(rgb(0x222129))
+                .text_color(rgb(0xffffff))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(system_glyph("\u{e768}", edge * 0.44)),
+        )
+}
+
+static SYSTEM_ICONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn use_system_icons() {
+    SYSTEM_ICONS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn glyph(icon: &'static str, size: f32) -> Div {
+    if SYSTEM_ICONS.load(std::sync::atomic::Ordering::Relaxed) {
+        return system_glyph(match icon {
+            "\u{e30d}" => "\u{e8b1}", "\u{e93f}" => "\u{e8fd}", "\u{e940}" => "\u{e8d6}",
+            "\u{ed3b}" => "\u{e90b}", "\u{f5b0}" => "\u{e768}", "\u{e62e}" => "\u{e769}",
+            "\u{e622}" => "\u{e892}", "\u{e623}" => "\u{e893}", "\u{f5e7}" => "\u{e8ee}",
+            other => other,
+        }, size);
+    }
     div()
         .font_family(ICON_FAMILY)
         .text_size(px(size))
@@ -351,7 +389,9 @@ fn titlebar(view: &MediaApp, window: &Window, cx: &Context<MediaApp>) -> Statefu
                 .pr(px(10.0))
                 .when(playback, |identity| identity.flex_none().w(px(120.0)).whitespace_nowrap())
                 .window_control_area(WindowControlArea::Drag)
-                .child(img(view.options.assets.join("MediaPlayerAppList.png")).size(px(24.0)))
+                .child(if view.options.app_icon {
+                    img(view.options.assets.join("MediaPlayerAppList.png")).size(px(24.0)).into_any_element()
+                } else { player_mark(18.0).into_any_element() })
                 .child(div().when(playback, |name| name.relative().top(px(1.0))).child("Media Player")),
         )
         .when(playback && !window.is_fullscreen(), |bar| {
@@ -1187,8 +1227,10 @@ fn home_welcome(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Stat
                 .when(stack, |panel| panel.flex_col())
                 .gap(px(if available >= 720.0 { 32.0 } else { 12.0 }))
                 .py(px(12.0))
-                .child(img(view.options.assets.join("HomeGradient.png"))
-                    .size(px(artwork)).flex_none().object_fit(gpui::ObjectFit::Contain))
+                .child(if view.options.home_gradient {
+                    img(view.options.assets.join("HomeGradient.png"))
+                        .size(px(artwork)).flex_none().object_fit(gpui::ObjectFit::Contain).into_any_element()
+                } else { player_mark(artwork).into_any_element() })
                 .child(div().min_w_0().max_w(px(416.0)).flex().flex_col().items_start().gap(px(8.0))
                     .child(div().text_size(px(28.0)).line_height(px(36.0)).font_weight(FontWeight::SEMIBOLD)
                         .child("Meet the new Media Player"))
@@ -1620,7 +1662,44 @@ fn library(
         })
 }
 
-pub(crate) fn menu_rows(
+/// Shared presentation and admission record. The action includes the track or
+/// library row identity, while the pane supplies the invocation revision.
+pub(crate) struct MenuEntry {
+    pub label: SharedString,
+    pub shortcut: &'static str,
+    pub action: Command,
+    pub separator: bool,
+    checked: bool,
+    choice: bool,
+    disabled: Option<&'static str>,
+}
+
+impl MenuEntry {
+    pub fn enabled(&self) -> bool { self.disabled.is_none() }
+
+    pub fn invocation(&self, generation: u64) -> Option<Command> {
+        if let Command::SelectTrack(owner, ..) = self.action && owner != generation { return None; }
+        self.enabled().then_some(self.action)
+    }
+}
+
+pub(crate) fn menu_rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
+    build_menu(view, menu, full).into_iter().map(|(label, shortcut, action, enabled)| {
+        let disabled = if enabled { None } else { Some(match action {
+            Command::OpenNetwork => "Open network streams in the full player with VLC.",
+            Command::CastUnavailable => "Casting is unavailable in this build.",
+            _ => "Unavailable for the current source or player.",
+        }) };
+        MenuEntry {
+            label, shortcut, action, disabled,
+            separator: menu_separator(menu, action),
+            checked: shortcut == "✓",
+            choice: matches!(action, Command::SelectTrack(..) | Command::CaptionStyle(_)),
+        }
+    }).collect()
+}
+
+fn build_menu(
     view: &MediaApp,
     menu: Menu,
     full: bool,
@@ -2082,7 +2161,7 @@ pub(crate) fn menu_rows(
                         } else {
                             ""
                         },
-                        C::ShowFolder(Some(index)),
+                        C::ShowFolder(Some(view.browser.location_row(false, index))),
                         true,
                     )
                 }),
@@ -2356,12 +2435,7 @@ fn menu_popups(
     let above = trigger.map_or(height - layout.footer_height as f32, |bounds| {
         f32::from(bounds.top()) - gap
     });
-    let mut stack: Vec<_> = view
-        .menu_parents
-        .iter()
-        .map(|parent| (parent.menu, Some(parent.row), parent.generation, parent.opened_at))
-        .collect();
-    stack.push((menu, view.menu_index, view.menu_generation, view.menu_opened_at));
+    let stack: Vec<_> = view.open_panes().collect();
     let right_edge = x_max - menu_width;
     let mut left = trigger
         .map_or(if title_menu { title_x } else { right_edge }, |bounds| {
@@ -2380,7 +2454,8 @@ fn menu_popups(
     let mut used_right = left + menu_width;
     let mut previous_row_top = 0.0;
     let mut panels = Vec::with_capacity(stack.len());
-    for (depth, (group, selected, generation, opened_at)) in stack.into_iter().enumerate() {
+    for (depth, pane) in stack.into_iter().enumerate() {
+        let crate::OpenPane { menu: group, selected, generation, opened_at } = pane;
         let menu_width = if transport { crate::transport_flyout::width(view,group,window)
             .min(full_width) } else { menu_width };
         let right_edge = x_max - menu_width;
@@ -2392,7 +2467,7 @@ fn menu_popups(
         };
         let divider_count = rows
             .iter()
-            .filter(|(_, _, action, _)| menu_separator(group, *action))
+            .filter(|item| item.separator)
             .count();
         let requested =
             rows.len().max(1) as f32 * row_height + divider_count as f32 * divider_height + 2.0 * vertical_inset;
@@ -2459,7 +2534,7 @@ fn menu_popups(
         let dividers_before = rows
             .iter()
             .take(selected_row + 1)
-            .filter(|(_, _, command, _)| menu_separator(group, *command))
+            .filter(|item| item.separator)
             .count();
         previous_row_top = (vertical_inset
             + selected_row as f32 * row_height
@@ -2494,16 +2569,14 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
         (Menu::Overflow, Command::Submenu(Menu::Speed)) => Some("\u{ec4a}"),
         _ => menu_icon(command, view.state.playing()),
     };
-    let icon_column = group != Menu::Languages && rows.iter().any(|(_, keys, command, _)| {
-        *keys == "✓" || icon_for(*command).is_some()
-    });
+    let icon_column = group != Menu::Languages && rows.iter().any(|item| item.checked || icon_for(item.action).is_some());
     let row_height = if group == Menu::Open { OPEN_MENU_ROW } else { MENU_ROW };
     let scroll = view.menu_scroll(group);
     let menu_width = f32::from(rect.size.width);
     let panel_height = f32::from(rect.size.height);
     let menu_name = if depth > 0 {
         let Some(parent) = view.menu_parents.get(depth-1) else { return div().into_any_element() };
-        menu_rows(view,parent.menu,spec.full).get(parent.row).map(|r|r.0.clone())
+        menu_rows(view,parent.menu,spec.full).get(parent.row).map(|r|r.label.clone())
     } else {
         match group { Menu::Overflow => Some("More options".into()), Menu::Languages => Some("Languages and subtitles".into()),
                 _ => menu_bar::heading(group).map(|i| menu_bar::HEADINGS[i].label.into()) }
@@ -2563,38 +2636,11 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                     .flex()
                     .flex_col()
                     .children(rows.into_iter().enumerate().map(
-                        |(index, (label, keys, command, enabled))| {
-                            if matches!(command, Command::MenuHeading) {
-                                return div()
-                                    .flex_none()
-                                    .h(px(row_height))
-                                    .px(px(12.0))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if palette.high_contrast { palette.menu_text } else { palette.muted }))
-                                    .when(
-                                        group == Menu::Languages && label.as_ref() == "Audio",
-                                        |row| {
-                                            row.border_t_1().border_color(rgba(palette.border))
-                                        },
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("menu-heading", index))
-                                            .role(Role::Label)
-                                            .aria_value(label.clone())
-                                            .child(label),
-                                    );
-                            }
+                        |(index, item)| {
+                            let enabled = item.enabled();
+                            let MenuEntry { label, shortcut: keys, action: command, separator: has_separator,
+                                checked, choice, disabled } = item;
                             let opens_submenu = matches!(command, Command::Submenu(_));
-                            let has_separator = menu_separator(group, command);
-                            let checked = keys == "✓";
-                            let choice = matches!(
-                                command,
-                                Command::SelectTrack(..) | Command::CaptionStyle(_)
-                            );
                             let icon = if checked && (!choice || matches!(group, Menu::AudioTracks | Menu::SubtitleTracks)) {
                                 Some("\u{e73e}")
                             } else {
@@ -2669,7 +2715,7 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                     .when(opens_submenu && enabled, |row| {
                                         submenu_toggle(row, view, group, index, generation, cx)
                                     })
-                                    .when_some(description, |button, text| {
+                                    .when_some(disabled.or(description), |button, text| {
                                         button.aria_description(text)
                                     })
                                     .when(icon_column, |row| {
@@ -2953,7 +2999,7 @@ fn entry_dialog(
             "Set delay",
             if entry.generation != view.state.generation {
                 "The item changed. Reopen Synchronization for this item."
-            } else if DelayTarget::parse_ms(&entry.text).is_none() {
+            } else if DelayTarget::parse_ms(&entry.edit.text).is_none() {
                 "Enter a whole number from −2147483648 to 2147483647."
             } else {
                 "The playback engine could not accept that delay."
@@ -2978,18 +3024,6 @@ fn entry_dialog(
             "Enter a time within the media duration.",
         ),
     };
-    // Keep a long URL inside the input box and the caret within view.
-    let head = &entry.text[..entry.caret];
-    let tail = &entry.text[entry.caret..];
-    let start = head
-        .char_indices()
-        .rev()
-        .nth(38)
-        .map_or(0, |(offset, _)| offset);
-    let end = tail
-        .char_indices()
-        .nth(12)
-        .map_or(tail.len(), |(offset, _)| offset);
     crate::dialogs::layer("entry-modal")
         .child(
             crate::dialogs::surface("entry-dialog", title, 410.0, height, palette)
@@ -3005,36 +3039,7 @@ fn entry_dialog(
                         .child(title),
                 )
                 .child(div().child(instruction))
-                .child(
-                    div()
-                        .id("entry-field")
-                        .role(Role::TextInput)
-                        .aria_label(title)
-                        .track_focus(&view.entry_focus)
-                        .tab_stop(true)
-                        .overflow_hidden()
-                        .w_full()
-                        .h(px(34.0))
-                        .px(px(8.0))
-                        .rounded(px(4.0))
-                        .border_b_1()
-                        .border_color(rgb(palette.accent))
-                        .bg(rgba(palette.surface))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .when(entry.selected, |line| line.bg(rgba((palette.accent << 8) | 0x55)))
-                                .child(head[start..].to_owned())
-                                .when(!entry.selected, |line| {
-                                    line.child(div().w(px(1.0)).h(px(16.0)).bg(rgb(palette.text)))
-                                })
-                                .child(tail[..end].to_owned()),
-                        ),
-                )
+                .child(crate::search::entry_field(view, title, cx))
                 .when(entry.error, |dialog| {
                     dialog.child(
                         div()
@@ -3643,6 +3648,7 @@ pub(crate) fn player(
         .when_some(view.error.clone(), |root, error| {
             root.child(
                 div()
+                    .id("session-error").role(Role::Alert).aria_label(error.clone())
                     .absolute()
                     .top(px(if view.expanded_menu_bar(window) { TITLE_HEIGHT + 8.0 } else { 52.0 }))
                     .left(px(16.0))

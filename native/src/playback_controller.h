@@ -6,6 +6,7 @@
 #include <optional>
 
 namespace media {
+enum class StartupFailure { none, host, source, decoder, other };
 // UI-thread-owned coordinator. Forward WM_COPYDATA to copyData(), and call poll()
 // from the UI's playback timer. It owns at most one native backend at a time.
 class PlaybackController final {
@@ -31,17 +32,17 @@ public:
     void shutdown() noexcept;
     // Use these common controls during startup/handoff so a pending restore cannot
     // overwrite the user's newer choice. Advanced backend calls remain available.
-    bool play();
+    CommandAdmission play();
     bool pause();
-    void stop();
-    void seek(double seconds);
+    CommandAdmission stop(bool releaseGraph = false);
+    CommandAdmission seek(double seconds);
     // The WinUI timeline uses the same pending request for its displayed clock
     // and for a final scrub accepted directly by the active backend.
     PendingSeekAck& seekAcknowledgement() noexcept { return pendingSeek_; }
     SeekAcknowledgementContext seekContext(ULONGLONG now, bool closing = false) const noexcept;
-    void volume(int value);
-    void mute(bool value);
-    void rate(double value);
+    CommandAdmission volume(int value);
+    CommandAdmission mute(bool value);
+    CommandAdmission rate(double value);
     double playbackRate() const noexcept { return state_.rate; }
     // Absolute milliseconds, only for this generation's Playing/Paused input.
     // Never queues/replays a request into a replacement session or engine.
@@ -50,6 +51,8 @@ public:
     bool retiring() const noexcept { return retiring_; }
     const std::wstring& choice() const noexcept { return choice_; }
     std::uint64_t generation() const noexcept { return generation_; }
+    StartupFailure startupFailure() const noexcept { return startupFailure_; }
+    bool hostStartupFailed() const noexcept { return startupFailure_ == StartupFailure::host; }
     const diagnostic::History& diagnostics() const noexcept { return *diagnostics_; }
     void recordDiagnostic(diagnostic::Origin origin) noexcept;
 private:
@@ -74,6 +77,8 @@ private:
     std::uint64_t generation_ = 0;
     bool changing_ = false, cleanupPending_ = false, lastPausedIntent_ = false, retiring_ = false;
     bool deferredClose_ = false;
+    StartupFailure startupFailure_ = StartupFailure::none;
+    bool startupPending_ = false;
     bool begin(const std::wstring& path, HWND video, HWND controller,
                const std::wstring& choice, const Snapshot& desired,
                bool restorePosition, bool restorePaused, std::wstring& error);
@@ -84,5 +89,6 @@ private:
     void observeRestorePosition();
     void close(bool cooperative) noexcept;
     void fail(const std::wstring& error, diagnostic::Origin origin) noexcept;
+    CommandAdmission checked(CommandAdmission result) noexcept;
 };
 }

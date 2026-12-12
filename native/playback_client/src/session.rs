@@ -68,7 +68,9 @@ impl Player {
     }
 
     pub fn set_mpc_runtime(&self, directory: &Path) -> bool {
-        let Ok(directory) = wide(directory) else { return false };
+        let Ok(directory) = wide(directory) else {
+            return false;
+        };
         unsafe { mp_set_mpc_runtime(self.handle.as_ptr(), directory.as_ptr()) }
     }
 
@@ -110,11 +112,33 @@ impl Player {
 
     fn read_native_diagnostic(&self, current: bool, after: u64) -> Option<crate::NativeDiagnostic> {
         use crate::native_diagnostic::Raw;
-        let mut record=std::mem::MaybeUninit::<Raw>::uninit();
+        let mut record = std::mem::MaybeUninit::<Raw>::uninit();
         unsafe {
-            if !mp_native_diagnostic(self.handle.as_ptr(),current,after,record.as_mut_ptr()) { return None; }
+            if !mp_native_diagnostic(self.handle.as_ptr(), current, after, record.as_mut_ptr()) {
+                return None;
+            }
             record.assume_init().decode()
         }
+    }
+
+    /// Ok(true) accepted, Ok(false) busy, Err permanent refusal.
+    pub fn finish_scrub(&self, generation: u64, target: Option<f64>) -> Result<bool, &'static str> {
+        match unsafe {
+            mp_finish_scrub(
+                self.handle.as_ptr(),
+                generation,
+                target.unwrap_or_default(),
+                target.is_none(),
+            )
+        } {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err("Playback rejected the operation"),
+        }
+    }
+
+    pub fn host_startup_failed(&self, generation: u64) -> bool {
+        unsafe { mp_host_startup_failed(self.handle.as_ptr(), generation) }
     }
 
     pub fn scrub(&self, generation: u64, seconds: f64, final_target: bool) -> bool {
@@ -190,6 +214,22 @@ impl Player {
             )
         };
         tracks
+    }
+
+    /// None leaves the visible cue unchanged. An empty string clears it once.
+    pub fn subtitle_update(&self, cursor: &mut u64) -> Option<String> {
+        let mut text = [0u16; 4096];
+        let mut length = 0;
+        let changed = unsafe {
+            mp_subtitle_update(
+                self.handle.as_ptr(),
+                cursor,
+                text.as_mut_ptr(),
+                text.len(),
+                &mut length,
+            )
+        };
+        changed.then(|| String::from_utf16_lossy(&text[..length.min(text.len())]))
     }
 
     pub fn subtitle(&self) -> String {

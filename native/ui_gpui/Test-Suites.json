@@ -1,0 +1,132 @@
+{
+  "schema": 1,
+  "scope": "Windows x64. Paths are relative to native. One coordinator owns all playback, UI and resource runs.",
+  "groups": [
+    {
+      "name": "native-policy", "category": "unit", "runner": "cpp", "editions": ["full", "mpc-components"],
+      "requires": "LLVM-MinGW C++20. Each program uses generated data in a fresh directory.",
+      "files": [
+        "tests/ab_repeat_test.cpp", "tests/control_acknowledgement_test.cpp",
+        "tests/pending_seek_acknowledgement_test.cpp", "tests/playback_time_tests.cpp",
+        "tests/timing_commands_tests.cpp", "tests/transport_visibility_tests.cpp",
+        "tests/video_geometry_tests.cpp", "tests/vlc_worker_request_queue_tests.cpp",
+        "tests/scrub_preview_test.cpp", "tests/library_tests.cpp", "tests/backend_runtime_tests.cpp"
+      ]
+    },
+    {
+      "name": "native-retirement", "category": "controller", "runner": "cpp", "editions": ["full", "mpc-components"],
+      "requires": "LLVM-MinGW C++20. Fake controller engines and test hooks on a DirectShow worker with no media.",
+      "files": [
+        "tests/controller_restore_audit.cpp", "tests/controller_admission_tests.cpp", "tests/directshow_admission_tests.cpp",
+        "tests/directshow_shutdown_tests.cpp", "tests/directshow_retirement_boundary_tests.cpp"
+      ]
+    },
+    {
+      "name": "journal", "category": "unit", "runner": "python", "editions": ["full", "mpc-components"],
+      "requires": "Python 3, Rust and LLVM-MinGW. Synthetic journal records and a temporary compiler workspace.",
+      "files": ["ui_gpui/tests/test_bug_report.py", "ui_gpui/tests/test_source_diagnostics.py"]
+    },
+    {
+      "name": "profile-safety", "category": "bridge", "runner": "python", "editions": ["full", "mpc-components"],
+      "requires": "64-bit Python 3, matching DLL and receipt, private synthetic profiles.",
+      "files": ["ui_gpui/tests/VerifyProfileSafety.py"]
+    },
+    {
+      "name": "client", "category": "bridge", "runner": "client", "editions": ["full", "mpc-components"],
+      "requires": "Rust x86_64-pc-windows-gnullvm and LLVM-MinGW. Uses the receipt's bridge, import library and native headers.",
+      "files": [
+        "playback_client/Test-Client.ps1", "playback_client/src/contract_tests.rs", "playback_client/src/library.rs",
+        "playback_client/src/queue.rs", "playback_client/src/routing.rs", "playback_client/src/session.rs",
+        "playback_client/tests/bridge.rs", "playback_client/tests/native_diagnostic.rs"
+      ]
+    },
+    {
+      "name": "gpui", "category": "application", "runner": "application", "editions": ["full", "mpc-components"],
+      "requires": "Offline Release BuildRoot, LLVM-MinGW, x86_64-pc-windows-gnullvm. The ignored child helper runs from its parent tests.",
+      "allowedIgnored": ["diagnostics::tests::owned_test_child"],
+      "files": [
+        "ui_gpui/src/bug_report/evidence.rs", "ui_gpui/src/diagnostics.rs", "ui_gpui/src/library_ui.rs",
+        "ui_gpui/src/main.rs", "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/timeline_scrub.rs",
+        "ui_gpui/src/browser/durations.rs", "ui_gpui/src/browser/projection.rs", "ui_gpui/src/browser/folders.rs",
+        "ui_gpui/src/search/edit.rs", "ui_gpui/src/thumbnail_cache.rs",
+        "ui_gpui/src/appearance.rs", "ui_gpui/src/source_route.rs", "ui_gpui/src/import.rs"
+      ]
+    },
+    {
+      "name": "sessions", "category": "desktop", "runner": "coordinator", "editions": ["full", "mpc-components"],
+      "requires": "Test-Session.ps1, LLVM-MinGW and a video with one embedded subtitle. Run -RequireFull and -ComponentOnly separately.",
+      "files": ["ui_gpui/Test-Session.ps1", "ui_gpui/tests/session_actions.cpp"]
+    },
+    {
+      "name": "controls", "category": "desktop", "runner": "coordinator", "editions": ["full", "mpc-components"],
+      "requires": "PowerShell 7, Python, LLVM-MinGW and owned-window bounds helper. Use Test-UI.ps1 -ComponentOnly for MPC.",
+      "files": ["ui_gpui/Test-UI.ps1", "ui_gpui/tests/VerifyBugReport.py", "ui_gpui/tests/BugReports.ps1"]
+    },
+    {
+      "name": "window-and-commands", "category": "desktop", "runner": "coordinator", "editions": ["full"],
+      "requires": "PowerShell 7, Python, LLVM-MinGW, bounds and frame helpers, captioned MP4, queue pair, tracker, DVD and HTTP fixtures.",
+      "files": [
+        "ui_gpui/Test-CaptionMenus.ps1", "ui_gpui/Test-CornerCommands.ps1", "ui_gpui/Test-Frame.ps1",
+        "ui_gpui/Test-FullscreenDisplay.ps1", "ui_gpui/Test-HdrRenderer.ps1", "ui_gpui/Test-LibraryCheckbox.ps1",
+        "ui_gpui/Test-LibraryMenus.ps1", "ui_gpui/Test-MenuContrast.ps1", "ui_gpui/Test-MenuPresentation.ps1",
+        "ui_gpui/Test-Navigation.ps1", "ui_gpui/Test-PlaybackInteraction.ps1", "ui_gpui/Test-PopupMotion.ps1",
+        "ui_gpui/Test-Queue.ps1", "ui_gpui/Test-Routing.ps1", "ui_gpui/tests/DisplayF11.cpp",
+        "ui_gpui/tests/hdr_render.cpp", "ui_gpui/tests/MenuContrast.cpp", "ui_gpui/tests/MenuFrames.cpp",
+        "ui_gpui/tests/NavigationProbe.cpp", "ui_gpui/tests/PopupMotion.cpp", "ui_gpui/tests/PlaybackGlyph.ps1",
+        "ui_gpui/tests/score_corner_commands.py", "ui_gpui/tests/score_title_menus.py", "ui_gpui/tests/Score-FullscreenDisplay.py",
+        "ui_gpui/tests/Score-LibraryMenus.py", "ui_gpui/tests/Score-MenuPresentation.py", "ui_gpui/tests/Score-Navigation.py",
+        "ui_gpui/tests/Score-PopupMotion.py", "ui_gpui/tests/make_tracker_fixture.py"
+      ]
+    },
+    {
+      "name": "dwell-and-scrub", "category": "performance", "runner": "coordinator", "editions": ["full"],
+      "requires": "PowerShell 7, Python, capture helper, known time-indexed generated video, desktop and display configuration recorded.",
+      "files": [
+        "ui_gpui/tests/AfterPausedDwell.ps1", "ui_gpui/tests/AppSwitchCover.ps1", "ui_gpui/tests/FilmFrames.cs",
+        "ui_gpui/tests/FilmScrub.ps1", "ui_gpui/tests/New-ScrubFixture.ps1", "ui_gpui/tests/PausedReturn.ps1",
+        "ui_gpui/tests/PausedWindowTrace.ps1", "ui_gpui/tests/ScoreFilmScrub.py", "ui_gpui/tests/ScrubGesture.ps1",
+        "ui_gpui/tests/Test-PausedWindowTrace.ps1", "ui_gpui/tests/VerifyFilmFrames.py", "ui_gpui/tests/VerifyPausedReturn.py"
+      ]
+    },
+    {
+      "name": "native-additional", "category": "unit", "runner": "separate", "editions": ["full", "mpc-components"],
+      "requires": "Additional native policy suites, LLVM-MinGW and generated fixtures. Use the owning native drivers.",
+      "files": [
+        "tests/ab_restart_tests.cpp", "tests/frame_index_pattern_tests.cpp", "tests/isolated_vlc_resize_tests.cpp",
+        "tests/mpc_composition_color.cpp", "tests/mpc_picture_session_tests.cpp", "tests/mpc_status_layout_test.cpp",
+        "tests/owned_process_cleanup_test.cpp", "tests/playback_corner_cache_test.cpp", "tests/playback_navigation_test.cpp",
+        "tests/playlist_creation_test.cpp", "tests/playlist_editing_test.cpp", "tests/presentation_policy_tests.cpp",
+        "tests/resource_checkpoint_io_test.cpp", "tests/resource_replay_test.cpp", "tests/timing_backend_idle_test.cpp",
+        "tests/transport_commands_tests.cpp", "tests/vlc_worker_protocol_tests.cpp"
+      ]
+    },
+    {
+      "name": "engine-integration", "category": "controller", "runner": "coordinator", "editions": ["full"],
+      "requires": "Full native integration harness, LLVM-MinGW, VLC headers, worker, MPC, fixtures for audio, video and subtitles.",
+      "files": [
+        "tests/compatibility_suite.cpp", "tests/directshow_control_recovery.cpp", "tests/isolated_vlc_integration.cpp",
+        "tests/isolated_vlc_link_probe.cpp", "tests/media_probe_test.cpp", "tests/mpc_composition_handoff.cpp",
+        "tests/mpc_embedded_video.cpp", "tests/playback_controller_smoke.cpp", "tests/self_test.cpp",
+        "tests/vlc_composition_output.cpp", "tests/vlc_delivery_tests.cpp", "tests/vlc_incomplete_runtime_fixture.cpp",
+        "tests/vlc_regression_smoke.cpp", "tests/vlc-caption-trial/caption.cpp", "tests/vlc-caption-trial/test.cpp",
+        "tests/vlc-caption-trial/Build.ps1", "tests/worker_retirement.cpp"
+      ]
+    },
+    {
+      "name": "native-resource", "category": "performance", "runner": "coordinator", "editions": ["full"],
+      "requires": "Native drivers with isolated runtimes, generated clips and coordinated process/stack sampling.",
+      "files": ["tests/lifecycle_stress.cpp", "tests/vlc_resource_repair_smoke.cpp"]
+    },
+    {
+      "name": "reference-ui", "category": "desktop", "runner": "separate", "editions": ["winui-reference"],
+      "requires": "WinUI reference code, Windows SDK and projections. Separate native project harness.",
+      "files": [
+        "tests/experimental_overlay_backdrop_compile.cpp", "tests/open_media_menu_item_compile.cpp",
+        "tests/reference_empty_media_compile.cpp", "tests/reference_icons_compile.cpp", "tests/reference_playlist_creation_compile.cpp",
+        "tests/reference_settings_entry_compile.cpp", "tests/reference_titlebar_compile.cpp", "tests/reference_transport_style_compile.cpp",
+        "tests/transport_visibility_animation_compile.cpp", "tests/ui_framework_probe.cpp", "tests/url_dialog_keyboard_test.cpp",
+        "tests/video_surface_paint_test.cpp"
+      ]
+    }
+  ]
+}

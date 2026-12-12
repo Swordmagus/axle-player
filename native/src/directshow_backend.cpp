@@ -2,6 +2,7 @@
 #include "directshow_backend.h"
 #include "directshow_command_queue.h"
 #include "backend_debug.h"
+#include "backend_runtime.h"
 #include "disc_folder.h"
 #include "directshow_text_subtitles.h"
 #include "media_address.h"
@@ -59,8 +60,7 @@ struct Module {
   }
 };
 HMODULE loadFilterModule(const std::filesystem::path &file, DWORD& error) {
-  auto module = LoadLibraryExW(file.c_str(), nullptr,
-                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  auto module = backend_runtime::loadModule(file);
   if (!module) { error=GetLastError(); return nullptr; }
   // These fixed app-local dependencies can adopt the foreign media worker in
   // their TLS runtime. They must remain mapped through native thread detach,
@@ -520,12 +520,12 @@ struct NativeGraph {
     return hr;
   }
   HRESULT setVolume(int value, bool muted) {
-    if (basicAudio) {
+    return directshow_detail::applyGraphVolume(static_cast<bool>(output), [&]() -> HRESULT {
+      if (!basicAudio) return E_NOINTERFACE;
       long db =
           muted || value <= 0 ? -10000 : static_cast<long>(std::round(2000 * std::log10(value / 100.0)));
       return basicAudio->put_Volume(std::clamp(db, -10000L, 0L));
-    }
-    return S_FALSE;
+    });
   }
   HRESULT setRate(double rate) {
     return dvdControl ? dvdControl->PlayForwards(rate, DVD_CMD_FLAG_None, nullptr)
@@ -780,14 +780,32 @@ struct NativeGraph {
 
 using directshow_detail::Command;
 using directshow_detail::Kind;
+using directshow_detail::Outcome;
+using TrackList = std::shared_ptr<const std::vector<Track>>;
+TrackList updatedTracks(TrackList previous, std::vector<Track> tracks) {
+  if (previous && std::ranges::equal(*previous, tracks, [](const Track& a, const Track& b) {
+      return a.id == b.id && a.selected == b.selected && a.name == b.name;
+  })) return previous;
+  return std::make_shared<const std::vector<Track>>(std::move(tracks));
+}
 struct Shared {
   diagnostic::Sink diagnosticSink;
   std::mutex mutex;
   Snapshot snapshot;
-  std::vector<Track> audio, subtitles;
+  TrackList audio, subtitles;
   NavigationChoices navigation;
   std::shared_ptr<text_subtitles::Timeline> textTimeline;
   std::deque<Command> commands;
+  std::optional<Command> geometry;
+  std::uint64_t nextToken = 0;
+  directshow_detail::CommandHistory history;
+  std::optional<Kind> lastApplied;
+  struct Warning {
+    std::wstring message;
+    diagnostic::Origin origin;
+  };
+  std::deque<Warning> warnings;
+  std::uint64_t missedWarnings = 0;
   std::atomic<bool> stopping{false};
   std::atomic<bool> cleanupComplete{true};
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
@@ -807,14 +825,14 @@ struct Shared {
     if (wake)
       CloseHandle(wake);
   }
-  void publish(unsigned generationId, Snapshot value, const std::vector<Track> &tracks = {}) {
+  void publish(unsigned generationId, Snapshot value, TrackList tracks = {}) {
     std::lock_guard lock(mutex);
     if (generationId != generation.load())
       return;
     snapshot = std::move(value);
-    audio = tracks;
+    audio = std::move(tracks);
   }
-  void publishNavigation(unsigned generationId, NavigationChoices choices, std::vector<Track> tracks,
+  void publishNavigation(unsigned generationId, NavigationChoices choices, TrackList tracks,
                          std::shared_ptr<text_subtitles::Timeline> timeline = {}) {
     std::lock_guard lock(mutex);
     if (generationId != generation.load()) return;
@@ -822,14 +840,42 @@ struct Shared {
     subtitles = std::move(tracks);
     textTimeline = std::move(timeline);
   }
+  void cancelPendingLocked() {
+    for (const auto& command : commands) history.finish(command, Outcome::cancelled);
+    commands.clear();
+    if (geometry) history.finish(*geometry, Outcome::cancelled);
+    geometry.reset();
+    warnings.clear();
+    missedWarnings = 0;
+  }
+  void complete(Command& command, Outcome outcome, diagnostic::Origin origin = {}, std::wstring warning = {}) {
+    std::lock_guard lock(mutex);
+    history.finish(command, outcome, origin);
+    command.token = 0;
+    if (outcome == Outcome::applied && command.generation == generation.load() && !stopping) {
+      lastApplied = command.kind;
+      if (command.kind == Kind::volume) desiredVolume = static_cast<int>(command.value);
+      if (command.kind == Kind::mute) desiredMute = command.value != 0;
+      if (command.kind == Kind::rate) desiredRate = command.value;
+    }
+    if (!warning.empty() && !stopping && command.generation == generation.load()) {
+      // Resize and other successes cannot erase a warning before the UI polls.
+      if (warnings.size() == 128) {
+        warnings.pop_front();
+        ++missedWarnings;
+      }
+      warnings.push_back({std::move(warning), origin});
+    }
+  }
   void finish() {
     std::lock_guard lock(mutex);
     if (stopping) {
       snapshot.status = Status::stopped;
       snapshot.position = 0;
     }
-    audio.clear();
-    subtitles.clear();
+    cancelPendingLocked();
+    audio.reset();
+    subtitles.reset();
     navigation = {};
     textTimeline.reset();
     hasVideo = false;
@@ -874,35 +920,73 @@ DWORD WINAPI worker(void *argument) noexcept {
     std::unique_ptr<NativeGraph> graph;
     unsigned activeGeneration = 0;
     Snapshot snapshot;
-    std::vector<Track> trackCache;
+    TrackList trackCache, subtitleCache;
+    bool subtitlesChanged = false;
     while (!state->stopping) {
       std::deque<Command> commands;
+      struct BatchGuard {
+        Shared& state;
+        std::deque<Command>& batch;
+        ~BatchGuard() {
+          if (std::none_of(batch.begin(), batch.end(), [](const auto& c) { return c.token; })) return;
+          std::lock_guard lock(state.mutex);
+          for (const auto& command : batch) state.history.finish(command, Outcome::cancelled);
+        }
+      } batchGuard{*state, commands};
       {
         std::lock_guard lock(state->mutex);
         commands.swap(state->commands);
+        if (state->geometry) {
+          commands.push_back(std::move(*state->geometry));
+          state->geometry.reset();
+        }
       }
       for (auto &command : commands) {
         if (state->stopping)
           break;
-        if (command.generation != state->generation.load() ||
-            (command.kind != Kind::open && command.generation != activeGeneration))
+#ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
+        if (command.kind == Kind::testSilentGraph && command.generation == state->generation.load()) {
+          // An inert graph exercises the real savePng audio-only refusal and
+          // subsequent silent volume and resize handlers without a renderer.
+          activeGeneration = command.generation;
+          graph = std::make_unique<NativeGraph>();
+          snapshot = {};
+          snapshot.status = Status::paused;
+          state->complete(command, Outcome::applied);
           continue;
+        }
+#endif
+        if (command.generation != state->generation.load() ||
+            (command.kind != Kind::open && command.generation != activeGeneration)) {
+          state->complete(command, Outcome::cancelled);
+          continue;
+        }
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
         if (command.kind == Kind::testHold) {
           state->testHolding = true;
           Sleep(static_cast<DWORD>(command.value));
           state->testHolding = false;
+          state->complete(command, Outcome::applied);
           continue;
         }
 #endif
         try {
           if (command.kind == Kind::open) {
             graph.reset();
+            trackCache.reset();
+            subtitleCache.reset();
             activeGeneration = command.generation;
             snapshot = {};
             snapshot.path = command.text;
             snapshot.title = std::filesystem::path(command.text).filename().wstring();
             snapshot.status = Status::opening;
+            auto cancelled = [&] {
+              if (state->stopping || activeGeneration != state->generation.load())
+                throw std::runtime_error("Media opening was cancelled.");
+            };
+            auto next = std::make_unique<NativeGraph>();
+            next->open(state->runtime, command.text, command.video, cancelled);
+            cancelled();
             int volume;
             bool muted;
             double speed;
@@ -912,24 +996,18 @@ DWORD WINAPI worker(void *argument) noexcept {
               muted = state->desiredMute;
               speed = state->desiredRate;
             }
+            require(next->setVolume(volume, muted), L"Set initial audio level");
             snapshot.volume = volume;
             snapshot.muted = muted;
             snapshot.rate = speed;
-            auto cancelled = [&] {
-              if (state->stopping || activeGeneration != state->generation.load())
-                throw std::runtime_error("Media opening was cancelled.");
-            };
-            auto next = std::make_unique<NativeGraph>();
-            next->open(state->runtime, command.text, command.video, cancelled);
-            cancelled();
-            next->setVolume(volume, muted);
             if (speed != 1 && !next->dvdInfo)
               require(next->setRate(speed), L"Set initial rate");
             else if (next->dvdInfo)
               snapshot.rate = 1;
             require(next->control->Run(), L"Start media");
             cancelled();
-            trackCache = next->audioTracks();
+            trackCache = updatedTracks({}, next->audioTracks());
+            subtitlesChanged = true;
             {
               std::lock_guard lock(state->mutex);
               state->hasVideo = static_cast<bool>(next->renderer);
@@ -968,17 +1046,20 @@ DWORD WINAPI worker(void *argument) noexcept {
               break;
             case Kind::audio:
               graph->audioTrack(static_cast<int>(command.value));
-              trackCache = graph->audioTracks();
+              trackCache = updatedTracks(trackCache, graph->audioTracks());
               break;
             case Kind::subtitle:
               graph->subtitleTrack(static_cast<int>(command.value));
+              subtitlesChanged = true;
               break;
             case Kind::subtitleFile:
               if (!graph->textTimeline || !graph->textTimeline->external(command.text))
                 throw std::runtime_error("The subtitle file has no readable SRT, WebVTT or ASS text cues.");
+              subtitlesChanged = true;
               break;
             case Kind::subtitleDelay:
-              if (graph->textTimeline) graph->textTimeline->delay(command.value);
+              if (!graph->textTimeline) throw std::runtime_error("Subtitle timing is unavailable.");
+              graph->textTimeline->delay(command.value);
               break;
             case Kind::navigation:
               require(graph->selectNavigation(command.navigation, static_cast<int>(command.value),
@@ -995,31 +1076,36 @@ DWORD WINAPI worker(void *argument) noexcept {
               break;
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
             case Kind::testHold:
+            case Kind::testSilentGraph:
               break;
 #endif
             case Kind::open:
               break;
             }
-            snapshot.error.clear();
-            snapshot.origin={};
+          } else {
+            state->complete(command, Outcome::cancelled);
+            continue;
           }
+          state->complete(command, Outcome::applied);
         } catch (const std::exception &failure) {
           if (activeGeneration != state->generation.load() || state->stopping) {
             graph.reset();
+            state->complete(command, Outcome::cancelled);
             continue;
           }
           if (graph && command.kind != Kind::open) {
             // A rejected control leaves the graph alive. The next poll still
             // reports its true transport state and any separate EC_ERRORABORT.
-            snapshot.error = widen(failure.what());
-            snapshot.origin = failureOrigin(failure,MEDIA_ORIGIN(transportRejected)).warning(diagnostic::Cause::transportRejected);
-            state->diagnosticSink.publish(snapshot.origin);
+            auto origin = failureOrigin(failure,MEDIA_ORIGIN(transportRejected)).warning(diagnostic::Cause::transportRejected);
+            state->diagnosticSink.publish(origin);
+            state->complete(command, Outcome::failed, origin, widen(failure.what()));
           } else {
             graph.reset();
             snapshot.status = Status::error;
             snapshot.error = widen(failure.what());
             snapshot.origin = failureOrigin(failure,MEDIA_ORIGIN(graphOpen));
             state->diagnosticSink.publish(snapshot.origin);
+            state->complete(command, Outcome::failed, snapshot.origin);
           }
         }
       }
@@ -1027,10 +1113,13 @@ DWORD WINAPI worker(void *argument) noexcept {
         try {
           snapshot = graph->poll(snapshot);
           if (graph->dvdInfo) {
-            trackCache = graph->audioTracks();
-            state->publishNavigation(activeGeneration, graph->navigation(), graph->subtitleTracks());
-          } else if (graph->textTimeline) {
-            state->publishNavigation(activeGeneration, {}, graph->subtitleTracks(), graph->textTimeline);
+            trackCache = updatedTracks(trackCache, graph->audioTracks());
+            subtitleCache = updatedTracks(subtitleCache, graph->subtitleTracks());
+            state->publishNavigation(activeGeneration, graph->navigation(), subtitleCache);
+          } else if (graph->textTimeline && subtitlesChanged) {
+            subtitleCache = updatedTracks(subtitleCache, graph->subtitleTracks());
+            state->publishNavigation(activeGeneration, {}, subtitleCache, graph->textTimeline);
+            subtitlesChanged = false;
           }
           state->publish(activeGeneration, snapshot, trackCache);
         } catch (const std::exception &failure) {
@@ -1119,18 +1208,21 @@ class DirectShowBackend final : public Backend {
     context.release();
     return true;
   }
-  bool pushLocked(Command command) {
-    if (shuttingDown_ || state_->stopping)
-      return false;
+  CommandAdmission pushLocked(Command command) {
+    if (shuttingDown_ || state_->stopping || !thread_ || state_->cleanupComplete)
+      return {};
     command.generation = state_->generation.load();
-    if (!directshow_detail::enqueueCommand(state_->commands, std::move(command)))
-      return false;
+    command.token = state_->nextToken + 1;
+    Command replaced{};
+    if (!directshow_detail::enqueueCommand(state_->commands, std::move(command), &state_->geometry, &replaced))
+      return {Admission::busy, state_->generation.load()};
+    if (replaced.token) state_->history.finish(replaced, Outcome::superseded);
     SetEvent(state_->wake);
-    return true;
+    return {Admission::queued, state_->generation.load(), ++state_->nextToken};
   }
-  void push(Command command) {
+  CommandAdmission push(Command command) {
     std::lock_guard lock(state_->mutex);
-    pushLocked(std::move(command));
+    return pushLocked(std::move(command));
   }
 
 public:
@@ -1159,6 +1251,7 @@ public:
   }
   bool open(const std::wstring &path, HWND video, HWND, std::wstring &error) override {
     error.clear();
+    openingOrigin_ = {};
     if (retirementStarted_) {
       if (requestCooperativeRetirement() != BackendRetirement::useShutdown) {
         error = L"The previous graph has not finished cleanup; this backend cannot be reused.";
@@ -1168,6 +1261,11 @@ public:
     }
     if (shuttingDown_ || !IsWindow(video)) {
       error = L"A valid video host is required.";
+      return false;
+    }
+    if (!backend_runtime::localPath(state_->runtime)) {
+      error = L"The native playback runtime requires an absolute local directory.";
+      openingOrigin_ = MEDIA_ORIGIN(initialization);
       return false;
     }
     const bool authoredDisc = path.starts_with(L"dvd:///") && !dvdFolderFromUrl(path).empty();
@@ -1189,9 +1287,10 @@ public:
         return false;
       }
       const unsigned generation = ++state_->generation;
-      state_->commands.clear();
-      state_->audio.clear();
-      state_->subtitles.clear();
+      state_->cancelPendingLocked();
+      state_->lastApplied.reset();
+      state_->audio.reset();
+      state_->subtitles.reset();
       state_->navigation = {};
       state_->textTimeline.reset();
       state_->hasVideo = false;
@@ -1203,62 +1302,99 @@ public:
       state_->snapshot.muted = state_->desiredMute;
       state_->snapshot.rate = state_->desiredRate;
       state_->commands.push_back({Kind::open, path, 0, 0, 0, video, generation});
+      state_->commands.back().token = ++state_->nextToken;
     }
     SetEvent(state_->wake);
     return true;
   }
   Snapshot poll() override {
     std::lock_guard lock(state_->mutex);
-    return state_->snapshot;
+    auto snapshot = state_->snapshot;
+    if (snapshot.status != Status::error && !state_->stopping) {
+      if (state_->missedWarnings) {
+        snapshot.error = std::to_wstring(state_->missedWarnings) + L" earlier playback warnings expired.";
+        snapshot.origin = MEDIA_ORIGIN(transportRejected).warning(diagnostic::Cause::transportRejected);
+        state_->missedWarnings = 0;
+      } else if (!state_->warnings.empty()) {
+        snapshot.error = std::move(state_->warnings.front().message);
+        snapshot.origin = state_->warnings.front().origin;
+        state_->warnings.pop_front();
+      }
+    }
+    return snapshot;
   }
-  bool submitPaused(bool paused) override {
+  std::optional<directshow_detail::Result> commandAfter(std::uint64_t after, std::uint64_t& missed) const {
     std::lock_guard lock(state_->mutex);
-    return pushLocked({paused ? Kind::pause : Kind::play, {}});
+    return state_->history.next(after, missed);
   }
+  CommandAdmission submitTransport(bool paused) override {
+    return push({paused ? Kind::pause : Kind::play, {}});
+  }
+  bool submitPaused(bool paused) override { return submitTransport(paused); }
   void play() override { submitPaused(false); }
   void pause() override { submitPaused(true); }
-  void stop() override { push({Kind::stop, {}}); }
-  void seek(double seconds) override {
-    if (std::isfinite(seconds))
-      push({Kind::seek, {}, std::max(0.0, seconds)});
+  CommandAdmission submitStop() override { return push({Kind::stop, {}}); }
+  void stop() override { submitStop(); }
+  CommandAdmission submitSeek(double seconds) override {
+    if (!std::isfinite(seconds) || seconds >= double(INT64_MAX) / 1e7) return {};
+    return push({Kind::seek, {}, std::max(0.0, seconds)});
   }
-  bool scrub(double seconds, bool final) override {
-    if (!std::isfinite(seconds)) return false;
-    std::lock_guard lock(state_->mutex);
-    return pushLocked({final ? Kind::seek : Kind::preview, {}, std::max(0.0, seconds)});
+  void seek(double seconds) override { submitSeek(seconds); }
+  CommandAdmission submitScrub(double seconds, bool final) override {
+    if (final) return submitSeek(seconds);
+    if (!std::isfinite(seconds) || seconds >= double(INT64_MAX) / 1e7) return {};
+    return push({Kind::preview, {}, std::max(0.0, seconds)});
   }
-  void volume(int value) override {
+  bool scrub(double seconds, bool final) override { return submitScrub(seconds, final); }
+  CommandAdmission submitVolume(int value) override {
     value = std::clamp(value, 0, 100);
     std::lock_guard lock(state_->mutex);
-    state_->desiredVolume = value;
-    if (!thread_)
-      state_->snapshot.volume = value;
-    pushLocked({Kind::volume, {}, static_cast<double>(value)});
+    if (!thread_) {
+      state_->desiredVolume = state_->snapshot.volume = value;
+      return {Admission::applied};
+    }
+    const auto result = pushLocked({Kind::volume, {}, static_cast<double>(value)});
+    if (result && state_->snapshot.status == Status::opening) state_->desiredVolume = value;
+    return result;
   }
-  void mute(bool value) override {
+  void volume(int value) override { submitVolume(value); }
+  CommandAdmission submitMute(bool value) override {
     std::lock_guard lock(state_->mutex);
-    state_->desiredMute = value;
-    if (!thread_)
-      state_->snapshot.muted = value;
-    pushLocked({Kind::mute, {}, value ? 1.0 : 0.0});
+    if (!thread_) {
+      state_->desiredMute = state_->snapshot.muted = value;
+      return {Admission::applied};
+    }
+    const auto result = pushLocked({Kind::mute, {}, value ? 1.0 : 0.0});
+    if (result && state_->snapshot.status == Status::opening) state_->desiredMute = value;
+    return result;
   }
-  void rate(double value) override {
-    if (!std::isfinite(value) || value < .25 || value > 4)
-      return;
+  void mute(bool value) override { submitMute(value); }
+  CommandAdmission submitRate(double value) override {
+    if (!validPlaybackRate(value)) return {};
     std::lock_guard lock(state_->mutex);
-    state_->desiredRate = value;
-    pushLocked({Kind::rate, {}, value});
+    if (!thread_) {
+      state_->desiredRate = state_->snapshot.rate = value;
+      return {Admission::applied};
+    }
+    const auto result = pushLocked({Kind::rate, {}, value});
+    if (result && state_->snapshot.status == Status::opening) state_->desiredRate = value;
+    return result;
   }
+  void rate(double value) override { submitRate(value); }
   std::vector<Track> audioTracks() override {
-    std::lock_guard lock(state_->mutex);
-    return state_->audio;
+    TrackList tracks;
+    { std::lock_guard lock(state_->mutex); tracks = state_->audio; }
+    return tracks ? *tracks : std::vector<Track>{};
   }
   std::vector<Track> subtitleTracks() override {
-    std::lock_guard lock(state_->mutex);
-    return state_->subtitles;
+    TrackList tracks;
+    { std::lock_guard lock(state_->mutex); tracks = state_->subtitles; }
+    return tracks ? *tracks : std::vector<Track>{};
   }
-  void audioTrack(int id) override { push({Kind::audio, {}, static_cast<double>(id)}); }
-  void subtitleTrack(int id) override { push({Kind::subtitle, {}, static_cast<double>(id)}); }
+  CommandAdmission submitAudioTrack(int id) override { return push({Kind::audio, {}, static_cast<double>(id)}); }
+  CommandAdmission submitSubtitleTrack(int id) override { return push({Kind::subtitle, {}, static_cast<double>(id)}); }
+  void audioTrack(int id) override { submitAudioTrack(id); }
+  void subtitleTrack(int id) override { submitSubtitleTrack(id); }
   bool addSubtitle(const std::wstring& path) override {
     if (path.empty() || path.find(L'\0') != std::wstring::npos || isNetworkOrDevicePath(path)) return false;
     std::lock_guard lock(state_->mutex);
@@ -1275,7 +1411,10 @@ public:
     std::lock_guard lock(state_->mutex);
     return state_->textTimeline;
   }
-  void chapter(int direction) override { push({Kind::chapter, {}, static_cast<double>(direction)}); }
+  CommandAdmission submitChapter(int direction) override {
+    return push({Kind::chapter, {}, static_cast<double>(direction)});
+  }
+  void chapter(int direction) override { submitChapter(direction); }
   std::shared_future<NavigationChoices> requestNavigation() override {
     std::lock_guard lock(state_->mutex);
     if (state_->navigation.interactiveMenu < 0) return {};
@@ -1313,7 +1452,20 @@ public:
     state_->testStartupFailure=true;
     return ensureThread() && waitForWorker(2500) && poll().status==Status::error;
   }
+  bool testControlBatch() {
+    if (!ensureThread()) return false;
+    std::lock_guard lock(state_->mutex);
+    ++state_->generation;
+    state_->cancelPendingLocked();
+    return pushLocked({Kind::testSilentGraph, {}}) && pushLocked({Kind::snapshot, {}}) &&
+           pushLocked({Kind::volume, {}, 15}) && pushLocked({Kind::resize, {}, 0, 32, 32});
+  }
 #endif
+  std::wstring lastCompletedOperation() const override {
+    std::unique_lock lock(state_->mutex, std::try_to_lock);
+    if (!lock || !state_->lastApplied) return {};
+    return directshow_detail::operationName(*state_->lastApplied);
+  }
   BackendRetirement requestCooperativeRetirement() noexcept override {
     if (shuttingDown_)
       return BackendRetirement::pending;
@@ -1349,10 +1501,24 @@ public:
 std::unique_ptr<Backend> makeDirectShow(const std::filesystem::path &runtime) {
   return std::make_unique<DirectShowBackend>(runtime);
 }
+std::optional<directshow_detail::Result> directShowCommandAfter(
+    const Backend& backend, std::uint64_t after, std::uint64_t& missed) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    return player->commandAfter(after, missed);
+  missed = 0;
+  return {};
+}
 std::wstring directShowSubtitleAt(const Backend& backend, double seconds) {
   if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
     if (const auto timeline = player->subtitles()) return timeline->at(seconds);
   return {};
+}
+std::optional<std::wstring> directShowSubtitleUpdate(const Backend& backend, double seconds, std::uint64_t& serial) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    if (const auto timeline = player->subtitles()) return timeline->update(seconds, serial);
+  if (!serial) return std::nullopt;
+  serial = 0;
+  return std::wstring{};
 }
 std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend& backend, double seconds) {
   if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
@@ -1376,6 +1542,10 @@ bool directShowTestIsHolding(const Backend &backend) {
 bool directShowTestFailedStartup(Backend &backend) {
   if (auto direct=dynamic_cast<DirectShowBackend *>(&backend))
     return direct->testFailedStartup();
+  return false;
+}
+bool directShowTestControlBatch(Backend& backend) {
+  if (auto direct = dynamic_cast<DirectShowBackend*>(&backend)) return direct->testControlBatch();
   return false;
 }
 #endif

@@ -139,12 +139,12 @@ impl Appearance {
     }
 
     pub fn set_captions(&mut self, profile: Option<&Path>, style: CaptionStyle) -> io::Result<()> {
+        write(profile, "caption-style.txt", style.key())?;
         self.captions = style;
-        write(profile, "caption-style.txt", style.key())
+        Ok(())
     }
 
     pub fn set_theme(&mut self, root: Option<&Path>, theme: Theme) -> io::Result<()> {
-        self.theme = theme;
         write(
             root,
             "theme.txt",
@@ -153,12 +153,15 @@ impl Appearance {
                 Theme::Light => "1",
                 Theme::System => "2",
             },
-        )
+        )?;
+        self.theme = theme;
+        Ok(())
     }
 
     pub fn set_accent(&mut self, root: Option<&Path>, system: bool) -> io::Result<()> {
+        write(root, "accent.txt", if system { "1" } else { "0" })?;
         self.system_accent = system;
-        write(root, "accent.txt", if system { "1" } else { "0" })
+        Ok(())
     }
 
     pub fn palette(self, playing: bool) -> Palette {
@@ -249,7 +252,7 @@ impl ContrastColors {
             fn SystemParametersInfoW(
                 action: u32,
                 size: u32,
-                data: *mut HighContrast,
+                data: *mut std::ffi::c_void,
                 flags: u32,
             ) -> i32;
             fn GetSysColor(index: i32) -> u32;
@@ -261,7 +264,7 @@ impl ContrastColors {
             scheme: std::ptr::null_mut(),
         };
         // SPI_GETHIGHCONTRAST, HCF_HIGHCONTRASTON. Re-read on Windows color notifications.
-        if unsafe { SystemParametersInfoW(0x0042, size, &mut contrast, 0) } == 0
+        if unsafe { SystemParametersInfoW(0x0042, size, (&raw mut contrast).cast(), 0) } == 0
             || contrast.flags & 1 == 0
         {
             return None;
@@ -313,7 +316,14 @@ fn write(root: Option<&Path>, name: &str, value: &str) -> io::Result<()> {
         let userdata = root.join("userdata");
         fs::create_dir_all(&userdata)?;
         let temporary = userdata.join(format!("{name}.{}.tmp", std::process::id()));
-        fs::write(&temporary, value)?;
+        use std::io::Write;
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let saved = output.write_all(value.as_bytes()).and_then(|_| output.sync_all());
+        drop(output);
+        if let Err(error) = saved {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         if let Err(error) = fs::rename(&temporary, userdata.join(name)) {
             let _ = fs::remove_file(temporary);
             return Err(error);
@@ -402,4 +412,23 @@ fn gradient(degrees: f32, from: Rgba, to: Rgba) -> Background {
         linear_color_stop(from, 0.0),
         linear_color_stop(to, 1.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_preferences_keep_the_last_applied_values() {
+        let root = std::path::PathBuf::from(std::env::var_os("MEDIA_PLAYER_TEST_ROOT").unwrap())
+            .join("not-a-profile");
+        fs::write(&root, "occupied").unwrap();
+        let mut style = Appearance::default();
+        let before = style;
+        assert!(style.set_theme(Some(&root), Theme::Light).is_err());
+        assert!(style.set_accent(Some(&root), !before.system_accent).is_err());
+        assert!(style.set_captions(Some(&root), CaptionStyle::ALL[1]).is_err());
+        assert!(before == style);
+        assert_eq!(fs::read_to_string(&root).unwrap(), "occupied");
+    }
 }

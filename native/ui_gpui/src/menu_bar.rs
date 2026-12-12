@@ -184,9 +184,9 @@ impl MediaApp {
         if let Some(menu) = self.menu {
             let rows = controls::menu_rows(self, menu, window.is_fullscreen());
             self.menu_index = if last {
-                rows.iter().rposition(|r| r.3)
+                rows.iter().rposition(|r| r.enabled())
             } else {
-                rows.iter().position(|r| r.3)
+                rows.iter().position(|r| r.enabled())
             };
             if let Some(i) = self.menu_index {
                 self.menu_scroll(menu).scroll_to_item(i);

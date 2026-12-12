@@ -1,0 +1,148 @@
+//! Cost accounting independent of the GPUI image handles. Decoded BGRA bytes
+//! exclude allocator, renderer and driver overhead.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_BYTES: usize = 24 * 1024 * 1024;
+const MAX_NEGATIVE: usize = 32;
+const RETRY: Duration = Duration::from_secs(20);
+
+struct Entry {
+    modified: Option<SystemTime>,
+    cost: usize,
+    last: u64,
+    retry: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Policy {
+    entries: HashMap<PathBuf, Entry>,
+    serial: u64,
+    bytes: usize,
+}
+
+impl Policy {
+    fn discard(&mut self, path: &Path) -> PathBuf {
+        let (key, entry) = self.entries.remove_entry(path).expect("known thumbnail");
+        self.bytes -= entry.cost;
+        key
+    }
+
+    pub fn refresh<'a>(
+        &mut self,
+        files: impl Iterator<Item = (&'a Path, Option<SystemTime>)>,
+    ) -> Vec<PathBuf> {
+        let mut stale = self
+            .entries
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        for (path, revision) in files {
+            if revision.is_some()
+                && self
+                    .entries
+                    .get(path)
+                    .is_some_and(|e| e.modified == revision)
+            {
+                stale.remove(path);
+            }
+        }
+        stale.into_iter().map(|path| self.discard(&path)).collect()
+    }
+
+    pub fn touch(&mut self, visible: &[PathBuf], now: Instant) -> Vec<PathBuf> {
+        self.serial = self.serial.wrapping_add(1);
+        let mut expired = Vec::new();
+        for path in visible {
+            if let Some(e) = self.entries.get_mut(path) {
+                e.last = self.serial;
+                if e.retry.is_some_and(|deadline| now >= deadline) {
+                    expired.push(self.discard(path));
+                }
+            }
+        }
+        expired
+    }
+
+    pub fn insert(
+        &mut self,
+        path: &Path,
+        cost: usize,
+        modified: Option<SystemTime>,
+        visible: &[PathBuf],
+        now: Instant,
+        limit: usize,
+    ) -> Vec<PathBuf> {
+        let mut drop_list = Vec::new();
+        let mut negatives = self.entries.values().filter(|e| e.retry.is_some()).count();
+        while self.bytes.saturating_add(cost) > MAX_BYTES
+            || self.entries.len() >= limit
+            || (cost == 0 && negatives >= MAX_NEGATIVE)
+        {
+            // Never cycle through a viewport full of failures.
+            let negative_limit = cost == 0 && negatives >= MAX_NEGATIVE;
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(p, e)| !visible.contains(p) && (!negative_limit || e.retry.is_some()))
+                .min_by_key(|(_, e)| e.last)
+                .map(|(p, e)| (p.clone(), e.retry.is_some()));
+            let Some((old, negative)) = victim else { break };
+            if negative {
+                negatives -= 1;
+            }
+            drop_list.push(self.discard(&old));
+        }
+        // The native thumbnail request is bounded to 224x224 with at most
+        // 96 visible cards. That entire viewport fits even with no eviction.
+        self.bytes += cost;
+        self.entries.insert(
+            path.to_owned(),
+            Entry {
+                modified,
+                cost,
+                last: self.serial,
+                retry: (cost == 0).then_some(now + RETRY),
+            },
+        );
+        drop_list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn evicts_oldest_offscreen_by_cost_and_reuses_unchanged_files() {
+        let mut p = Policy::default();
+        let now = Instant::now();
+        let revision = Some(SystemTime::UNIX_EPOCH);
+        for key in ["a", "b", "c"] {
+            p.touch(&[], now);
+            p.insert(Path::new(key), MAX_BYTES / 3, revision, &[], now, 128);
+        }
+        let visible = [PathBuf::from("a")];
+        p.touch(&visible, now);
+        assert_eq!(
+            p.insert(Path::new("d"), 1, revision, &visible, now, 128),
+            [PathBuf::from("b")]
+        );
+        assert!(p.bytes <= MAX_BYTES);
+        assert_eq!(
+            p.refresh([(Path::new("a"), revision), (Path::new("d"), None)].into_iter())
+                .len(),
+            2
+        );
+        assert_eq!(p.bytes, MAX_BYTES / 3);
+    }
+    #[test]
+    fn misses_expire_and_can_retry() {
+        let mut p = Policy::default();
+        let now = Instant::now();
+        let visible = [PathBuf::from("missing")];
+        p.insert(&visible[0], 0, None, &[], now, 128);
+        assert!(p.touch(&visible, now).is_empty());
+        assert_eq!(p.touch(&visible, now + RETRY), visible);
+    }
+}

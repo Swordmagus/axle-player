@@ -422,90 +422,35 @@ impl CardLayout {
     }
 }
 
-fn gallery_tile(
-    view: &MediaApp,
+// The same commands, accessible targets and selection rules apply to both
+// layouts. Only the placement of the artwork and controls differs.
+struct CardInteraction {
     card: LibraryCard,
-    layout: CardLayout,
+    title: SharedString,
+    selected: bool,
     selection_mode: bool,
-    cx: &Context<MediaApp>,
-) -> Stateful<Div> {
-    let (id, title, detail, icon, thumbnail, action) = match card {
-        LibraryCard::Folder(index) => {
-            let folder = &view.browser.data.video_folders[index];
-            (
-                ("video-folder", index),
-                folder.title.clone(),
-                Some(format!(
-                    "{} {}",
-                    folder.count,
-                    if folder.count == 1 { "item" } else { "items" },
-                )),
-                "\u{e8b7}",
-                None,
-                Command::BrowseVideoFolder(index),
-            )
+    playable: bool,
+    menu_open: bool,
+}
+
+impl CardInteraction {
+    fn activation(card: LibraryCard, selection_mode: bool) -> Command {
+        if selection_mode {
+            Command::ToggleSelected(card)
+        } else {
+            match card {
+                LibraryCard::Media(_) => Command::PlayLibraryCard(card),
+                LibraryCard::Folder(_) => Command::BrowseVideoFolder(card),
+            }
         }
-        LibraryCard::Media(index) => {
-            let item = &view.browser.items(view.page)[index];
-            (
-                ("play-library-item", index),
-                item.name.clone(),
-                view.browser
-                    .durations
-                    .get(&item.path)
-                    .copied()
-                    .flatten()
-                    .map(duration_caption),
-                if view.page == Page::Music {
-                    "\u{e940}"
-                } else {
-                    "\u{e8b2}"
-                },
-                view.thumbnails.get(&item.path).and_then(Clone::clone),
-                Command::PlayLibraryCard(card),
-            )
-        }
-    };
-    let title: SharedString = title.into();
-    let selected = view
-        .browser
-        .card_path(view.page, card)
-        .is_some_and(|path| view.browser.selected.contains(path));
-    let palette = view.palette();
-    let picture_height = layout.image_height;
-    let menu = Menu::LibraryCard(card);
-    let menu_open = view.menu_anchor() == Some(menu);
-    if layout.song {
-        let check = checkbox(
-            "select-library-item",
-            format!("Select {title}"),
-            selected,
-            false,
-            Command::ToggleSelected(card),
-            palette,
-            cx,
-        );
-        let more = menu_control(
-            "card-options",
-            format!("More options for {title}"),
-            Command::ToggleMenu(menu),
-            view,
-            cx,
-        )
-        .size(px(32.0))
-        .child(glyph("\u{e712}", 14.0));
-        let more = track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu);
-        return div()
-            .id(("song", id.1))
+    }
+
+    fn container(&self, palette: Palette, cx: &Context<MediaApp>) -> Stateful<Div> {
+        let menu = Menu::LibraryCard(self.card);
+        div()
+            .id(("library-card", self.card.element_id()))
             .group(CARD_HOVER)
             .relative()
-            .w_full()
-            .h(px(layout.row_height()))
-            .flex()
-            .items_center()
-            .px(px(6.0))
-            .gap(px(6.0))
-            .rounded(px(4.0))
             .hover(move |style| {
                 style.bg(if palette.light || palette.high_contrast {
                     rgba(palette.hover)
@@ -513,83 +458,183 @@ fn gallery_tile(
                     library_fill(palette, Fill::Header)
                 })
             })
-            .when(selected, |row| row.bg(library_fill(palette, Fill::Header)))
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.command(Command::ToggleMenu(menu), window, cx);
-                }),
-            )
-            .child(check.when(!selection_mode, |check| {
-                check
-                    .opacity(0.0)
-                    .group_hover(CARD_HOVER, |style| style.opacity(1.0))
-            }))
-            .child(
-                button(
-                    id,
-                    title.clone(),
-                    if selection_mode {
-                        Command::ToggleSelected(card)
-                    } else {
-                        action
-                    },
-                    true,
-                    cx,
+            .when(self.selected, |row| row.bg(library_fill(palette, Fill::Header)))
+            .when(!self.selection_mode, |row| {
+                row.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.command(Command::ToggleMenu(menu), window, cx);
+                    }),
                 )
-                .justify_start()
-                .h_full()
+            })
+    }
+
+    fn checkbox(&self, over_art: bool, palette: Palette, cx: &Context<MediaApp>) -> Stateful<Div> {
+        checkbox(
+            "select-library-item",
+            format!("Select {}", self.title),
+            self.selected,
+            over_art,
+            Command::ToggleSelected(self.card),
+            palette,
+            cx,
+        ).when(!self.selection_mode && !self.menu_open, |button| {
+            button.opacity(0.0).group_hover(CARD_HOVER, |style| style.opacity(1.0))
+        })
+    }
+
+    fn primary(&self, palette: Palette, cx: &Context<MediaApp>) -> Stateful<Div> {
+        button(
+            "library-primary",
+            self.title.clone(),
+            Self::activation(self.card, self.selection_mode),
+            true,
+            cx,
+        )
+        .h_full()
+        .justify_start()
+        .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
+    }
+
+    fn play(&self, size: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
+        ui_button(
+            "play-card",
+            format!("Play {}", self.title),
+            Command::PlayLibraryCard(self.card),
+            self.playable,
+            cx,
+        ).size(px(32.0)).child(glyph("\u{e768}", size))
+    }
+
+    fn more(&self, view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
+        let menu = Menu::LibraryCard(self.card);
+        let more = menu_control(
+            "card-options",
+            format!("More options for {}", self.title),
+            Command::ToggleMenu(menu),
+            view,
+            cx,
+        )
+        .size(px(32.0))
+        .child(glyph("\u{e712}", 14.0));
+        track_menu_anchor(menu_toggle(more, view, menu, cx), view, menu)
+    }
+}
+
+struct Artwork {
+    icon: &'static str,
+    thumbnail: Option<Arc<RenderImage>>,
+    detail: Option<String>,
+}
+
+impl Artwork {
+    fn image(&self, palette: Palette, size: f32) -> Div {
+        div()
+            .flex_none()
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .bg(library_fill(palette, Fill::Card))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(self.thumbnail.is_none(), |art| {
+                art.child(glyph(self.icon, size).text_color(rgb(palette.muted)))
+            })
+            .when_some(self.thumbnail.clone(), |art, image| {
+                art.child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+            })
+    }
+}
+
+fn gallery_tile(
+    view: &MediaApp,
+    card: LibraryCard,
+    layout: CardLayout,
+    selection_mode: bool,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let (title, art) = match card {
+        LibraryCard::Folder(row) => {
+            let folder = &view.browser.data.video_folders[row.index];
+            (folder.title.clone(), Artwork {
+                icon: "\u{e8b7}",
+                thumbnail: None,
+                detail: Some(format!("{} {}", folder.count, if folder.count == 1 { "item" } else { "items" })),
+            })
+        }
+        LibraryCard::Media(row) => {
+            let item = &view.browser.items(view.page)[row.index];
+            (item.name.clone(), Artwork {
+                icon: if layout.song { "\u{e940}" } else { "\u{e8b2}" },
+                thumbnail: view.thumbnails.get(&item.path).and_then(Clone::clone),
+                detail: view.browser.duration(&item.path).map(duration_caption),
+            })
+        }
+    };
+    let interaction = CardInteraction {
+        card,
+        title: title.into(),
+        selected: view.browser.card_path(view.page, card)
+            .is_some_and(|path| view.browser.selected.contains(path)),
+        selection_mode,
+        playable: view.browser.card_has_media(view.page, card),
+        menu_open: view.menu_anchor() == Some(Menu::LibraryCard(card)),
+    };
+    if layout.song {
+        song_row(view, interaction, art, layout, cx)
+    } else {
+        video_tile(view, interaction, art, layout, cx)
+    }
+}
+
+fn song_row(
+    view: &MediaApp,
+    item: CardInteraction,
+    art: Artwork,
+    layout: CardLayout,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    item.container(palette, cx)
+        .w_full()
+        .h(px(layout.row_height()))
+        .flex()
+        .items_center()
+        .px(px(6.0))
+        .gap(px(6.0))
+        .rounded(px(4.0))
+        .child(item.checkbox(false, palette, cx))
+        .child(
+            item.primary(palette, cx)
                 .min_w_0()
                 .flex_1()
                 .gap(px(12.0))
-                .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
-                .child(
-                    div()
-                        .size(px(layout.image_width))
-                        .flex_none()
-                        .rounded(px(4.0))
-                        .overflow_hidden()
-                        .bg(library_fill(palette, Fill::Card))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(thumbnail.is_none(), |art| {
-                            art.child(glyph(icon, 20.0).text_color(rgb(palette.muted)))
-                        })
-                        .when_some(thumbnail, |art, image| {
-                            art.child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
-                        }),
-                )
-                .child(div().min_w_0().flex_1().truncate().child(title.clone()))
-                .when_some(detail, |row, caption| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.muted))
-                            .child(caption),
-                    )
+                .child(art.image(palette, 20.0).size(px(layout.image_width)))
+                .child(div().min_w_0().flex_1().truncate().child(item.title.clone()))
+                .when_some(art.detail, |row, caption| {
+                    row.child(div().flex_none().text_size(px(12.0)).text_color(rgb(palette.muted)).child(caption))
                 }),
-            )
-            .when(!selection_mode, |row| {
-                row.child(
-                    ui_button(
-                        "play-card",
-                        format!("Play {title}"),
-                        Command::PlayLibraryCard(card),
-                        true,
-                        cx,
-                    )
-                    .size(px(32.0))
-                    .child(glyph("\u{e768}", 14.0))
+        )
+        .when(!item.selection_mode, |row| {
+            row.child(item.play(14.0, cx)
                     .opacity(0.0)
                     .group_hover(CARD_HOVER, |style| style.opacity(1.0))
-                    .focus_visible(move |style| style.opacity(1.0).border_color(rgb(palette.text))),
-                )
-                .child(more)
-            });
-    }
+                    .focus_visible(move |style| style.opacity(1.0).border_color(rgb(palette.text))))
+                .child(item.more(view, cx))
+        })
+}
+
+fn video_tile(
+    view: &MediaApp,
+    item: CardInteraction,
+    art: Artwork,
+    layout: CardLayout,
+    cx: &Context<MediaApp>,
+) -> Stateful<Div> {
+    let palette = view.palette();
+    let picture_height = layout.image_height;
+    let menu_open = item.menu_open;
     let floating = |button: Stateful<Div>| {
         let (surface, ink, outline) = if palette.high_contrast {
             (rgb(palette.popup), rgb(palette.text), rgb(palette.text))
@@ -621,144 +666,47 @@ fn gallery_tile(
             .focus_visible(move |style| style.opacity(1.0).border_1().border_color(ink));
         gallery_overlay(button, 32.0).top(px(picture_height - 35.0))
     };
-    let more = button(
-        "card-options",
-        format!("More options for {title}"),
-        Command::ToggleMenu(menu),
-        true,
-        cx,
-    )
-    .child(glyph("\u{e712}", 14.0));
-    let more = floating(track_menu_anchor(
-        menu_toggle(more, view, menu, cx),
-        view,
-        menu,
-    ))
-    .right(px(12.0));
-    div()
-        .id((
-            "media-tile",
-            id.1 * 2 + usize::from(matches!(card, LibraryCard::Folder(_))),
-        ))
-        .group(CARD_HOVER)
-        .relative()
+    item.container(palette, cx)
         .w(px(layout.image_width + 8.0))
         .h(px(layout.row_height() - 4.0))
         .flex_none()
         .rounded(px(5.0))
-        .hover(move |style| {
-            style.bg(if palette.light || palette.high_contrast {
-                rgba(palette.hover)
-            } else {
-                library_fill(palette, Fill::Header)
-            })
-        })
-        .when(selected, |tile| {
-            tile.bg(library_fill(palette, Fill::Header))
-        })
-        .when(!selection_mode, |tile| {
-            tile.on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.command(Command::ToggleMenu(menu), window, cx);
-                }),
-            )
-        })
         .child(
-            button(
-                id,
-                title.clone(),
-                if selection_mode {
-                    Command::ToggleSelected(card)
-                } else {
-                    action
-                },
-                true,
-                cx,
-            )
-            .h_full()
-            .w_full()
-            .pt(px(4.0))
-            .px(px(4.0))
-            .focus_visible(move |style| style.border_1().border_color(rgb(palette.text)))
-            .justify_start()
-            .items_start()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(picture_height))
-                    .flex_none()
-                    .w_full()
-                    .rounded(px(4.0))
-                    .overflow_hidden()
-                    .bg(library_fill(palette, Fill::Card))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(thumbnail.is_none(), |image| {
-                        image.child(glyph(icon, 42.0).text_color(rgb(palette.muted)))
-                    })
-                    .when_some(thumbnail, |image, data| {
-                        image.child(img(data).size_full().object_fit(gpui::ObjectFit::Cover))
-                    }),
-            )
-            .child(
-                div()
-                    .mt(px(4.0))
-                    .px(px(4.0))
-                    .w_full()
-                    .line_height(px(19.0))
-                    .line_clamp(2)
-                    .overflow_hidden()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title.clone()),
-            )
-            .when_some(detail, |tile, detail| {
-                tile.child(
+            item.primary(palette, cx)
+                .w_full()
+                .pt(px(4.0))
+                .px(px(4.0))
+                .items_start()
+                .flex_col()
+                .child(art.image(palette, 42.0).h(px(picture_height)).w_full())
+                .child(
                     div()
+                        .mt(px(4.0))
                         .px(px(4.0))
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(rgb(palette.muted))
-                        .child(detail),
+                        .w_full()
+                        .line_height(px(19.0))
+                        .line_clamp(2)
+                        .overflow_hidden()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(item.title.clone()),
                 )
-            }),
-        )
-        .child(
-            gallery_overlay(
-                checkbox(
-                    "select-library-item",
-                    format!("Select {title}"),
-                    selected,
-                    true,
-                    Command::ToggleSelected(card),
-                    palette,
-                    cx,
-                )
-                .when(!selection_mode && !menu_open, |button| {
-                    button.opacity(0.0).group_hover(CARD_HOVER, |style| style.opacity(1.0))
-                }),
-                26.0,
-            )
-            .top(px(12.0))
-            .left(px(12.0)),
-        )
-        .when(!selection_mode, |tile| {
-            tile.child(
-                floating(
-                    button(
-                        "play-card",
-                        format!("Play {title}"),
-                        Command::PlayLibraryCard(card),
-                        view.browser.card_has_media(view.page, card),
-                        cx,
+                .when_some(art.detail, |tile, detail| {
+                    tile.child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(rgb(palette.muted))
+                            .child(detail),
                     )
-                    .child(glyph("\u{e768}", 13.0)),
-                )
-                .left(px(12.0)),
-            )
-            .child(more)
+                }),
+        )
+        .child(gallery_overlay(item.checkbox(true, palette, cx), 26.0)
+            .top(px(12.0))
+            .left(px(12.0)))
+        .when(!item.selection_mode, |tile| {
+            tile.child(floating(item.play(13.0, cx)).left(px(12.0)))
+                .child(floating(item.more(view, cx)).right(px(12.0)))
         })
 }
 
@@ -767,10 +715,9 @@ pub(crate) fn show_properties(
     window: &mut gpui::Window,
     cx: &mut Context<MediaApp>,
 ) {
-    let mut selection = view
-        .browser
-        .visible_cards(view.page, &view.library_query)
-        .into_iter()
+    let cards = view.browser.visible_cards(view.page, &view.library_query);
+    let mut selection = cards
+        .iter()
         .filter(|&card| {
             view.browser
                 .card_path(view.page, card)
@@ -787,13 +734,13 @@ pub(crate) fn show_properties(
     };
     let mut fields = vec![("Location", path.display().to_string())];
     match card {
-        LibraryCard::Folder(index) => {
-            let count = view.browser.data.video_folders[index].count;
+        LibraryCard::Folder(row) => {
+            let count = view.browser.data.video_folders[row.index].count;
             fields.push(("Items", count.to_string()));
         }
         LibraryCard::Media(_) => {
-            if let Some(Some(ms)) = view.browser.durations.get(path) {
-                fields.push(("Duration", duration_caption(*ms)));
+            if let Some(ms) = view.browser.duration(path) {
+                fields.push(("Duration", duration_caption(ms)));
             }
         }
     }
@@ -806,14 +753,9 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         return empty_library(view, available, cx);
     }
     let cards = view.browser.visible_cards(view.page, &view.library_query);
-    let selected = cards
-        .iter()
-        .filter(|&&card| {
-            view.browser
-                .card_path(view.page, card)
-                .is_some_and(|path| view.browser.selected.contains(path))
-        })
-        .count();
+    // Page, folder and search changes discard hidden selections. Refresh
+    // reconciles the selected paths before publishing a replacement snapshot.
+    let selected = view.browser.selected.len();
     let card_count = cards.len();
     let palette = view.palette();
     let button = |id, name, icon, command, accent| {
@@ -909,7 +851,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             .when(
                 cards
                     .iter()
-                    .any(|&card| view.browser.card_has_media(view.page, card)),
+                    .any(|card| view.browser.card_has_media(view.page, card)),
                 |row| {
                     row.child(button(
                         "play-all",
@@ -966,7 +908,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         .min_h(px(0.0))
         .gap(px(18.0))
         .pt(px(8.0))
-        .child(if selected > 0 {
+        .child(if selected > 0 && !cx.reduce_motion() {
             toolbar
                 .flex_none()
                 .with_animation(
@@ -1017,19 +959,18 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                     cx.processor(move |view, range: Range<usize>, _, cx| {
                         let start = (range.start * columns).min(card_count);
                         let end = (range.end * columns).min(card_count);
-                        let request = cards[start..end]
-                            .iter()
-                            .filter_map(|card| match *card {
-                                LibraryCard::Media(index) => view
+                        let request = cards.range(start..end)
+                            .filter_map(|card| match card {
+                                LibraryCard::Media(row) => view
                                     .browser
                                     .items(view.page)
-                                    .get(index)
+                                    .get(row.index)
                                     .map(|item| item.path.clone()),
                                 LibraryCard::Folder(_) => None,
                             })
                             .collect::<Vec<_>>();
-                        view.request_thumbnails(request.clone(), cx);
-                        view.queue_durations(request, cx);
+                        view.request_thumbnails(request, cx);
+                        view.queue_durations(cards.revision, start..end, cx);
                         range
                             .map(|row| {
                                 let first = row * columns;
@@ -1038,8 +979,8 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                                     .gap(px(2.0))
                                     .h(px(layout.row_height()))
                                     .children(
-                                        cards[first..(first + columns).min(card_count)].iter().map(
-                                            |&card| {
+                                        cards.range(first..(first + columns).min(card_count)).map(
+                                            |card| {
                                                 gallery_tile(view, card, layout, selected != 0, cx)
                                             },
                                         ),
@@ -1221,18 +1162,7 @@ fn selection_mark(palette: Palette) -> Div {
 fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
     let palette = view.palette();
     let has_entries = !view.queue.is_empty();
-    let indices: Vec<usize> = view
-        .queue
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            view.library_query.is_empty()
-                || media_title(item)
-                    .to_lowercase()
-                    .contains(&view.library_query)
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let indices = view.browser.queue_projection(&view.queue, &view.library_query);
     let command = |id, label: &'static str, icon, action| {
         if has_entries {
             command_button(id, label, icon, action, false, palette, cx)
@@ -1289,23 +1219,23 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                 "play-queue-list",
                 indices.len(),
                 cx.processor(move |view, range: Range<usize>, _, cx| {
-                    let paths = indices[range.clone()]
-                        .iter()
-                        .map(|&index| view.queue[index].clone())
+                    let paths = range.clone()
+                        .map(|row| view.queue[indices.row(row).slot].clone())
                         .collect();
                     view.request_thumbnails(paths, cx);
                     range
                         .map(|row| {
-                            let index = indices[row];
+                            let target = indices.row(row);
+                            let index = target.slot;
                             let path = view.queue[index].as_path();
                             let title = media_title(path);
                             let selected = view.queue.selected() == Some(index);
                             let image = view.thumbnails.get(path).and_then(Clone::clone);
                             let palette = view.palette();
                             button(
-                                ("queue-item", index),
+                                ("queue-item", target.element_id()),
                                 title.clone(),
-                                Command::PlayQueueItem(index),
+                                Command::PlayQueueItem(target),
                                 true,
                                 cx,
                             )
@@ -1673,6 +1603,7 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                     .items_start()
                     .children(folders.iter().enumerate().map(|(index, folder)| {
                         let label = folder.to_string_lossy().into_owned();
+                        let target = view.browser.location_row(audio, index);
                         div()
                             .w_full()
                             .min_h(px(52.0))
@@ -1697,9 +1628,9 @@ fn settings_libraries(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                             )
                             .child(
                                 ui_button(
-                                    (id, index),
+                                    (id, target.element_id()),
                                     format!("Remove {label}"),
-                                    Command::RemoveLibraryFolder(audio, index),
+                                    Command::RemoveLibraryFolder(audio, target),
                                     true,
                                     cx,
                                 )
@@ -1879,7 +1810,7 @@ fn settings(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.muted))
-                                .child("When enabled, Media Player will store a list of recently opened media items."),
+                                .child("Turning this off clears recent media. Your play queue is saved separately."),
                         ),
                     )
                     .child(
@@ -1983,6 +1914,7 @@ pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             Page::Music | Page::Videos => Some(gallery(view, available, cx).into_any_element()),
             Page::Queue => Some(queue(view, cx).into_any_element()),
             Page::Playlists => Some(playlists(view, available, cx).into_any_element()),
+            Page::Settings if cx.reduce_motion() => Some(settings(view, cx).into_any_element()),
             Page::Settings => Some(
                 settings(view, cx)
                     .with_animation(

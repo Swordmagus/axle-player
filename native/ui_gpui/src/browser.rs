@@ -1,14 +1,26 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cell::RefCell,
+    collections::HashSet,
+    ops::Range,
+    time::Instant,
     path::{Path, PathBuf},
 };
 
 use gpui::{Context, Task, Window};
+use media_player_client::queue::{MAX_ENTRIES, PlayQueue};
 
 use crate::{
     EntryKind, MediaApp, Page, Picker,
-    library::{self, MediaItem, Sort, Source},
+    library::{self, MediaItem, Sort},
 };
+
+#[path = "browser/folders.rs"]
+mod folders;
+#[path = "browser/durations.rs"]
+mod durations;
+#[path = "browser/projection.rs"]
+mod projection;
+pub use projection::{CardRow, LocationRow, QueueRow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
@@ -22,8 +34,8 @@ pub enum SettingsSection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LibraryCard {
-    Folder(usize),
-    Media(usize),
+    Folder(CardRow),
+    Media(CardRow),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +50,20 @@ pub enum PlaylistAction {
     Play,
     Enqueue,
     AddFiles,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueEdit {
+    NoChange,
+    Rejected,
+    Local,
+    Saved,
+}
+
+impl QueueEdit {
+    fn applied(self) -> bool {
+        matches!(self, Self::Local | Self::Saved)
+    }
 }
 
 pub struct SelectedPlaylist {
@@ -78,62 +104,8 @@ pub struct VideoFolder {
     pub count: usize,
 }
 
-fn folder_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase()
-}
-
 pub fn same_folder(a: &Path, b: &Path) -> bool {
-    a == b || folder_key(a) == folder_key(b)
-}
-
-fn index_video_folders(roots: &[PathBuf], videos: &[MediaItem]) -> Vec<VideoFolder> {
-    let roots: BTreeMap<_, _> = roots
-        .iter()
-        .filter_map(|root| std::path::absolute(root).ok())
-        .map(|path| (folder_key(&path), path))
-        .collect();
-    let mut nodes = roots
-        .iter()
-        .map(|(key, path)| (key.clone(), (path.clone(), 0)))
-        .collect::<BTreeMap<_, _>>();
-
-    for video in videos {
-        let mut parents: Vec<_> = video.path.ancestors().skip(1).collect();
-        if let Some(last_root) = parents
-            .iter()
-            .rposition(|path| roots.contains_key(&folder_key(path)))
-        {
-            parents.truncate(last_root + 1);
-            for parent in parents {
-                nodes
-                    .entry(folder_key(parent))
-                    .or_insert_with(|| (parent.into(), 0))
-                    .1 += 1;
-            }
-        }
-    }
-
-    nodes
-        .values()
-        .map(|(path, count)| {
-            let parent = path
-                .parent()
-                .and_then(|path| nodes.get(&folder_key(path)))
-                .map(|(parent, _)| parent.clone());
-            VideoFolder {
-                path: path.clone(),
-                parent,
-                title: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                count: *count,
-            }
-        })
-        .collect()
+    folders::same(a, b)
 }
 
 #[derive(Default)]
@@ -147,6 +119,10 @@ pub struct BrowserData {
 
 pub struct Browser {
     pub data: BrowserData,
+    gallery_cache: RefCell<projection::GalleryCache>,
+    queue_cache: projection::QueueCache,
+    pub(crate) gallery_trace: Option<(u64, usize, usize)>,
+    pub(crate) render_sequence: u64,
     pub selected: HashSet<PathBuf>,
     pub sort: Sort,
     pub folders: bool,
@@ -158,10 +134,10 @@ pub struct Browser {
     pub refresh_again: bool,
     pub selected_playlist: Option<SelectedPlaylist>,
     playlist_revision: u64,
-    pub durations: HashMap<PathBuf, Option<u64>>,
-    duration_queue: VecDeque<PathBuf>,
-    duration_active: usize,
-    duration_epoch: u64,
+    locations_revision: u64,
+    durations: durations::Durations,
+    pending_viewport: Option<(u64, Range<usize>)>,
+    duration_retry: Option<(Instant, Task<()>)>,
     draft_playlist: Vec<PathBuf>,
 }
 
@@ -169,6 +145,10 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             data: BrowserData::default(),
+            gallery_cache: RefCell::default(),
+            queue_cache: projection::QueueCache::default(),
+            gallery_trace: None,
+            render_sequence: 0,
             selected: HashSet::new(),
             sort: Sort::Ascending,
             folders: false,
@@ -180,10 +160,10 @@ impl Default for Browser {
             refresh_again: false,
             selected_playlist: None,
             playlist_revision: 0,
-            durations: HashMap::new(),
-            duration_queue: VecDeque::new(),
-            duration_active: 0,
-            duration_epoch: 0,
+            locations_revision: 0,
+            durations: durations::Durations::default(),
+            pending_viewport: None,
+            duration_retry: None,
             draft_playlist: Vec::new(),
         }
     }
@@ -250,48 +230,33 @@ impl Browser {
         folders
     }
 
-    pub fn visible_cards(&self, page: Page, query: &str) -> Vec<LibraryCard> {
-        let folders = if page == Page::Videos && self.folders {
-            self.visible_folders(query)
-        } else {
-            Vec::new()
-        };
-        folders
-            .into_iter()
-            .map(LibraryCard::Folder)
-            .chain(
-                self.items(page)
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, item)| {
-                        self.visible(page, item, query)
-                            .then_some(LibraryCard::Media(index))
-                    }),
-            )
-            .collect()
-    }
-
     pub fn card_path(&self, page: Page, card: LibraryCard) -> Option<&Path> {
+        if !self.valid_card(page, card) {
+            return None;
+        }
         match card {
-            LibraryCard::Folder(index) => self
+            LibraryCard::Folder(row) => self
                 .data
                 .video_folders
-                .get(index)
+                .get(row.index)
                 .map(|folder| folder.path.as_path()),
-            LibraryCard::Media(index) => {
-                self.items(page).get(index).map(|item| item.path.as_path())
+            LibraryCard::Media(row) => {
+                self.items(page).get(row.index).map(|item| item.path.as_path())
             }
         }
     }
 
     pub fn card_has_media(&self, page: Page, card: LibraryCard) -> bool {
+        if !self.valid_card(page, card) {
+            return false;
+        }
         match card {
-            LibraryCard::Folder(index) => self
+            LibraryCard::Folder(row) => self
                 .data
                 .video_folders
-                .get(index)
+                .get(row.index)
                 .is_some_and(|folder| folder.count > 0),
-            LibraryCard::Media(index) => self.items(page).get(index).is_some(),
+            LibraryCard::Media(row) => self.items(page).get(row.index).is_some(),
         }
     }
 
@@ -309,15 +274,6 @@ impl Browser {
                 .collect(),
             LibraryCard::Media(_) => vec![path.to_owned()],
         }
-    }
-
-    pub fn configured_video_folder(&self, index: usize) -> Option<PathBuf> {
-        let path = std::path::absolute(self.data.locations[1].get(index)?).ok()?;
-        self.data
-            .video_folders
-            .iter()
-            .find(|folder| same_folder(&folder.path, &path))
-            .map(|folder| folder.path.clone())
     }
 
     pub fn parent_folder(&self) -> Option<PathBuf> {
@@ -339,55 +295,114 @@ fn in_folder(path: &Path, folder: &Path) -> bool {
             .any(|parent| same_folder(parent, folder))
 }
 
+impl Browser {
+    pub fn duration(&self, path: &Path) -> Option<u64> {
+        self.durations.duration(path)
+    }
+
+    pub fn clear_viewport(&mut self) {
+        self.durations.viewport(Vec::new());
+        self.duration_retry = None;
+        self.pending_viewport = None;
+        self.gallery_trace = None;
+    }
+}
+
 impl MediaApp {
     pub(crate) fn queue_durations(
         &mut self,
-        paths: impl IntoIterator<Item = PathBuf>,
+        revision: u64,
+        range: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if self.closing {
+        // GPUI first measures an arbitrary row, then requests the visible
+        // range. Keep only the last range from each render pass.
+        if self.closing || self.now_playing ||
+            self.browser.pending_viewport.replace((revision, range)).is_some()
+        {
             return;
         }
-        for path in paths {
-            if self.browser.duration_queue.len() == 96 {
-                break;
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                self.browser.durations.entry(path.clone())
-            {
-                slot.insert(None);
-                self.browser.duration_queue.push_back(path);
-            }
-        }
-        self.probe_durations(cx);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                let Some((revision, range)) = view.browser.pending_viewport.take() else { return };
+                if view.closing || view.now_playing || !matches!(view.page, Page::Music | Page::Videos) {
+                    view.browser.clear_viewport();
+                    return;
+                }
+                let browser = &mut view.browser;
+                let cards = browser.visible_cards(view.page, &view.library_query);
+                if revision != cards.revision || range.end > cards.len() { return; }
+                let key = (revision, range.start, range.end);
+                if view.options.trace.is_some() && browser.gallery_trace != Some(key) {
+                    browser.gallery_trace = Some(key);
+                    browser.render_sequence = browser.render_sequence.wrapping_add(1);
+                    let root = if !browser.folders || view.page != Page::Videos {
+                        "off".to_owned()
+                    } else if let Some(folder) = &browser.folder {
+                        browser.data.locations[1].iter()
+                            .position(|path| same_folder(path, folder))
+                            .map_or_else(|| "nested".to_owned(), |index| index.to_string())
+                    } else {
+                        "all".to_owned()
+                    };
+                    let ids = cards.range(range.clone()).map(|card| match card {
+                        LibraryCard::Folder(row) => format!("F{}",row.index),
+                        LibraryCard::Media(row) => format!("M{}",row.index),
+                    }).collect::<Vec<_>>().join(",");
+                    view.options.record(&format!(
+                        "library-render seq={} revision={revision} root={root} cards={ids}",
+                        browser.render_sequence
+                    ));
+                }
+                let visible = cards.range(range).filter_map(|card| match card {
+                    LibraryCard::Media(row) => browser.items(view.page).get(row.index)
+                        .map(|item| (item.path.clone(), item.modified)),
+                    LibraryCard::Folder(_) => None,
+                }).take(durations::MAX_VISIBLE).collect();
+                browser.durations.viewport(visible);
+                view.probe_durations(cx);
+            });
+        });
     }
 
     fn probe_durations(&mut self, cx: &mut Context<Self>) {
-        while !self.closing && self.browser.duration_active < 2 {
-            let Some(path) = self.browser.duration_queue.pop_front() else {
-                break;
-            };
+        if self.closing || self.now_playing || !matches!(self.page, Page::Music | Page::Videos) {
+            self.browser.clear_viewport();
+            return;
+        }
+        if self.browser.pending_viewport.is_some() {
+            return;
+        }
+        while let Some((path, modified)) = self.browser.durations.next(Instant::now()) {
             let runtime = self.options.runtime.clone();
-            let epoch = self.browser.duration_epoch;
-            self.browser.duration_active += 1;
             cx.spawn(async move |view, cx| {
-                let (path, duration) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let duration = library::duration(&runtime, &path);
-                        (path, duration)
-                    })
-                    .await;
+                let (path, duration) = cx.background_executor().spawn(async move {
+                    let duration = library::duration(&runtime, &path);
+                    (path, duration)
+                }).await;
                 let _ = view.update(cx, |view, cx| {
-                    view.browser.duration_active -= 1;
-                    if epoch == view.browser.duration_epoch && duration.is_some() {
-                        view.browser.durations.insert(path, duration);
+                    if view.browser.durations.finish(path, modified, duration, Instant::now())
+                        && !view.closing && !view.now_playing
+                    {
                         cx.notify();
                     }
                     view.probe_durations(cx);
                 });
-            })
-            .detach();
+            }).detach();
+        }
+        let deadline = self.browser.durations.retry_deadline();
+        if deadline != self.browser.duration_retry.as_ref().map(|(at, _)| *at) {
+            self.browser.duration_retry = deadline.map(|at| {
+                let timer = cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(at.saturating_duration_since(Instant::now())).await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.browser.duration_retry = None;
+                        view.probe_durations(cx);
+                    });
+                });
+                (at, timer)
+            });
         }
     }
 
@@ -404,25 +419,28 @@ impl MediaApp {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let items = |source| {
-                        library::list(&profile, source)
-                            .map(|paths| paths.into_iter().map(MediaItem::new).collect::<Vec<_>>())
-                    };
-                    let music = items(Source::Music)?;
-                    let videos = items(Source::Video)?;
-                    let locations = [
-                        library::list(&profile, Source::MusicFolders)?,
-                        library::list(&profile, Source::VideoFolders)?,
-                    ];
-                    let playlists = library::list(&profile, Source::Playlists)?;
-                    let video_folders = index_video_folders(&locations[1], &videos);
-                    Some(BrowserData {
+                    let snapshot = library::snapshot(&profile)?;
+                    let items = |paths: Vec<PathBuf>| paths.into_iter().map(MediaItem::new).collect::<Vec<_>>();
+                    let music = items(snapshot.music);
+                    let videos = items(snapshot.videos);
+                    let locations = snapshot.locations;
+                    let playlists = snapshot.playlists;
+                    let video_folders = folders::index(&locations[1], &videos);
+                    let warning = snapshot.partial.then(|| {
+                        let suffix = if snapshot.truncated {
+                            " The scan reached its limit. Choose fewer or smaller folders."
+                        } else {
+                            " Check folder access or reconnect the drive and refresh."
+                        };
+                        format!("Showing partial library results. Unavailable locations: {}.{suffix}", snapshot.unavailable)
+                    });
+                    Some((BrowserData {
                         music,
                         videos,
                         locations,
                         playlists,
                         video_folders,
-                    })
+                    }, warning))
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -442,6 +460,7 @@ impl MediaApp {
                         Some(
                             crate::Menu::LibraryCard(_)
                                 | crate::Menu::LibraryAddTo
+                                | crate::Menu::LibraryFolders
                                 | crate::Menu::Playlist(_)
                         )
                     )
@@ -450,7 +469,13 @@ impl MediaApp {
                 }
                 let browser = &mut view.browser;
                 browser.ready = true;
-                if let Some(mut data) = loaded {
+                if let Some((mut data, warning)) = loaded {
+                    if let Some(warning) = warning {
+                        view.error = Some(view.reports.ui_error(
+                            "library", "MediaApp::refresh_libraries",
+                            "The library scan returned partial results.", warning.into(),
+                        ));
+                    }
                     MediaItem::sort(&mut data.music, browser.sort);
                     MediaItem::sort(&mut data.videos, browser.sort);
                     if !browser.selected.is_empty() {
@@ -470,6 +495,7 @@ impl MediaApp {
                             .any(|folder| same_folder(&folder.path, path))
                     }) {
                         browser.folder = None;
+                        browser.selected.clear();
                     }
                     if browser
                         .selected_playlist
@@ -479,10 +505,11 @@ impl MediaApp {
                         browser.selected_playlist = None;
                     }
                     browser.playlist_revision = browser.playlist_revision.wrapping_add(1);
+                    browser.locations_revision = browser.locations_revision.wrapping_add(1);
+                    browser.invalidate_gallery();
                     browser.data = data;
-                    browser.duration_epoch = browser.duration_epoch.wrapping_add(1);
-                    browser.durations.clear();
-                    browser.duration_queue.clear();
+                    browser.durations.refresh(browser.data.music.iter().chain(&browser.data.videos)
+                        .map(|item| (item.path.as_path(), item.modified)));
                     view.queue_thumbnails(cx);
                 } else {
                     view.error = Some(view.reports.issue("library", "MediaApp::refresh_libraries", "Could not refresh the library folders."));
@@ -511,6 +538,10 @@ impl MediaApp {
     }
 
     pub(crate) fn sort_library(&mut self, order: Sort) {
+        if self.browser.sort == order {
+            return;
+        }
+        self.browser.invalidate_gallery();
         self.browser.sort = order;
         MediaItem::sort(&mut self.browser.data.music, order);
         MediaItem::sort(&mut self.browser.data.videos, order);
@@ -543,7 +574,7 @@ impl MediaApp {
         let visible = self
             .browser
             .visible_cards(self.page, &self.library_query)
-            .into_iter()
+            .iter()
             .filter_map(|card| self.browser.card_path(self.page, card).map(Path::to_owned))
             .collect::<Vec<_>>();
         if visible
@@ -556,32 +587,62 @@ impl MediaApp {
         }
     }
 
-    pub(crate) fn save_queue_profile(&mut self) {
-        self.route_work.queue_changed();
-        if let Some(profile) = &self.options.profile
-            && !library::save_queue(profile, &self.queue)
-        {
-            self.error = Some(self.reports.issue("library", "MediaApp::save_queue_profile", "Could not save the play queue."));
+    // Explicit edits commit the displayed order, playback cursor and pending
+    // promotions together. A rejected save leaves retrying the same selection
+    // safe even when some paths already occur more than once in this queue.
+    fn commit_queue_edit(&mut self, candidate: PlayQueue) -> QueueEdit {
+        if !self.flush_profile() {
+            return QueueEdit::Rejected;
         }
+        let outcome = if let Some(profile) = &self.options.profile {
+            if !library::save_queue(profile, &candidate) {
+                self.error = Some(self.reports.issue(
+                    "library",
+                    "MediaApp::commit_queue_edit",
+                    "Could not save the play queue. The queue is unchanged. Check profile access and try again.",
+                ));
+                return QueueEdit::Rejected;
+            }
+            QueueEdit::Saved
+        } else {
+            QueueEdit::Local
+        };
+        self.route_work.queue_changed();
+        self.browser.queue_changed();
+        self.queue = candidate;
+        outcome
+    }
+
+    pub(crate) fn clear_queue_profile(&mut self) {
+        let mut candidate = self.queue.clone();
+        candidate.clear();
+        self.commit_queue_edit(candidate);
     }
 
     pub(crate) fn queue_selection(&mut self, next: bool) {
         let items = self.library_selection(true);
-        if items.is_empty() {
-            return;
+        if self.enqueue(items, next).applied() {
+            self.browser.selected.clear();
         }
-        self.enqueue(items, next);
-        self.browser.selected.clear();
     }
 
-    pub(crate) fn enqueue(&mut self, items: Vec<PathBuf>, next: bool) {
+    pub(crate) fn enqueue(&mut self, items: Vec<PathBuf>, next: bool) -> QueueEdit {
         if items.is_empty() {
-            return;
+            return QueueEdit::NoChange;
         }
-        match self.queue.enqueue(items, next) {
-            Ok(()) => self.save_queue_profile(),
-            Err(message) => self.error = Some(self.reports.ui_error("library", "MediaApp::enqueue", "The selected items could not be queued.", message.into())),
+        let mut candidate = self.queue.clone();
+        if let Err(message) = candidate.enqueue(items, next) {
+            let available = MAX_ENTRIES.saturating_sub(self.queue.len());
+            let plural = if available == 1 { "" } else { "s" };
+            self.error = Some(self.reports.ui_error(
+                "library",
+                "MediaApp::enqueue",
+                "The selected items could not be queued.",
+                format!("{message} {available} slot{plural} available. Select fewer items or free space and try again.").into(),
+            ));
+            return QueueEdit::Rejected;
         }
+        self.commit_queue_edit(candidate)
     }
 
     pub(crate) fn request_playlist(
@@ -682,10 +743,9 @@ impl MediaApp {
                     match action {
                         PlaylistAction::Play => view.open(items, cx),
                         PlaylistAction::Enqueue => {
-                            let length = view.queue.len() + items.len();
-                            view.enqueue(items, false);
+                            let outcome = view.enqueue(items, false);
                             if let Some(selected) = &mut view.browser.selected_playlist {
-                                selected.queued = view.queue.len() == length;
+                                selected.queued = outcome.applied();
                             }
                         }
                         _ => {}
@@ -720,6 +780,9 @@ impl MediaApp {
     }
 
     pub(crate) fn toggle_history(&mut self) {
+        if !self.flush_profile() {
+            return;
+        }
         let enabled = !self.browser.remember;
         if let Some(profile) = &self.options.profile
             && library::remember_recent(profile, Some(enabled)).is_none()

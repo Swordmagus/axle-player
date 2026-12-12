@@ -48,6 +48,16 @@ impl CaptionPicture {
     }
 }
 
-pub fn thumbnail(path: &Path) -> Option<Arc<RenderImage>> {
-    render_image(Player::thumbnail(path)?)
+pub fn thumbnail(path: &Path) -> Option<(Arc<RenderImage>, usize)> {
+    let mut region = Player::thumbnail(path)?;
+    // Some shell handlers return a larger cached image than requested.
+    if region.width > 224 || region.height > 224 {
+        let pixels = image::RgbaImage::from_raw(region.width, region.height, region.bgra)?;
+        let scale = 224.0 / region.width.max(region.height) as f64;
+        region.width = ((region.width as f64 * scale).round() as u32).max(1);
+        region.height = ((region.height as f64 * scale).round() as u32).max(1);
+        region.bgra = image::imageops::thumbnail(&pixels, region.width, region.height).into_raw();
+    }
+    let bytes = region.bgra.len();
+    render_image(region).map(|image| (image, bytes))
 }

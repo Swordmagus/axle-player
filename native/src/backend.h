@@ -26,6 +26,20 @@ enum class NavigationKind { videoTrack, title, chapter, discMenu };
 enum class DiscAction { activate, up, down, left, right, open };
 enum class SubmissionResult { submitted, rejected, unknown };
 using NavigationSubmission = SubmissionResult;
+// Admission is separate from worker completion. The classic host can ignore
+// these results; new callers must only arm acknowledgements after acceptance.
+enum class Admission { rejected, queued, deferred, applied, submitted, busy, unsupported };
+struct CommandAdmission {
+    Admission status = Admission::rejected;
+    std::uint64_t generation = 0, token = 0;
+    constexpr operator bool() const noexcept {
+        return status == Admission::queued || status == Admission::deferred ||
+               status == Admission::applied || status == Admission::submitted;
+    }
+};
+inline bool validPlaybackRate(double value) noexcept {
+    return std::isfinite(value) && value >= 0.25 && value <= 4.;
+}
 struct EqualizerSettings {
     bool enabled{};
     int preampDb{};
@@ -97,6 +111,7 @@ public:
     virtual void settings(HWND owner) = 0;
     // An asynchronous backend keeps ownership until it can shut down safely.
     virtual BackendRetirement requestCooperativeRetirement() noexcept { return BackendRetirement::useShutdown; }
+    virtual std::wstring lastCompletedOperation() const { return {}; }
     virtual void shutdown() = 0;
     virtual bool copyData(HWND, const COPYDATASTRUCT&) { return false; }
     virtual bool addSubtitle(const std::wstring&) { return false; }
@@ -125,6 +140,40 @@ public:
     virtual bool submitPaused(bool paused) {
         if (paused) pause(); else play();
         return true;
+    }
+    // Legacy adapters with no result channel report only that the method was
+    // invoked. Bounded adapters override these and propagate actual admission.
+    virtual CommandAdmission submitTransport(bool paused) {
+        return {submitPaused(paused) ? Admission::submitted : Admission::rejected};
+    }
+    virtual CommandAdmission submitScrub(double seconds, bool final) {
+        if (!std::isfinite(seconds)) return {};
+        return {scrub(seconds, final) ? Admission::submitted : Admission::rejected};
+    }
+    virtual CommandAdmission submitStop() { stop(); return {Admission::submitted}; }
+    virtual CommandAdmission submitSeek(double seconds) {
+        if (!std::isfinite(seconds)) return {};
+        seek(seconds);
+        return {Admission::submitted};
+    }
+    virtual CommandAdmission submitVolume(int value) { volume(value); return {Admission::submitted}; }
+    virtual CommandAdmission submitMute(bool value) { mute(value); return {Admission::submitted}; }
+    virtual CommandAdmission submitRate(double value) {
+        if (!validPlaybackRate(value)) return {};
+        rate(value);
+        return {Admission::submitted};
+    }
+    virtual CommandAdmission submitAudioTrack(int id) { audioTrack(id); return {Admission::submitted}; }
+    virtual CommandAdmission submitSubtitleTrack(int id) { subtitleTrack(id); return {Admission::submitted}; }
+    virtual CommandAdmission submitNextFrame() {
+        if (!capabilities().frameStep) return {Admission::unsupported};
+        nextFrame();
+        return {Admission::submitted};
+    }
+    virtual CommandAdmission submitChapter(int direction) {
+        if (!capabilities().chapters) return {Admission::unsupported};
+        chapter(direction);
+        return {Admission::submitted};
     }
 };
 std::unique_ptr<Backend> makeVlc(const std::filesystem::path& runtime);

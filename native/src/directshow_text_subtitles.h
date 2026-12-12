@@ -37,6 +37,7 @@ inline bool accepts(const AM_MEDIA_TYPE& type) {
 struct Cue {
     double begin{}, end{};
     std::wstring text;
+    std::uint64_t serial{};
 };
 
 inline std::wstring decode(std::string_view bytes) {
@@ -191,6 +192,9 @@ class Timeline {
     std::wstring externalLabel_;
     int selected_{-1};
     double segmentStart_{}, delay_{};
+    // Zero denotes no visible text. A newly opened timeline never inherits an
+    // earlier cue's identity, even when positions and track IDs are identical.
+    inline static std::atomic<std::uint64_t> nextSerial_{1};
 
     static std::size_t bytes(const std::shared_ptr<bitmap_subtitles::Picture>& picture) {
         std::size_t size = 0;
@@ -220,7 +224,8 @@ class Timeline {
     void receive(double begin, double end, std::wstring text) {
         std::lock_guard lock(mutex_);
         if (streaming_.size() >= 4096) streaming_.erase(streaming_.begin(), streaming_.begin() + 1024);
-        streaming_.push_back({begin + segmentStart_, std::max(end, begin + 0.02) + segmentStart_, std::move(text)});
+        streaming_.push_back({begin + segmentStart_, std::max(end, begin + 0.02) + segmentStart_,
+                              std::move(text), nextSerial_.fetch_add(1, std::memory_order_relaxed)});
     }
     void receive(bitmap_subtitles::Display bitmap) {
         static std::atomic<std::uint64_t> nextSerial{1};
@@ -249,6 +254,8 @@ class Timeline {
     bool external(const std::filesystem::path& path) {
         auto cues = readFile(path);
         if (cues.empty()) return false;
+        auto first = nextSerial_.fetch_add(cues.size(), std::memory_order_relaxed);
+        for (auto& cue : cues) cue.serial = first++;
         std::lock_guard lock(mutex_);
         external_ = std::move(cues);
         externalLabel_ = path.filename().wstring();
@@ -267,9 +274,9 @@ class Timeline {
         std::lock_guard lock(mutex_);
         delay_ = seconds;
     }
-    std::wstring at(double position) const {
-        std::lock_guard lock(mutex_);
-        if (selected_ == -1) return {};
+  private:
+    const Cue* visibleCue(double position) const {
+        if (selected_ == -1) return nullptr;
         const auto& cues = selected_ == externalId ? external_ : streaming_;
         position -= delay_;
         const auto start = selected_ == externalId
@@ -277,8 +284,23 @@ class Timeline {
                   [](double time, const Cue& cue) { return time < cue.begin; }))
             : cues.rbegin();
         for (auto it = start; it != cues.rend(); ++it)
-            if (it->begin <= position && position < it->end) return it->text;
-        return {};
+            if (it->begin <= position && position < it->end) return &*it;
+        return nullptr;
+    }
+  public:
+    std::wstring at(double position) const {
+        std::lock_guard lock(mutex_);
+        const auto cue = visibleCue(position);
+        return cue ? cue->text : std::wstring{};
+    }
+    std::optional<std::wstring> update(double position, std::uint64_t& serial) const {
+        std::lock_guard lock(mutex_);
+        const auto cue = visibleCue(position);
+        const auto revision = cue ? cue->serial : 0;
+        if (serial == revision) return std::nullopt;
+        auto text = cue ? cue->text : std::wstring{};
+        serial = revision;
+        return text;
     }
 };
 

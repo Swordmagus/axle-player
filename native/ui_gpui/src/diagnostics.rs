@@ -1042,7 +1042,11 @@ mod tests {
     }
     fn child(root: &Path, panic: bool) -> std::process::Child {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact","tests::owned_test_child","--ignored"]).env("PLAYER_JOURNAL_TEST_CHILD_PROFILE",root)
+        // libtest omits the crate name. The remaining module path differs
+        // between a standalone diagnostics run and the full GPUI binary.
+        let (_, module) = module_path!().split_once("::").expect("test module path");
+        cmd.arg("--exact").arg(format!("{module}::owned_test_child")).arg("--ignored")
+            .env("PLAYER_JOURNAL_TEST_CHILD_PROFILE",root)
             .stdout(Stdio::null()).stderr(Stdio::null());
         if panic { cmd.env("PLAYER_JOURNAL_TEST_PANIC","1"); }
         cmd.spawn().unwrap()

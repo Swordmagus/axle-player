@@ -1,0 +1,330 @@
+//! A row is an index in a particular source revision, never its visual rank.
+//! This distinguishes duplicate queue paths and lets a delayed command fail
+//! closed when the underlying vector has been replaced or reordered.
+use std::{
+    cell::RefCell,
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+};
+
+use super::{Browser, LibraryCard, Page, Sort};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LocationRow {
+    audio: bool,
+    index: usize,
+    revision: u64,
+}
+
+impl LocationRow {
+    pub fn element_id(self) -> u64 {
+        (self.revision << 32) | ((self.index as u64) << 1) | u64::from(self.audio)
+    }
+}
+
+impl Browser {
+    pub fn location_row(&self, audio: bool, index: usize) -> LocationRow {
+        LocationRow { audio, index, revision: self.locations_revision }
+    }
+
+    pub fn location_path(&self, audio: bool, row: LocationRow) -> Option<&PathBuf> {
+        if audio != row.audio || row.revision != self.locations_revision {
+            return None;
+        }
+        self.data.locations[usize::from(!audio)].get(row.index)
+    }
+
+    pub fn show_folder(&mut self, row: Option<LocationRow>) {
+        // A stale row is different from a deliberate "All folders" action.
+        self.folder = match row {
+            None => None,
+            Some(row) => {
+                let Some(path) = self.location_path(false, row)
+                    .and_then(|path| std::path::absolute(path).ok())
+                else { return };
+                let Some(folder) = self.data.video_folders.iter()
+                    .find(|folder| super::same_folder(&folder.path, &path))
+                else { return };
+                Some(folder.path.clone())
+            }
+        };
+        self.selected.clear();
+        self.invalidate_gallery();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueueRow {
+    pub(crate) slot: usize,
+    revision: u64,
+}
+
+impl QueueRow {
+    pub fn element_id(self) -> u64 {
+        (self.revision << 32) | self.slot as u64
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueProjection {
+    revision: u64,
+    count: usize,
+    slots: Option<Rc<[usize]>>,
+}
+
+impl QueueProjection {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn row(&self, visible: usize) -> QueueRow {
+        QueueRow {
+            revision: self.revision,
+            slot: self.slots.as_ref().map_or(visible, |slots| slots[visible]),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct QueueCache {
+    revision: u64,
+    // The common empty search takes a direct range and needs no title index.
+    titles: RefCell<Vec<String>>,
+    filtered: RefCell<Option<(String, QueueProjection)>>,
+}
+
+impl Browser {
+    pub fn queue_revision(&self) -> u64 {
+        self.queue_cache.revision
+    }
+
+    pub fn queue_changed(&mut self) {
+        let cache = &mut self.queue_cache;
+        cache.revision = cache.revision.wrapping_add(1);
+        cache.titles.get_mut().clear();
+        *cache.filtered.get_mut() = None;
+    }
+
+    pub fn queue_slot(&self, row: QueueRow) -> Option<usize> {
+        (row.revision == self.queue_cache.revision).then_some(row.slot)
+    }
+
+    pub fn queue_projection(&self, entries: &[PathBuf], query: &str) -> QueueProjection {
+        let cache = &self.queue_cache;
+        let revision = cache.revision;
+        if query.is_empty() {
+            return QueueProjection { revision, count: entries.len(), slots: None };
+        }
+        let mut filtered = cache.filtered.borrow_mut();
+        if let Some((term, projection)) = filtered.as_ref()
+            && term == query
+        {
+            return projection.clone();
+        }
+        let mut titles = cache.titles.borrow_mut();
+        if titles.is_empty() {
+            titles.extend(entries.iter().map(|path| crate::media_title(path).to_lowercase()));
+        }
+        let slots: Rc<[usize]> = titles.iter().enumerate()
+            .filter_map(|(slot, title)| title.contains(query).then_some(slot))
+            .collect();
+        let projection = QueueProjection { revision, count: slots.len(), slots: Some(slots) };
+        *filtered = Some((query.into(), projection.clone()));
+        projection
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CardRow {
+    pub(crate) index: usize,
+    revision: u64,
+}
+
+impl LibraryCard {
+    pub fn element_id(self) -> u64 {
+        let (Self::Media(row) | Self::Folder(row)) = self;
+        (row.revision << 32) | ((row.index as u64) << 1) | u64::from(matches!(self, Self::Folder(_)))
+    }
+}
+
+#[derive(Clone)]
+pub struct Cards {
+    pub revision: u64,
+    count: usize,
+    rows: Option<Rc<[LibraryCard]>>,
+}
+
+impl Cards {
+    pub fn len(&self) -> usize { self.count }
+
+    pub fn range(&self, range: Range<usize>) -> impl Iterator<Item = LibraryCard> + '_ {
+        range.map(|index| match &self.rows {
+            Some(rows) => rows[index],
+            None => LibraryCard::Media(CardRow { index, revision: self.revision }),
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = LibraryCard> + '_ {
+        self.range(0..self.len())
+    }
+}
+
+struct Gallery {
+    page: Page,
+    sort: Sort,
+    folders: bool,
+    folder: Option<PathBuf>,
+    query: String,
+    cards: Cards,
+}
+
+impl Gallery {
+    fn matches(&self, browser: &Browser, page: Page) -> bool {
+        self.page == page && self.sort == browser.sort
+            && self.folders == browser.folders && self.folder == browser.folder
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GalleryCache {
+    revision: u64,
+    gallery: Option<Gallery>,
+}
+
+impl Browser {
+    pub fn invalidate_gallery(&mut self) {
+        self.gallery_cache.get_mut().gallery = None;
+        self.clear_viewport();
+    }
+
+    pub(super) fn valid_card(&self, page: Page, card: LibraryCard) -> bool {
+        let (LibraryCard::Media(row) | LibraryCard::Folder(row)) = card;
+        self.gallery_cache.borrow().gallery.as_ref().is_some_and(|gallery| {
+            row.revision == gallery.cards.revision && gallery.matches(self, page)
+        })
+    }
+
+    pub fn visible_cards(&self, page: Page, query: &str) -> Cards {
+        let mut cache = self.gallery_cache.borrow_mut();
+        if let Some(gallery) = cache.gallery.as_ref()
+            && gallery.matches(self, page) && gallery.query == query
+        {
+            return gallery.cards.clone();
+        }
+        cache.revision = cache.revision.wrapping_add(1);
+        let revision = cache.revision;
+        let items = self.items(page);
+        let folder_view = page == Page::Videos && self.folders;
+        let cards = if query.is_empty() && !folder_view {
+            Cards { revision, count: items.len(), rows: None }
+        } else {
+            let folders = if folder_view { self.visible_folders(query) } else { Vec::new() };
+            let rows: Rc<[LibraryCard]> = folders.into_iter()
+                .map(|index| LibraryCard::Folder(CardRow { index, revision }))
+                .chain(items.iter().enumerate().filter_map(|(index, item)| {
+                    self.visible(page, item, query)
+                        .then_some(LibraryCard::Media(CardRow { index, revision }))
+                }))
+                .collect();
+            Cards { revision, count: rows.len(), rows: Some(rows) }
+        };
+        cache.gallery = Some(Gallery {
+            page, sort: self.sort, folders: self.folders,
+            folder: self.folder.clone(), query: query.into(), cards: cards.clone(),
+        });
+        cards
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::MediaItem;
+
+    #[test]
+    fn old_folder_targets_neither_remove_nor_browse_a_replacement() {
+        let mut browser = Browser::default();
+        let a = std::path::absolute("A").unwrap();
+        let b = std::path::absolute("B").unwrap();
+        browser.data.locations = [vec![b.clone()], vec![a.clone(), b.clone()]];
+        browser.data.video_folders = super::super::folders::index(&browser.data.locations[1], &[]);
+        let row = browser.location_row(false, 0);
+        assert_eq!(browser.location_path(false, row), Some(&a));
+        assert_eq!(browser.location_path(true, row), None);
+        browser.show_folder(Some(row));
+        assert_eq!(browser.folder, Some(a.clone()));
+        browser.selected.insert(a.clone());
+        browser.data.locations[1].reverse();
+        browser.locations_revision += 1;
+        assert_eq!(browser.location_path(false, row), None);
+        browser.show_folder(Some(row));
+        assert_eq!(browser.folder, Some(a.clone()));
+        assert!(browser.selected.contains(&a));
+        browser.show_folder(Some(browser.location_row(false, 0)));
+        assert_eq!(browser.folder, Some(b));
+        assert!(browser.selected.is_empty());
+        browser.show_folder(None);
+        assert!(browser.folder.is_none());
+    }
+
+    #[test]
+    fn duplicate_slots_survive_filtering_and_expire_on_promotion() {
+        let mut browser = Browser::default();
+        let entries = vec!["A.mp4".into(), "B.mp4".into(), "A.mp4".into()];
+        let rows = browser.queue_projection(&entries, "a");
+        let duplicate = rows.row(1);
+        assert_eq!(browser.queue_slot(duplicate), Some(2));
+        assert_eq!(browser.queue_slot(rows.row(0)), Some(0));
+        browser.queue_changed();
+        assert_eq!(browser.queue_slot(duplicate), None);
+        let reordered = vec!["A.mp4".into(), "A.mp4".into(), "B.mp4".into()];
+        assert_eq!(browser.queue_projection(&reordered, "a").row(1).slot, 1);
+    }
+
+    #[test]
+    fn ten_thousand_rows_cache_only_when_filtered() {
+        let browser = Browser::default();
+        let entries = (0..10_000).map(|i| PathBuf::from(format!("Title {i}.mp4"))).collect::<Vec<_>>();
+        assert_eq!(browser.queue_projection(&entries, "").len(), 10_000);
+        assert!(browser.queue_cache.titles.borrow().is_empty());
+        let rows = browser.queue_projection(&entries, "title 9");
+        assert_eq!(rows.len(), 1_111);
+        for _ in 0..120 {
+            let tick = browser.queue_projection(&entries, "title 9");
+            assert!(Rc::ptr_eq(rows.slots.as_ref().unwrap(), tick.slots.as_ref().unwrap()));
+        }
+        let titles = browser.queue_cache.titles.borrow().as_ptr();
+        assert_eq!(browser.queue_projection(&entries, "title 99").len(), 111);
+        assert_eq!(browser.queue_cache.titles.borrow().as_ptr(), titles);
+    }
+
+    #[test]
+    fn sorted_refreshed_or_filtered_rows_never_resolve_to_another_item() {
+        let mut browser = Browser::default();
+        browser.data.videos = ["Alpha.mp4","Zulu.mp4"].into_iter()
+            .map(|name| MediaItem::new(name.into())).collect();
+        let page = Page::Videos;
+        let rows = browser.visible_cards(page, "");
+        let alpha = rows.iter().next().unwrap();
+        assert_eq!(browser.visible_cards(page, "").revision, rows.revision);
+        assert!(browser.card_path(page, alpha).is_some());
+        assert!(browser.card_path(Page::Music, alpha).is_none());
+        browser.sort = Sort::Descending;
+        MediaItem::sort(&mut browser.data.videos, browser.sort);
+        assert!(browser.card_path(page, alpha).is_none());
+        let zulu = browser.visible_cards(page, "").iter().next().unwrap();
+        assert!(!browser.card_has_media(page, alpha));
+        browser.invalidate_gallery();
+        assert!(browser.card_media(page, zulu).is_empty());
+        let zulu = browser.visible_cards(page, "zul").iter().next().unwrap();
+        let filtered = browser.visible_cards(page, "alp");
+        assert_eq!(filtered.len(), 1);
+        assert!(browser.card_path(page, zulu).is_none());
+    }
+}
+

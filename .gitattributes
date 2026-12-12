@@ -3,10 +3,24 @@ native/src/* text eol=crlf
 native/src/disc_folder.h text eol=lf
 native/src/directshow_*_subtitles.h text eol=lf
 # Mixed line endings in the released header.
-native/src/directshow_backend.h -text
+native/src/directshow_backend.h -text whitespace=cr-at-eol
 native/ui_winui/* text eol=crlf
 native/ui_gpui/** text eol=lf
 # An empty context line in a unified diff is one space.
 native/ui_gpui/gpui_windows/player.patch whitespace=-blank-at-eol
 native/playback_client/** text eol=lf
 native/ui_iced/** text eol=lf
+
+## Preserve build and test inputs across Git line ending settings.
+native/src/backend_runtime.h text eol=lf
+native/src/library.h text eol=lf
+native/src/media_probe.cpp text eol=lf
+native/src/media_probe.h text eol=lf
+native/ui_gpui/src/browser.rs text eol=crlf
+native/ui_gpui/src/library_ui.rs text eol=crlf
+native/ui_gpui/src/search.rs text eol=crlf
+native/tests/backend_runtime_tests.cpp text eol=lf
+native/tests/controller_admission_tests.cpp text eol=lf
+native/tests/directshow_admission_tests.cpp text eol=lf
+native/tests/directshow_retirement_boundary_tests.cpp text eol=lf
+native/tests/library_tests.cpp text eol=lf

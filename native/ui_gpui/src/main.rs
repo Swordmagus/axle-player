@@ -3,15 +3,19 @@
 mod appearance;
 mod browser;
 mod bug_report;
+mod commands;
 mod controls;
 mod diagnostics;
 mod dialogs;
+mod import;
 mod library_ui;
 mod menu_bar;
 mod navigation;
 mod playback;
+mod profile;
 mod search;
 mod source_route;
+mod thumbnail_cache;
 mod timeline_scrub;
 mod transport_flyout;
 
@@ -55,6 +59,8 @@ const TITLE_HEIGHT: f32 = 32.0;
 #[derive(Clone)]
 struct Options {
     assets: PathBuf,
+    app_icon: bool,
+    home_gradient: bool,
     runtime: PathBuf,
     worker: PathBuf,
     files: Vec<PathBuf>,
@@ -80,6 +86,8 @@ impl Options {
             .context("Could not find the runtime directory")?;
         let mut options = Self {
             assets: bin.join("reference-assets"),
+            app_icon: false,
+            home_gradient: false,
             runtime: runtime.to_path_buf(),
             worker: bin.join("MediaPlayer.VlcWorker.exe"),
             files: Vec::new(),
@@ -100,13 +108,14 @@ impl Options {
                 args.next()
                     .with_context(|| format!("Missing value for {}", arg.to_string_lossy()))
             };
+            if options.files.len() > 10_000 { bail!("Open up to 10,000 items at a time."); }
             match arg.to_str() {
                 Some("--open" | "--dvd") => {
                     options.files.push(value()?.into());
                     options.disc |= arg == "--dvd";
                 }
                 Some("--") => {
-                    options.files.extend(args.map(PathBuf::from));
+                    options.files.extend(args.take(10_001-options.files.len()).map(PathBuf::from));
                     break;
                 }
                 Some("--runtime-root") => options.runtime = value()?.into(),
@@ -131,14 +140,19 @@ impl Options {
                 _ => options.files.push(arg.into()),
             }
         }
+        ensure!(options.files.len() <= 10_000, "Open up to 10,000 items at a time.");
+        ensure!(options.profile.as_ref().is_none_or(|p| p.is_absolute()), "The profile directory must be absolute.");
         ensure!(
             !options.disc || options.files.len() == 1,
             "Open a DVD folder on its own"
         );
-        ensure!(
-            options.assets.join("MediaPlayerAppList.png").is_file(),
-            "The original app icon is missing"
-        );
+        let valid_image = |name: &str| {
+            let file = options.assets.join(name);
+            fs::metadata(&file).is_ok_and(|m| m.len() <= 8 << 20)
+                && image::open(file).is_ok()
+        };
+        options.app_icon = valid_image("MediaPlayerAppList.png");
+        options.home_gradient = valid_image("HomeGradient.png");
         ensure!(
             chrome_smoke == options.smoke_report.is_some(),
             "Supply --ui-chrome-smoke together with --smoke-report"
@@ -176,29 +190,54 @@ impl Options {
     }
 }
 
+// Resolve the diagnostic destination even when a later argument is rejected.
+// Stop at -- so file names can never redirect the startup journal.
+fn startup_profile() -> Option<PathBuf> {
+    let mut explicit = None;
+    let mut trace = false;
+    let mut args = env::args_os().skip(1);
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--") => break,
+            Some("--profile-root") => {
+                let path = PathBuf::from(args.next()?);
+                if !path.is_absolute() || SourceKind::of(&path, false) != SourceKind::Local { return None; }
+                explicit = Some(path);
+            }
+            Some("--trace") => { trace = true; args.next(); }
+            Some("--open" | "--dvd" | "--runtime-root" | "--reference-assets" | "--worker"
+                | "--test-window-title" | "--smoke-report" | "--backend") => { args.next(); }
+            _ => {}
+        }
+    }
+    explicit.or_else(|| if trace { None } else {
+        env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("MediaPlayer.GPUI"))
+    })
+}
+
 fn run() -> Result<()> {
     let options = Arc::new(Options::read().inspect_err(|_| {
-        let profile = env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("MediaPlayer.GPUI"));
+        let profile = startup_profile();
         let journal = diagnostics::Journal::start(profile.as_deref(), option_env!("MEDIA_PLAYER_SOURCE_ID"));
         journal.report(diagnostics::Severity::Error, "startup", "options_rejected", "run",
             "The player could not validate its launch arguments or required assets.", None, None);
     })?);
     let journal = Rc::new(diagnostics::Journal::start(options.profile.as_deref(), option_env!("MEDIA_PLAYER_SOURCE_ID")));
     journal.install_panic_hook();
-    let font = fs::read(options.assets.join("MediaPlayerIcons.ttf"))
-        .inspect_err(|error| {
-            journal.report(diagnostics::Severity::Error, "startup", "icon_font", "run",
-                "The player could not read its icon font.", Some("OS error"), error.raw_os_error().map(i64::from));
-        })
-        .context("Could not read the original Media Player icon font")?;
+    let font = fs::read(options.assets.join("MediaPlayerIcons.ttf")).ok();
     let platform = Rc::new(WindowsPlatform::new(false).inspect_err(|_| {
         journal.report(diagnostics::Severity::Error, "startup", "windows_platform", "run",
             "The Windows UI platform failed to initialize.", None, None);
     })?);
+    let failed = Rc::new(std::cell::Cell::new(false));
+    let failed_in_app = failed.clone();
     Application::with_platform(platform).run(move |cx| {
         cx.set_reduce_motion(Appearance::reduce_motion());
         let launch = (|| -> Result<()> {
-            cx.text_system().add_fonts(vec![Cow::Owned(font)])?;
+            if font.is_none_or(|font| cx.text_system().add_fonts(vec![Cow::Owned(font)]).is_err()) {
+                controls::use_system_icons();
+                options.record("assets system-icons");
+            }
             let bounds = Bounds::centered(None, size(px(1384.0), px(892.0)), cx);
             cx.open_window(
                 WindowOptions {
@@ -224,26 +263,21 @@ fn run() -> Result<()> {
             cx.activate(true);
             Ok(())
         })();
-        if let Err(error) = launch {
+        if launch.is_err() {
             journal.report(diagnostics::Severity::Error, "startup", "window_creation", "run",
                 "The player could not create its main window.", None, None);
-            options.record(&format!("startup-error {error:#}"));
-            let _ = write_startup_error(&error);
+            options.record("startup-error window_creation");
+            failed_in_app.set(true);
             cx.quit();
         }
     });
-    Ok(())
-}
-
-fn write_startup_error(error: &anyhow::Error) -> Result<()> {
-    let exe = env::current_exe()?;
-    fs::write(exe.with_extension("error.log"), format!("{error:#}\n"))?;
+    ensure!(!failed.get(), "Window creation failed");
     Ok(())
 }
 
 fn main() {
-    if let Err(error) = run() {
-        let _ = write_startup_error(&error);
+    if run().is_err() {
+        eprintln!("The player could not start. Check the launch options, runtime and profile diagnostics.");
         std::process::exit(1);
     }
 }
@@ -325,6 +359,14 @@ impl Menu {
 }
 
 #[derive(Clone, Copy)]
+struct OpenPane {
+    menu: Menu,
+    selected: Option<usize>,
+    generation: u64,
+    opened_at: Instant,
+}
+
+#[derive(Clone, Copy)]
 struct MenuParent {
     menu: Menu,
     row: usize,
@@ -354,9 +396,7 @@ enum EntryKind {
 struct Entry {
     kind: EntryKind,
     generation: u64,
-    text: String,
-    caret: usize,
-    selected: bool,
+    edit: search::SearchEdit,
     error: bool,
 }
 
@@ -416,7 +456,6 @@ enum Command {
     ToggleMenuBar,
     Submenu(Menu),
     MenuItem(Menu, usize, u64),
-    MenuHeading,
     SelectTrack(u64, Action, i32),
     CaptionStyle(CaptionStyle),
     BackMenu,
@@ -466,11 +505,11 @@ enum Command {
     RefreshLibraries,
     RememberRecent,
     LibraryFolder(bool),
-    RemoveLibraryFolder(bool, usize),
+    RemoveLibraryFolder(bool, browser::LocationRow),
     LibrarySort(Sort),
     VideoFolders(bool),
-    ShowFolder(Option<usize>),
-    BrowseVideoFolder(usize),
+    ShowFolder(Option<browser::LocationRow>),
+    BrowseVideoFolder(LibraryCard),
     UpVideoFolder,
     ToggleSelected(LibraryCard),
     SelectAllVisible,
@@ -480,7 +519,7 @@ enum Command {
     QueueSelection(bool),
     AddSelectionToPlaylist(PlaylistRow),
     ClearQueue,
-    PlayQueueItem(usize),
+    PlayQueueItem(browser::QueueRow),
     CreatePlaylist(bool),
     Playlist(PlaylistRow, PlaylistAction),
     PlayLibraryCard(LibraryCard),
@@ -549,6 +588,9 @@ struct MediaApp {
     engine: Engine,
     pinned_engine: Option<Engine>,
     opening_route: Option<(u64, Route)>,
+    pending_open: Option<profile::Opening>,
+    profile_writer: profile::Writer,
+    subtitle_cursor: u64,
     route_work: RouteWork,
     mpc_runtime_ready: bool,
     current: Option<PathBuf>,
@@ -561,6 +603,7 @@ struct MediaApp {
     navigation_motion: Option<navigation::Motion>,
     thumbnails: HashMap<PathBuf, Option<Arc<RenderImage>>>,
     thumbnail_requests: ThumbnailRequests,
+    thumbnail_policy: thumbnail_cache::Policy,
     queue: PlayQueue,
     end_of_item: EndOfItem,
     focus: FocusHandle,
@@ -580,6 +623,8 @@ struct MediaApp {
     menu_anchors: Rc<RefCell<HashMap<Menu, (gpui::Size<Pixels>, Bounds<Pixels>)>>>,
     menu_scrolls: RefCell<HashMap<Menu, ScrollHandle>>,
     open_request: u64,
+    import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    poll_counts: (Instant, u32, u32),
     picker_open: bool,
     menu_tracks: Vec<(bool, Track)>,
     pending_tracks: [Option<transport_flyout::TrackChange>; 2],
@@ -648,6 +693,7 @@ impl MediaApp {
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.chrome_activity = true;
+                view.refresh_appearance(window, cx);
                 view.options.record("owner-active 1");
             } else {
                 // The release can go to the new foreground window.
@@ -664,12 +710,7 @@ impl MediaApp {
         })
         .detach();
         cx.observe_window_appearance(window, |view, window, cx| {
-            let previous = view.appearance;
-            view.appearance.update_system(window.appearance());
-            if previous != view.appearance {
-                // Owned menu panes render this same palette in separate windows.
-                cx.refresh_windows();
-            }
+            view.refresh_appearance(window, cx);
         })
         .detach();
         let entity = cx.weak_entity();
@@ -707,11 +748,13 @@ impl MediaApp {
         let appearance = Appearance::read(options.profile.as_deref(), window.appearance());
         let mut browser = Browser::default();
         browser.ready = options.profile.is_none();
-        browser.remember = options
+        let history = options
             .profile
             .as_deref()
-            .and_then(|root| library::remember_recent(root, None))
-            .unwrap_or(true);
+            .and_then(|root| library::remember_recent(root, None));
+        browser.remember = history.unwrap_or(options.profile.is_none());
+        let error = error.or_else(|| (history.is_none() && options.profile.is_some()).then(||
+            SharedString::from("Could not read the full profile. Saved history and queue are protected.")));
         let queue = options
             .profile
             .as_deref()
@@ -725,6 +768,9 @@ impl MediaApp {
             engine: options.engine,
             pinned_engine: options.pinned_engine,
             opening_route: None,
+            pending_open: None,
+            profile_writer: profile::Writer::default(),
+            subtitle_cursor: 0,
             route_work: RouteWork::default(),
             mpc_runtime_ready: false,
             report_folder_focus: cx.focus_handle(),
@@ -744,6 +790,7 @@ impl MediaApp {
             navigation_motion: None,
             thumbnails: HashMap::new(),
             thumbnail_requests: ThumbnailRequests::default(),
+            thumbnail_policy: thumbnail_cache::Policy::default(),
             queue: PlayQueue::new(queue),
             end_of_item: EndOfItem::default(),
             focus,
@@ -763,6 +810,8 @@ impl MediaApp {
             menu_anchors: Rc::default(),
             menu_scrolls: RefCell::default(),
             open_request: 0,
+            import_cancel: None,
+            poll_counts: (Instant::now(), 0, 0),
             picker_open: false,
             menu_tracks: Vec::new(),
             pending_tracks: [None; 2],
@@ -814,15 +863,26 @@ impl MediaApp {
             if view.options.disc {
                 view.open_source(paths[0].clone(), true, cx);
             } else {
-                view.open(paths, cx);
+                view.import_files(paths, false, cx);
             }
         }
         view
     }
 
+    fn refresh_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let previous = self.appearance;
+        self.appearance.update_system(window.appearance());
+        let reduced = Appearance::reduce_motion();
+        let changed = cx.reduce_motion() != reduced;
+        if changed { cx.set_reduce_motion(reduced); }
+        if changed || previous != self.appearance { cx.refresh_windows(); }
+    }
+
     fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_import();
         self.route_work.cancel();
         self.opening_route = None;
+        self.pending_open = None;
         self.transport_windows.close(cx);
         let Some(player) = &self.player else {
             return true;
@@ -843,6 +903,11 @@ impl MediaApp {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
         self.check_reports(window, cx);
+        let pending = self.profile_pending();
+        if pending != 0 {
+            self.drain_profile(false);
+            if self.profile_pending() != pending { cx.notify(); }
+        }
         if self.scrub.as_ref().is_some_and(|scrub| scrub.held) && !controls::owns_mouse_capture(self.hwnd) {
             self.cancel_scrub(cx);
         }
@@ -859,6 +924,17 @@ impl MediaApp {
             return Duration::from_millis(250);
         };
         if let Some(state) = player.poll() {
+            if self.options.trace.is_some() {
+                self.poll_counts.1 += 1;
+                self.poll_counts.2 += u32::from(self.state != state);
+                if self.poll_counts.0.elapsed() >= Duration::from_secs(10) {
+                    self.options.record(&format!("poll count={} changed={} playing={} active={}",
+                        self.poll_counts.1, self.poll_counts.2, state.playing(), window.is_window_active()));
+                    self.poll_counts = (Instant::now(), 0, 0);
+                }
+            }
+            let opening_failure = state.failed() && self.opening_route
+                .is_some_and(|(generation,_)| generation == state.generation);
             if self.observe_opening_route(&state, cx) {
                 return Duration::from_millis(16);
             }
@@ -875,6 +951,9 @@ impl MediaApp {
                 return Duration::from_millis(250);
             }
             if self.state != state {
+                if state.retired() && !self.state.retired() && !self.closing {
+                    self.options.record("playback graph retired");
+                }
                 let show_progress = !self.now_playing
                     || self.chrome.opacity > 0.0
                     || self.state.playing() != state.playing()
@@ -894,7 +973,10 @@ impl MediaApp {
                         state.extent
                     ));
                 }
-                if self.opening_route.is_none() && let Some(error) = state.error() {
+                // Terminal opening failures already have one routing diagnostic.
+                if !opening_failure && self.opening_route.is_none()
+                    && let Some(error) = state.error()
+                    && (self.state.generation != state.generation || self.state.error().as_ref() != Some(&error)) {
                     self.error = Some(self.reports.ui_error("playback", "MediaApp::tick", "The active engine reported a playback error.", error.into()));
                 }
                 self.state = state;
@@ -913,9 +995,8 @@ impl MediaApp {
                 }
             }
             if self.engine == Engine::MpcNative {
-                let current: SharedString = player.subtitle().into();
-                if current != self.rendered_subtitle {
-                    self.rendered_subtitle = current;
+                if let Some(current) = player.subtitle_update(&mut self.subtitle_cursor) {
+                    self.rendered_subtitle = current.into();
                     cx.notify();
                 }
                 let serial = self
@@ -932,7 +1013,12 @@ impl MediaApp {
                     || (!self.state.opening() && !self.state.ready()) {
                     self.scrub = None;
                     cx.notify();
-                } else if self.state.can_seek() {
+                } else if !self.state.can_seek() || scrub.failure.is_some() {
+                    let reason = scrub.failure.unwrap_or("This source no longer supports seeking.");
+                    self.error = Some(self.reports.issue("playback", "MediaApp::end_scrub", reason));
+                    self.scrub = None;
+                    cx.notify();
+                } else {
                     if scrub.held {
                         let generation = scrub.generation;
                         scrub.preview(Instant::now(), |target, settled| {
@@ -975,6 +1061,7 @@ impl MediaApp {
             let held = self.loop_markers.active()
                 || self.scrub.is_some()
                 || self.route_work.waiting()
+                || self.import_cancel.is_some()
                 || self.picker_open
                 || self.closing;
             if self.end_of_item.observe(
@@ -1013,6 +1100,10 @@ impl MediaApp {
         }
         let interval = if self.chrome.animating() {
             12
+        } else if !window.is_window_active() && !self.closing && self.opening_route.is_none()
+            && !self.state.playing() && self.scrub.is_none() && self.menu.is_none()
+            && self.volume_request.is_none() && self.current.is_some() {
+            100
         } else if self.closing || self.current.is_some() {
             33
         } else {
@@ -1117,8 +1208,9 @@ impl MediaApp {
     fn queue_thumbnails(&mut self, cx: &mut Context<Self>) {
         self.thumbnail_requests.epoch = self.thumbnail_requests.epoch.wrapping_add(1);
         self.thumbnail_requests.visible.clear();
-        for image in self.thumbnails.drain().filter_map(|(_, image)| image) {
-            cx.drop_image(image, None);
+        let items = self.browser.data.music.iter().chain(&self.browser.data.videos);
+        for stale in self.thumbnail_policy.refresh(items.map(|i| (i.path.as_path(), i.modified))) {
+            if let Some(Some(image)) = self.thumbnails.remove(&stale) { cx.drop_image(image, None); }
         }
     }
 
@@ -1129,6 +1221,9 @@ impl MediaApp {
         let requests = &mut self.thumbnail_requests;
         requests.visible = paths;
         requests.visible.truncate(ThumbnailRequests::MAX_VISIBLE);
+        for expired in self.thumbnail_policy.touch(&requests.visible, Instant::now()) {
+            self.thumbnails.remove(&expired);
+        }
         if requests.deferred || requests.next(&self.thumbnails).is_none() {
             return;
         }
@@ -1152,27 +1247,21 @@ impl MediaApp {
             let epoch = self.thumbnail_requests.epoch;
             self.thumbnail_requests.active.push((epoch, path.clone()));
             cx.spawn(async move |view, cx| {
-                let (path, image) = cx
+                let (path, image, bytes, revision) = cx
                     .background_executor()
                     .spawn(async move {
-                        let image = playback::thumbnail(&path);
-                        (path, image)
+                        let revision = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                        let (image, bytes) = playback::thumbnail(&path).unzip();
+                        (path, image, bytes.unwrap_or_default(), revision)
                     })
                     .await;
                 let _ = view.update(cx, |view, cx| {
                     let wanted = view.thumbnail_requests.complete(epoch, &path);
                     if wanted && !view.closing && !view.now_playing {
-                        if view.thumbnails.len() >= ThumbnailRequests::MAX_CACHED {
-                            let old = view
-                                .thumbnails
-                                .keys()
-                                .find(|key| !view.thumbnail_requests.visible.contains(key))
-                                .cloned();
-                            if let Some(old) = old
-                                && let Some(Some(image)) = view.thumbnails.remove(&old)
-                            {
-                                cx.drop_image(image, None);
-                            }
+                        for old in view.thumbnail_policy.insert(&path, bytes, revision,
+                            &view.thumbnail_requests.visible, Instant::now(), ThumbnailRequests::MAX_CACHED)
+                        {
+                            if let Some(Some(image)) = view.thumbnails.remove(&old) { cx.drop_image(image, None); }
                         }
                         let ready = image.is_some();
                         view.thumbnails.insert(path, image);
@@ -1209,7 +1298,7 @@ impl MediaApp {
         // A rejected DVD path or a failed handoff can leave the previous one active.
         let can_retry = state.failed() && before.is_some_and(|old| old != state.generation)
             && route.alternative.is_some()
-            && state.error().is_some_and(|message| routing::host_startup_failure(route.engine, &message));
+            && player.host_startup_failed(state.generation);
         if !accepted && !can_retry {
             self.options.record("route rejected");
             self.error = Some(self.reports.ui_error("routing", "MediaApp::start_route", "The selected playback engine rejected the source.", state.error().unwrap_or_else(|| if disc {
@@ -1237,28 +1326,37 @@ impl MediaApp {
         let Some((generation, route)) = self.opening_route else { return false };
         if generation != state.generation || self.closing {
             self.opening_route = None;
+            self.pending_open = None;
         } else if state.ready() || state.ended() {
+            if state.ready() { self.confirm_open(generation); } else { self.pending_open = None; }
             self.options.record(if state.ready() { "route ready" } else { "route ended" });
             self.opening_route = None;
         } else if state.failed() {
             if self.route_work.waiting() { return false; }
-            let next = route.alternative.filter(|_| state.error()
-                .is_some_and(|message| routing::host_startup_failure(route.engine, &message)));
+            let next = route.alternative.filter(|_| self.player.as_ref()
+                .is_some_and(|p| p.host_startup_failed(state.generation)));
             if let Some(engine) = next {
                 if !state.retired() { return false; }
                 self.opening_route = None;
                 if let Some(path) = self.current.clone() {
-                    if self.options.trace.is_some() && let Some(message) = state.error() {
-                        // Only the fixed host errors accepted by the policy arrive here.
-                        self.options.record(&format!("route retired {} generation {generation}: {message}", route.engine.id()));
+                    if self.options.trace.is_some() {
+                        self.options.record(&format!("route retired {} generation {generation}: host startup", route.engine.id()));
                     }
                     let fallback = Route { engine, alternative: None, reason: "host-startup-failure" };
                     self.trace_fallback_presentation(engine);
-                    self.start_route(&path, self.disc, fallback);
+                    if self.start_route(&path, self.disc, fallback) {
+                        if let Some(open) = &mut self.pending_open {
+                            open.generation = self.state.generation;
+                        }
+                        if self.state.ready() { self.confirm_open(self.state.generation); }
+                    } else {
+                        self.pending_open = None;
+                    }
                     cx.notify();
                     return true;
                 }
             } else {
+                self.pending_open = None;
                 self.options.record("route failed terminal");
                 self.opening_route = None;
                 self.error = Some(self.reports.ui_error("routing", "MediaApp::observe_opening_route", "The opening playback generation reported a terminal failure.", state.error().unwrap_or_else(|| "The playback engine could not open this source.".into()).into()));
@@ -1287,7 +1385,7 @@ impl MediaApp {
         cx.notify();
     }
 
-    fn accept_source(&mut self, path: PathBuf, disc: bool, route: Route, cx: &mut Context<Self>) -> bool {
+    fn accept_source(&mut self, path: PathBuf, disc: bool, route: Route, queue: OpenQueue, cx: &mut Context<Self>) -> bool {
         let opened = self.start_route(&path, disc, route);
         if opened {
             self.title = media_title(&path);
@@ -1295,20 +1393,15 @@ impl MediaApp {
             self.disc = disc;
             self.navigation = None;
             self.next_navigation = Instant::now();
-            if disc {
-                self.queue.clear();
-            } else if let Some(profile) = &self.options.profile {
-                let save = Instant::now();
-                self.recent = Player::recent_media(profile, Some(&path));
-                if self.options.trace.is_some() {
-                    self.options.record(&format!("route recent_profile_us={}", save.elapsed().as_micros()));
-                }
-            } else if self.browser.remember {
-                self.recent.retain(|entry| *entry != path);
-                self.recent.insert(0, path.clone());
-                self.recent.truncate(30);
-            }
             self.current = Some(path);
+            self.pending_open = Some(profile::Opening {
+                generation: self.state.generation,
+                queue,
+                revision: self.browser.queue_revision(),
+            });
+            if self.state.ready() { self.confirm_open(self.state.generation); }
+            else if self.state.ended() { self.pending_open = None; }
+            self.subtitle_cursor = 0;
             self.rendered_subtitle = "".into();
             self.bitmap_subtitle = None;
             self.subtitle_delay = None;
@@ -1327,6 +1420,7 @@ impl MediaApp {
     fn open_picker(&mut self, picker: Picker, window: &Window, cx: &mut Context<Self>) {
         if matches!(picker, Picker::Files | Picker::Folder | Picker::Dvd) {
             self.route_work.cancel();
+            self.cancel_import();
         }
         let folders = matches!(
             picker,
@@ -1359,27 +1453,10 @@ impl MediaApp {
         let request = self.open_request;
         self.picker_open = true;
         cx.spawn_in(window, async move |view, cx| {
-            let mut paths = match selected.await {
+            let paths = match selected.await {
                 Ok(Ok(Some(paths))) => Some(paths),
                 _ => None,
             };
-            if picker == Picker::Folder
-                && let Some(folders) = paths.take()
-            {
-                paths = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let mut files: Vec<_> = folders
-                            .iter()
-                            .flat_map(|path| fs::read_dir(path).into_iter().flatten().flatten())
-                            .map(|entry| entry.path())
-                            .filter(|path| path.is_file() && media_extension(path).is_some())
-                            .collect();
-                        files.sort();
-                        Some(files)
-                    })
-                    .await;
-            }
             let _ = view.update(cx, |view, cx| {
                 if request != view.open_request {
                     return;
@@ -1426,22 +1503,7 @@ impl MediaApp {
                     view.error = Some(view.reports.issue("library", "MediaApp::open_picker", "The folder contains no supported media files"));
                     cx.notify();
                 } else {
-                    if paths.len() == 1
-                        && paths[0]
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| {
-                                ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8")
-                            })
-                    {
-                        if let Some(entries) = library::playlist_entries(&paths[0]) {
-                            view.open(entries, cx);
-                        } else {
-                            view.error = Some(view.reports.issue("library", "MediaApp::open_picker", "This playlist has no readable entries."));
-                        }
-                    } else {
-                        view.open(paths, cx);
-                    }
+                    view.import_files(paths, picker == Picker::Folder, cx);
                 }
             });
         })
@@ -1511,9 +1573,7 @@ impl MediaApp {
         self.entry = Some(Entry {
             kind,
             generation: self.state.generation,
-            caret: text.len(),
-            text,
-            selected: true,
+            edit: search::SearchEdit::selected(text),
             error: false,
         });
         window.focus(&self.entry_focus, cx);
@@ -1526,11 +1586,11 @@ impl MediaApp {
 
     fn submit_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = &mut self.entry else { return };
-        let text = entry.text.trim();
+        let text = entry.edit.text.trim();
         match entry.kind {
             EntryKind::Delay(target) => {
                 let generation = entry.generation;
-                let ms = DelayTarget::parse_ms(&entry.text);
+                let ms = DelayTarget::parse_ms(&entry.edit.text);
                 if ms.is_some_and(|ms| self.request_delay(target, generation, ms)) {
                     self.close_entry(window, cx);
                 } else if let Some(entry) = &mut self.entry {
@@ -1597,6 +1657,7 @@ impl MediaApp {
             return;
         }
         let mut scrub = timeline_scrub::Scrub::start(generation, target, self.state.duration, grab_offset, was_playing);
+        scrub.origin = self.state.position;
         self.reports.expect_paint("timeline drag");
         scrub.preview(Instant::now(), |value, _| player.scrub(generation, value, false));
         self.scrub = Some(scrub);
@@ -1608,19 +1669,32 @@ impl MediaApp {
         if let Some(scrub) = self.scrub.as_mut()
             && scrub.held && scrub.generation == self.state.generation && scrub.target != target {
             scrub.target = target;
+            // Submit a due preview in the input turn. The next tick handles
+            // coalesced moves and refinement if the pointer stops moving.
+            if let Some(player) = &self.player && self.state.can_seek() {
+                let generation = scrub.generation;
+                scrub.preview(Instant::now(), |value, settled| {
+                    if settled { player.refine_scrub(generation, value) }
+                    else { player.scrub(generation, value, false) }
+                });
+            }
             cx.notify();
         }
     }
 
     fn submit_scrub_end(player: &Player, scrub: &mut timeline_scrub::Scrub) -> bool {
         let generation = scrub.generation;
-        scrub.submit_end(Instant::now(), |target| player.scrub(generation, target, true),
-            || player.session_command(generation, Action::Play, 0.0))
+        scrub.submit_end(Instant::now(), |target| player.finish_scrub(generation, Some(target)),
+            || player.finish_scrub(generation, None))
     }
 
     fn end_scrub(&mut self, target: Option<f64>, cx: &mut Context<Self>) {
         let Some(scrub) = self.scrub.as_mut().filter(|scrub| scrub.held) else { return };
         scrub.release(target);
+        if self.options.trace.is_some() {
+            self.options.record(&format!("scrub end commit={} target={:.3} generation={}",
+                target.is_some(), scrub.target, scrub.generation));
+        }
         if self.closing || scrub.generation != self.state.generation || self.state.retired() {
             self.scrub = None;
         } else if self.state.can_seek() && let Some(player) = &self.player {
@@ -1689,8 +1763,8 @@ impl MediaApp {
             } else {
                 self.error = Some(self.reports.issue("library", "MediaApp::dropped", "Open a video that supports external subtitles first."));
             }
-        } else if !files.is_empty() && files.iter().all(|p| media_extension(p).is_some()) {
-            self.open(files.to_vec(), cx);
+        } else if import::droppable(files) {
+            self.import_files(files.to_vec(), false, cx);
         } else {
             self.error =
                 Some(self.reports.issue("library", "MediaApp::dropped", "Drop audio or video files together, or drop one subtitle file."));
@@ -1733,6 +1807,7 @@ impl MediaApp {
 
     fn submit_native(&mut self, action: Action, number: f64) -> bool {
         if matches!(action, Action::Stop) {
+            self.cancel_import();
             self.route_work.cancel();
         }
         if let Some(player) = &self.player {
@@ -1754,6 +1829,7 @@ impl MediaApp {
             if accepted {
                 match action {
                     Action::Stop => {
+                        self.pending_open = None;
                         self.opening_route = None;
                         self.end_of_item.stop();
                         self.open_request = self.open_request.wrapping_add(1);
@@ -1878,12 +1954,18 @@ impl MediaApp {
         }
     }
 
+    // The owning MediaApp supplies the same ordered path to both popup hosts.
+    // Neither host owns a second selection or a copy of the command revision.
+    fn open_panes(&self) -> impl Iterator<Item = OpenPane> + '_ {
+        self.menu_parents.iter().map(|p| OpenPane {
+            menu: p.menu, selected: Some(p.row), generation: p.generation, opened_at: p.opened_at,
+        }).chain(self.menu.map(|menu| OpenPane {
+            menu, selected: self.menu_index, generation: self.menu_generation, opened_at: self.menu_opened_at,
+        }))
+    }
+
     fn menu_instance(&self, menu: Menu, generation: u64) -> bool {
-        (self.menu == Some(menu) && self.menu_generation == generation)
-            || self
-                .menu_parents
-                .iter()
-                .any(|p| p.menu == menu && p.generation == generation)
+        self.open_panes().any(|pane| pane.menu == menu && pane.generation == generation)
     }
 
     fn activate_menu_item(
@@ -1893,12 +1975,9 @@ impl MediaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, _, action, true)) = controls::menu_rows(self, menu, window.is_fullscreen())
-            .get(index)
-            .cloned()
-        else {
-            return;
-        };
+        let Some(action) = controls::menu_rows(self, menu, window.is_fullscreen())
+            .get(index).and_then(|item| item.invocation(self.state.generation))
+        else { return; };
         // Pressing a branch that is already open keeps its child, scroll
         // position and original animation clock.
         if matches!(action, Command::Submenu(_)) &&
@@ -2055,7 +2134,7 @@ impl MediaApp {
             Command::ToggleMenuBar => self.show_menu_bar = !self.show_menu_bar,
             Command::BackMenu => self.back_menu(),
             Command::MenuItem(..) => unreachable!("menu items dispatch before command execution"),
-            Command::CastUnavailable | Command::MenuHeading => return,
+            Command::CastUnavailable => return,
             Command::LaunchOriginalTool(tool) => {
                 self.launch_original_tool(tool, window, cx);
             }
@@ -2154,143 +2233,32 @@ impl MediaApp {
                     Repeat::One => Repeat::Off,
                 }
             }
-            Command::Page(page) => {
-                self.cancel_scrub(cx);
-                self.restore_mini(window);
-                if self.page != page {
-                    self.navigation_motion = navigation::Motion::retarget(
-                        self.navigation_motion.as_ref(), self.page, Instant::now(), cx.reduce_motion(),
-                    );
-                }
-                if self.now_playing || self.sidebar_open {
-                    window.focus(&self.focus, cx);
-                }
-                if self.page != page || self.now_playing {
-                    self.page_animation = self.page_animation.wrapping_add(1);
-                    self.clear_search();
-                    self.browser.selected.clear();
-                    self.browser.selected_playlist = None;
-                }
-                self.page = page;
-                self.now_playing = false;
-                self.sidebar_open = false;
-            }
-            Command::Theme(theme) => {
-                if self
-                    .appearance
-                    .set_theme(self.options.profile.as_deref(), theme)
-                    .is_err()
-                {
-                    self.error = Some(self.reports.issue("settings", "MediaApp::command", "Could not save the app theme."));
-                }
-            }
-            Command::Accent(system) => {
-                self.appearance.update_system(window.appearance());
-                if self
-                    .appearance
-                    .set_accent(self.options.profile.as_deref(), system)
-                    .is_err()
-                {
-                    self.error = Some(self.reports.issue("settings", "MediaApp::command", "Could not save the accent color."));
-                }
-            }
-            Command::SettingsSection(section) => {
-                if !self.browser.settings.remove(&section) {
-                    self.browser.settings.insert(section);
-                }
-            }
-            Command::RefreshLibraries => self.refresh_libraries(cx),
-            Command::RememberRecent => self.toggle_history(),
-            Command::LibraryFolder(audio) => self.open_picker(
-                if audio {
-                    Picker::LibraryMusic
-                } else {
-                    Picker::LibraryVideo
-                },
-                window,
-                cx,
-            ),
-            Command::RemoveLibraryFolder(audio, index) => {
-                if let Some(folder) = self.browser.data.locations[usize::from(!audio)]
-                    .get(index)
-                    .cloned()
-                {
-                    self.change_folder(audio, folder, false, cx);
-                }
-            }
-            Command::LibrarySort(order) => self.sort_library(order),
-            Command::VideoFolders(folders) => {
-                if self.browser.folders != folders {
-                    self.browser.folders = folders;
-                    self.browser.folder = None;
-                    self.browser.selected.clear();
-                }
-            }
-            Command::ShowFolder(index) => {
-                self.browser.folder =
-                    index.and_then(|index| self.browser.configured_video_folder(index));
-                self.browser.selected.clear();
-            }
-            Command::BrowseVideoFolder(index) => {
-                if let Some(folder) = self.browser.data.video_folders.get(index) {
-                    self.browser.folder = Some(folder.path.clone());
-                    self.browser.selected.clear();
-                }
-            }
-            Command::UpVideoFolder => {
-                self.browser.folder = self.browser.parent_folder();
-                self.browser.selected.clear();
-            }
-            Command::ToggleSelected(card) => {
-                if let Some(path) = self.browser.card_path(self.page, card).map(Path::to_owned)
-                    && !self.browser.selected.remove(&path)
-                {
-                    self.browser.selected.insert(path);
-                }
-            }
-            Command::SelectAllVisible => self.select_all_visible(),
-            Command::ClearSelection => self.browser.selected.clear(),
-            Command::LibraryProperties => library_ui::show_properties(self, window, cx),
-            Command::PlayLibrary(only_selected) => {
-                let items = self.library_selection(only_selected);
-                if !items.is_empty() {
-                    self.browser.selected.clear();
-                    self.open(items, cx);
-                }
-            }
-            Command::QueueSelection(next) => self.queue_selection(next),
-            Command::AddSelectionToPlaylist(row) => {
-                if let Some(playlist) = self.browser.playlist_path(row).cloned() {
-                    self.add_playlist_entries(playlist, &self.library_selection(true), cx);
-                }
-            }
-            Command::ClearQueue => {
-                self.route_work.cancel();
-                self.opening_route = None;
-                self.open_request = self.open_request.wrapping_add(1);
-                self.picker_open = false;
-                self.queue.clear();
-                self.save_queue_profile();
-            }
-            Command::PlayQueueItem(index) => self.open_slot(index, cx),
-            Command::CreatePlaylist(from_queue) => self.request_playlist(from_queue, window, cx),
-            Command::Playlist(row, action) => self.playlist_action(row, action, window, cx),
-            Command::PlayLibraryCard(card) => match card {
-                LibraryCard::Media(_) => {
-                    if let Some(path) = self.browser.card_path(self.page, card) {
-                        self.open_path(path.to_owned(), cx);
-                    }
-                }
-                LibraryCard::Folder(_) => {
-                    let items = self.browser.card_media(self.page, card);
-                    if !items.is_empty() {
-                        self.open(items, cx);
-                    }
-                }
-            },
-            Command::QueueLibraryCard(card, next) => {
-                self.enqueue(self.browser.card_media(self.page, card), next);
-            }
+            Command::Page(..) => self.change_page(command, window, cx),
+            Command::Theme(..) |
+            Command::Accent(..) |
+            Command::SettingsSection(..) |
+            Command::RefreshLibraries |
+            Command::RememberRecent |
+            Command::LibraryFolder(..) |
+            Command::RemoveLibraryFolder(..) => self.update_setting(command, window, cx),
+            Command::LibrarySort(..) |
+            Command::VideoFolders(..) |
+            Command::ShowFolder(..) |
+            Command::BrowseVideoFolder(..) |
+            Command::UpVideoFolder |
+            Command::ToggleSelected(..) |
+            Command::SelectAllVisible |
+            Command::ClearSelection |
+            Command::LibraryProperties |
+            Command::PlayLibrary(..) |
+            Command::QueueSelection(..) |
+            Command::AddSelectionToPlaylist(..) |
+            Command::ClearQueue |
+            Command::PlayQueueItem(..) |
+            Command::CreatePlaylist(..) |
+            Command::Playlist(..) |
+            Command::PlayLibraryCard(..) |
+            Command::QueueLibraryCard(..) => self.act_on_library(command, window, cx),
             Command::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Command::Search => {
                 self.now_playing = false;
@@ -2504,7 +2472,7 @@ impl MediaApp {
             && !event.keystroke.modifiers.platform
             && let Some(row) = rows
                 .iter()
-                .position(|item| item.3 && item.1.eq_ignore_ascii_case(key))
+                .position(|item| item.enabled() && item.shortcut.eq_ignore_ascii_case(key))
         {
             self.activate_menu_item(menu, row, window, cx);
             cx.stop_propagation();
@@ -2513,7 +2481,7 @@ impl MediaApp {
         let active: Vec<_> = rows
             .iter()
             .enumerate()
-            .filter_map(|(i, row)| row.3.then_some(i))
+            .filter_map(|(i, row)| row.enabled().then_some(i))
             .collect();
         let index = self
             .menu_index
@@ -2540,7 +2508,7 @@ impl MediaApp {
             }
             "right" | "enter" | "space" => {
                 if let Some(&row) = index.and_then(|i| active.get(i)).or(active.first()) {
-                    let action = rows[row].2;
+                    let action = rows[row].action;
                     if key != "right" || matches!(action, Command::Submenu(_)) {
                         self.activate_menu_item(menu, row, window, cx);
                         if matches!(action, Command::Submenu(_)) && self.menu_index.is_none() {
@@ -2555,7 +2523,7 @@ impl MediaApp {
                 && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt => {
                 // Search from the next enabled item and wrap, like a native menu.
                 let next = active.iter().cycle().skip(index.map_or(0, |i| i + 1))
-                    .take(active.len()).find(|&&i| rows[i].0.get(..1).is_some_and(|c| c.eq_ignore_ascii_case(key)));
+                    .take(active.len()).find(|&&i| rows[i].label.get(..1).is_some_and(|c| c.eq_ignore_ascii_case(key)));
                 if let Some(&i) = next {
                     self.menu_index = Some(i);
                     self.menu_scroll(menu).scroll_to_item(i);
@@ -2568,96 +2536,13 @@ impl MediaApp {
         true
     }
 
-    fn entry_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(entry) = &mut self.entry else {
-            return false;
-        };
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if key == "enter" && !event.is_held {
-            self.submit_entry(window, cx);
-        } else if key == "escape" {
-            self.close_entry(window, cx);
-        } else if key == "tab" {
-            return false;
-        } else {
-            let at = entry.caret;
-            let previous = entry.text[..at]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(index, _)| index);
-            let next = at + entry.text[at..].chars().next().map_or(0, char::len_utf8);
-            let inserted = match (modifiers.control, key) {
-                (true, "a") => {
-                    entry.selected = true;
-                    None
-                }
-                (true, "c" | "x") if entry.selected => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.text.clone()));
-                    (key == "x").then(String::new)
-                }
-                (true, "v") => cx.read_from_clipboard().and_then(|item| item.text()),
-                (false, "backspace" | "delete") if entry.selected => Some(String::new()),
-                (false, "backspace" | "delete") => {
-                    let removed = if key == "backspace" {
-                        previous..at
-                    } else {
-                        at..next
-                    };
-                    entry.caret = removed.start;
-                    entry.text.replace_range(removed, "");
-                    entry.error = false;
-                    None
-                }
-                (false, "left" | "right" | "home" | "end") => {
-                    entry.caret = match key {
-                        "left" if !entry.selected => previous,
-                        "right" if !entry.selected => next,
-                        "left" | "home" => 0,
-                        _ => entry.text.len(),
-                    };
-                    entry.selected = false;
-                    None
-                }
-                (false, "space") if !modifiers.alt && !modifiers.platform => {
-                    Some(String::from(" "))
-                }
-                (false, _) if !modifiers.alt && !modifiers.platform => {
-                    event.keystroke.key_char.clone()
-                }
-                _ => None,
-            };
-            if let Some(inserted) = inserted {
-                let replacement: String = inserted
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(8192)
-                    .collect();
-                let range = if entry.selected {
-                    0..entry.text.len()
-                } else {
-                    at..at
-                };
-                if entry.text.len() - range.len() + replacement.len() <= 8192 {
-                    entry.caret = range.start + replacement.len();
-                    entry.text.replace_range(range, &replacement);
-                    entry.selected = false;
-                    entry.error = false;
-                }
-            }
-        }
-        cx.stop_propagation();
-        cx.notify();
-        true
-    }
-
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if key == "escape" && self.scrub.as_ref().is_some_and(|s| s.held) {
+            self.cancel_scrub(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.properties.is_some() {
             let reports = self.reports_open();
             match key {
@@ -2711,6 +2596,11 @@ impl MediaApp {
             }
         }
         if self.heading_key(event, window, cx) || self.menu_key(event, window, cx) {
+            return;
+        }
+        if key == "escape" && self.error.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if key == "tab" {
@@ -2768,7 +2658,7 @@ impl MediaApp {
             {
                 Command::Search
             }
-            "u" if event.keystroke.modifiers.control => Command::OpenNetwork,
+            "u" if event.keystroke.modifiers.control && self.route_for(SourceKind::Address).is_some() => Command::OpenNetwork,
             "g" if event.keystroke.modifiers.control => Command::GoTo,
             "left" if self.state.can_seek() => Command::Native(Action::Back10, 0.0),
             "right" if self.state.can_seek() => Command::Native(Action::Forward30, 0.0),
@@ -3006,7 +2896,7 @@ fn media_title(path: &Path) -> SharedString {
 
 fn media_extension(path: &Path) -> Option<bool> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "wmv" | "m2ts" | "ts" | "mpg" | "mpeg" => {
+        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "wmv" | "m2ts" | "ts" | "mpg" | "mpeg" | "flv" | "ogv" | "mts" | "vob" => {
             Some(true)
         }
         "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "alac" | "aiff" => {

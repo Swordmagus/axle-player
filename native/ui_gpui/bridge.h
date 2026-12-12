@@ -90,11 +90,14 @@ __declspec(dllexport) bool mp_switch(Playback*, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_poll(Playback*, PlaybackState*) noexcept;
 __declspec(dllexport) bool mp_native_diagnostic(Playback*, bool current, std::uint64_t after, NativeDiagnosticRecord*) noexcept;
 __declspec(dllexport) bool mp_action(Playback*, PlaybackAction, double, const wchar_t*) noexcept;
+__declspec(dllexport) int mp_finish_scrub(Playback*, std::uint64_t, double, bool) noexcept;
+__declspec(dllexport) bool mp_host_startup_failed(Playback*, std::uint64_t) noexcept;
 __declspec(dllexport) bool mp_scrub(Playback*, std::uint64_t generation, double seconds, bool final) noexcept;
 __declspec(dllexport) bool mp_refine_scrub(Playback*, std::uint64_t generation, double seconds) noexcept;
 __declspec(dllexport) bool mp_seek_pending(Playback*, std::uint64_t generation) noexcept;
 __declspec(dllexport) bool mp_session_action(Playback*, std::uint64_t generation, PlaybackAction, double, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_tracks(Playback*, bool audio, TrackVisitor, void*) noexcept;
+__declspec(dllexport) bool mp_subtitle_update(Playback*, std::uint64_t* serial, wchar_t*, std::size_t, std::size_t*) noexcept;
 __declspec(dllexport) std::size_t mp_subtitle(Playback*, wchar_t* text, std::size_t capacity) noexcept;
 __declspec(dllexport) void mp_subtitle_picture(Playback*, std::uint64_t current, SubtitlePicture*,
                                               BitmapRegionVisitor, void*) noexcept;
@@ -118,6 +121,10 @@ __declspec(dllexport) void mp_trace_f11(Playback*) noexcept;
 __declspec(dllexport) void mp_ring_palette(std::uint32_t state, RingPalette*) noexcept;
 __declspec(dllexport) void mp_layout(bool videoSurface, bool videoTrack, bool fullscreen, bool compact,
                                     bool maximized, double width, double height, TransportLayout*) noexcept;
+using LibraryVisitor = void (*)(void*, std::uint32_t, const wchar_t*, std::size_t);
+__declspec(dllexport) bool mp_library_snapshot(const wchar_t*, LibraryVisitor, void*, std::size_t*, bool*) noexcept;
+__declspec(dllexport) bool mp_commit_playback(const wchar_t*, const wchar_t*, bool, const wchar_t* const*,
+                                              std::size_t, bool*) noexcept;
 __declspec(dllexport) bool mp_library_list(const wchar_t*, LibraryList, HistoryVisitor, void*) noexcept;
 __declspec(dllexport) std::uint64_t mp_file_duration(const wchar_t*, const wchar_t*) noexcept;
 __declspec(dllexport) void mp_probe_source(const wchar_t*, const wchar_t*, SourceProbe*) noexcept;

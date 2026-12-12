@@ -79,7 +79,7 @@ int wmain(int argc,wchar_t** argv) {
           entries==std::vector<std::wstring>{L"prior"}, "rejected imports leave existing output intact");
     fs::create_directories(root/L"crlf"/L"userdata");
     { std::ofstream f(root/L"crlf"/L"userdata"/L"library.txt",std::ios::binary);
-      f<<"Q\tmovie.mp4\r\nX!broken\r\nB\tmpc\r\nH\t0\r\nR\told.mp4\r\n"; }
+      f<<"Q\tmovie.mp4\r\nB\tmpc\r\nH\t0\r\nR\told.mp4\r\n"; }
     Store crlf(root/L"crlf");
     check(crlf.backend==L"mpc" && !crlf.rememberRecent && crlf.recent.empty() &&
           crlf.queue==std::vector<std::wstring>{L"movie.mp4"}, "CRLF library records restore without stray carriage returns");
@@ -87,12 +87,17 @@ int wmain(int argc,wchar_t** argv) {
     {
         std::ofstream f(root/L"profile-oversized"/L"userdata"/L"library.txt",std::ios::binary);
         f<<"R\tprivate.mp4\nQ\t"<<std::string(Store::maxProfileLine+39,'x')
-         <<"H\t1\r\nQ\tturn.mp4\r\nB\tmpc\nH\t0\nV\t38";
+         <<"H\t1\r\nQ\tturn.mp4\r\nB\tmpc\nH\t0\nV\t38\n";
     }
     const Store oversized(root/L"profile-oversized");
-    check(!oversized.rememberRecent && oversized.recent.empty() && oversized.volume==38 &&
-          oversized.backend==L"mpc" && oversized.queue==std::vector<std::wstring>{L"turn.mp4"},
-          "an oversized profile line does not hide later settings, queue entries or the final record");
+    check(oversized.status==Store::Load::TooLarge && !oversized.save() && !oversized.rememberRecent,
+          "an oversized line makes the entire snapshot read-only");
+    fs::create_directories(root/L"broken"/L"userdata");
+    { std::ofstream f(root/L"broken"/L"userdata"/L"library.txt",std::ios::binary);
+      f<<"Q\tmovie.mp4\r\nX!broken\r\nB\tmpc\r\nH\t0\r\n"; }
+    const Store broken(root/L"broken");
+    check(broken.status==Store::Load::Invalid && !broken.save() && broken.queue.empty(),
+          "a malformed row blocks read-modify-write without exposing partial records");
     put(L"self.m3u8","self.m3u8\n");check(!parse(L"self.m3u8",entries),"self-referencing playlist is rejected");
     put(L"a.m3u8","b.m3u8\n");put(L"b.m3u8","a.m3u8\n");check(!parse(L"a.m3u8",entries),"indirect playlist cycle is rejected");
     put(L"child.m3u8","song.flac\n");put(L"nested.m3u8","#EXTM3U\nchild.m3u8\nchild.m3u8\n");
@@ -166,7 +171,7 @@ int wmain(int argc,wchar_t** argv) {
     check(refused && tempCount==0 && retained.volume==current.volume && retained.queue==current.queue && changed.save(),
           "failed replacement reports failure, removes its temporary and preserves the last good profile");
     std::ofstream corrupt(root/L"userdata"/L"library.txt",std::ios::binary);corrupt<<"V\t9999\nB\tunknown\n";corrupt.close();Store bounded(root);
-    check(bounded.volume==100&&bounded.backend==L"vlc","invalid settings use bounded defaults");
+    check(!bounded.complete()&&!bounded.rememberRecent&&!bounded.save(),"invalid settings prevent publication");
     auto legacy=root/L"legacy-profile";fs::create_directories(legacy/L"userdata",ec);
     {std::ofstream f(legacy/L"userdata"/L"library.txt",std::ios::binary);f<<"F\t"<<utf8(root.wstring())<<"\nR\tbefore.mp4\n";}
     Store libraries(legacy);

@@ -387,7 +387,7 @@ pub(super) fn hover(
     // Respect the user's Windows submenu delay. The task belongs to this
     // uninterrupted hover and is cancelled on exit, keyboard input or dismissal.
     let mut milliseconds = 400u32;
-    unsafe { SystemParametersInfoW(0x006a, 0, &mut milliseconds, 0); }
+    unsafe { SystemParametersInfoW(0x006a, 0, (&raw mut milliseconds).cast(), 0); }
     view.menu_bar.hover_timer = Some(cx.spawn(async move |_, cx| {
         cx.background_executor().timer(std::time::Duration::from_millis(milliseconds.into())).await;
         let _ = owner.update(cx, |view, window, cx| {
@@ -495,13 +495,10 @@ impl Render for Pane {
         if !state.menu_instance(spec.group, spec.generation) {
             // Returning to a parent renews its command generation, while its
             // opening timestamp identifies the same visibly open menu.
-            if state.menu == Some(spec.group) && state.menu_opened_at == spec.opened_at {
-                spec.generation = state.menu_generation;
-                spec.selected = state.menu_index;
-            } else if let Some(parent) = state.menu_parents.iter().find(|parent|
-                parent.menu == spec.group && parent.opened_at == spec.opened_at) {
-                spec.generation = parent.generation;
-                spec.selected = Some(parent.row);
+            if let Some(pane) = state.open_panes().find(|pane|
+                pane.menu == spec.group && pane.opened_at == spec.opened_at) {
+                spec.generation = pane.generation;
+                spec.selected = pane.selected;
             } else {
                 if self.shown && let Some(id) = hwnd(window) {
                     unsafe { ShowWindow(id, 0); }
@@ -588,7 +585,7 @@ struct MonitorInfo {
 }
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut u32, flags: u32) -> i32;
+    fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut std::ffi::c_void, flags: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn PostMessageW(hwnd: isize, message: u32, w: usize, l: isize) -> i32;
     fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
@@ -826,9 +823,7 @@ impl MediaApp {
             self.transport_windows.close(cx);
             return;
         };
-        let Some(group) = self.menu else {
-            return;
-        };
+        if self.menu.is_none() { return; }
         if self.closing {
             self.transport_windows.close(cx);
             return;
@@ -862,17 +857,7 @@ impl MediaApp {
             self.fallback_transport_windows(cx);
             return;
         }
-        let stack: Vec<_> = self
-            .menu_parents
-            .iter()
-            .map(|p| (p.menu, Some(p.row), p.generation, p.opened_at))
-            .chain(std::iter::once((
-                group,
-                self.menu_index,
-                self.menu_generation,
-                self.menu_opened_at,
-            )))
-            .collect();
+        let stack: Vec<_> = self.open_panes().collect();
         self.transport_windows.owner = Some(owner);
         if self.transport_windows.lost_activation(self.hwnd as isize) {
             self.dismiss_menu();
@@ -885,7 +870,7 @@ impl MediaApp {
         let mut row_top = anchor.top;
         let mut prefer_right = true;
         let mut changed = false;
-        for (depth, (current, selected, generation, opened_at)) in stack.iter().copied().enumerate()
+        for (depth, crate::OpenPane { menu: current, selected, generation, opened_at }) in stack.iter().copied().enumerate()
         {
             let track = matches!(current, Menu::AudioTracks | Menu::SubtitleTracks);
             // Layout needs only the number of tracks. Avoid formatting every
@@ -910,7 +895,7 @@ impl MediaApp {
             let count_dividers = |n: usize| {
                 rows.iter()
                     .take(n)
-                    .filter(|(_, _, c, _)| crate::controls::menu_separator(current, *c))
+                    .filter(|item| item.separator)
                     .count()
             };
             let h =

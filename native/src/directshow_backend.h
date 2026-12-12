@@ -1,7 +1,15 @@
 #pragma once
-#include "backend.h"
+#include "directshow_command_queue.h"
 namespace media {
 namespace directshow_detail {
+// A silent graph owns no audio renderer. An audio graph must actually apply
+// its level, including mute, before Run is allowed to start playback.
+template<class Apply>
+HRESULT applyGraphVolume(bool hasAudioOutput, Apply&& apply) {
+    if (!hasAudioOutput) return S_OK;
+    const auto hr = apply();
+    return hr == S_FALSE ? E_FAIL : hr;
+}
 struct SnapshotLayout { UINT width, height, stride; };
 inline std::optional<SnapshotLayout> snapshotLayout(BITMAPINFOHEADER const& header, std::size_t bytes) noexcept {
     constexpr LONG maximumDimension=16384;
@@ -21,7 +29,12 @@ inline std::optional<SnapshotLayout> snapshotLayout(BITMAPINFOHEADER const& head
 
 // Experimental local-file backend. All graph COM interfaces live on one worker.
 std::unique_ptr<Backend> makeDirectShow(const std::filesystem::path &runtime);
+std::optional<directshow_detail::Result> directShowCommandAfter(
+    const Backend&, std::uint64_t after, std::uint64_t& missed);
 std::wstring directShowSubtitleAt(const Backend& backend, double seconds);
+// Per-reader cursor. Unchanged text returns nullopt. A changed empty string is
+// an explicit clear, including an immediate transition to a silent timeline.
+std::optional<std::wstring> directShowSubtitleUpdate(const Backend&, double seconds, std::uint64_t& serial);
 namespace bitmap_subtitles { struct Picture; }
 std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend&, double seconds);
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
@@ -30,5 +43,6 @@ void directShowTestHold(Backend &backend, DWORD milliseconds);
 bool directShowTestIsHolding(const Backend &backend);
 void directShowTestQueueSnapshot(Backend &backend);
 bool directShowTestFailedStartup(Backend &backend);
+bool directShowTestControlBatch(Backend& backend);
 #endif
 } // namespace media

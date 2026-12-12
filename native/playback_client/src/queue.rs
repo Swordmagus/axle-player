@@ -26,7 +26,7 @@ pub enum Step {
     End,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PlayQueue {
     entries: Vec<PathBuf>,
     order: Vec<usize>,

@@ -49,7 +49,7 @@ pub struct MediaItem {
     pub path: PathBuf,
     pub name: String,
     sort_name: String,
-    modified: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
 }
 
 pub fn media_title(path: &Path) -> String {
@@ -141,6 +141,73 @@ fn with_entries<T>(
     let entries: Vec<_> = entries.iter().map(wide).collect::<Result<_, _>>()?;
     let pointers: Vec<_> = entries.iter().map(|path| path.as_ptr()).collect();
     Ok(call(pointers.as_ptr(), pointers.len()))
+}
+
+pub struct LibrarySnapshot {
+    pub locations: [Vec<PathBuf>; 2],
+    pub music: Vec<PathBuf>,
+    pub videos: Vec<PathBuf>,
+    pub playlists: Vec<PathBuf>,
+    pub partial: bool,
+    pub unavailable: usize,
+    pub truncated: bool,
+}
+
+pub fn snapshot(root: &Path) -> Option<LibrarySnapshot> {
+    type Groups = [Vec<PathBuf>; 6];
+    unsafe extern "C" fn collect_group(ctx: *mut c_void, kind: u32, ptr: *const u16, len: usize) {
+        // The synchronous visitor borrows this call's output only.
+        let groups = unsafe { &mut *ctx.cast::<Groups>() };
+        if let Some(paths) = groups.get_mut(kind as usize) {
+            let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
+            paths.push(OsString::from_wide(wide).into());
+        }
+    }
+    let root = wide(root).ok()?;
+    let mut groups = Groups::default();
+    let (mut unavailable, mut truncated) = (0, false);
+    let success = unsafe {
+        mp_library_snapshot(
+            root.as_ptr(),
+            collect_group,
+            (&raw mut groups).cast(),
+            &mut unavailable,
+            &mut truncated,
+        )
+    };
+    let [albums, folders, music, videos, _, playlists] = groups;
+    success.then_some(LibrarySnapshot {
+        locations: [albums, folders],
+        music,
+        videos,
+        playlists,
+        partial: truncated || unavailable != 0,
+        unavailable,
+        truncated,
+    })
+}
+
+/// None means publication failed. Some(false) means no recent was recorded.
+pub fn commit_playback(
+    root: &Path,
+    opened: Option<&Path>,
+    queue: Option<&[PathBuf]>,
+) -> Option<bool> {
+    let root = wide(root).ok()?;
+    let file = opened.map(wide).transpose().ok()?;
+    let mut remembered = false;
+    let ok = with_entries(queue.unwrap_or_default(), |paths, count| unsafe {
+        mp_commit_playback(
+            root.as_ptr(),
+            file.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            queue.is_some(),
+            paths,
+            count,
+            &mut remembered,
+        )
+    })
+    .ok()?;
+    ok.then_some(remembered)
 }
 
 pub fn save_queue(root: &Path, entries: &[PathBuf]) -> bool {

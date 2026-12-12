@@ -44,7 +44,7 @@ public:
     ~MediaProbe();
     MediaProbe(const MediaProbe&)=delete;
     MediaProbe& operator=(const MediaProbe&)=delete;
-    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false, ProbeBudget* budget=nullptr);
+    MediaDetails inspect(const std::filesystem::path& path, bool readChapters=false, ProbeBudget* budget=nullptr, bool durationOnly=false);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

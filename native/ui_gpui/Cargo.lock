@@ -1429,6 +1429,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "serde_json",
+ "unicode-segmentation",
  "windows",
 ]
 

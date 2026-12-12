@@ -101,29 +101,6 @@ pub fn select_for_output(source: SourceKind, pinned: Option<Engine>, installed: 
     })
 }
 
-// The current bridge reports native errors as text. Retry only its specific
-// host-startup failures. A codec, access, DRM or unknown error stays terminal.
-pub fn host_startup_failure(engine: Engine, message: &str) -> bool {
-    match engine {
-        Engine::Vlc => {
-            let launch_error = message.strip_prefix("Cannot launch the isolated VLC worker (")
-                .and_then(|s| s.strip_suffix(")."))
-                .is_some_and(|code| matches!(code, "2" | "3" | "11" | "126" | "127" | "193" | "216"));
-            launch_error || matches!(message,
-                "The app-local VLC worker executable is missing." |
-                "The app-local VLC runtime or its plugins are missing." |
-                "Cannot initialize the isolated VLC session." |
-                "The isolated VLC worker did not connect within the startup budget." |
-                "Cannot create the VLC IPC window." | "Cannot register the VLC IPC window.")
-        }
-        Engine::MpcNative => matches!(message,
-            "The native media worker could not start." |
-            "An app-local filter or its dependency could not be loaded." |
-            "Filter class-factory export is missing."),
-        Engine::Mpc => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,21 +240,6 @@ mod tests {
             assert_eq!(kind, SourceKind::UnsupportedDvd);
             assert!(select(kind, None, &Engine::ALL).is_none());
             assert!(select(kind, Some(Vlc), &Engine::ALL).is_none());
-        }
-    }
-    #[test]
-    fn only_specific_host_startup_failures_qualify() {
-        assert!(host_startup_failure(Vlc,"Cannot launch the isolated VLC worker (2)."));
-        assert!(host_startup_failure(Vlc,"Cannot launch the isolated VLC worker (193)."));
-        assert!(host_startup_failure(MpcNative,"Filter class-factory export is missing."));
-        for e in Engine::ALL {
-            for text in ["Access denied","DRM protected","VLC could not decode or present this media.",
-                "The previous playback engine is still closing.","The isolated VLC worker exited (1).",
-                "The authored DVD folder is unavailable.","No supported audio or video stream was found.",
-                "Cannot launch the isolated VLC worker (5).",
-                "Cannot launch the isolated VLC worker (unknown).",""] {
-                assert!(!host_startup_failure(e,text),"{e:?}: {text}");
-            }
         }
     }
 }

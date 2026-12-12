@@ -1,4 +1,5 @@
 #include "vlc_backend.h"
+#include "backend_runtime.h"
 #include "utf_conversion.h"
 #include <vlc/vlc.h>
 #include <algorithm>
@@ -62,8 +63,6 @@ void retainProcessCore(HMODULE core) {
 // No copied ABI structures, import libraries, codec wrappers or managed runtime.
 struct VlcApi {
     HMODULE core = nullptr, library = nullptr;
-    DLL_DIRECTORY_COOKIE directoryCookie = nullptr;
-    std::filesystem::path directory;
 #define VLC_FUNCTIONS(X) \
     X(libvlc_new) X(libvlc_release) X(libvlc_get_version) X(libvlc_errmsg) \
     X(libvlc_media_new_path) X(libvlc_media_new_location) X(libvlc_media_release) \
@@ -120,18 +119,13 @@ struct VlcApi {
 #undef CLEAR_EXPORT
         if (library) FreeLibrary(std::exchange(library, nullptr));
         if (core) FreeLibrary(std::exchange(core, nullptr));
-        if (directoryCookie) RemoveDllDirectory(std::exchange(directoryCookie, nullptr));
     }
     void load(const std::filesystem::path& runtime) {
         if (library) return;
         try {
-            directory = std::filesystem::absolute(runtime);
-            directoryCookie = AddDllDirectory(directory.c_str());
-            if (!directoryCookie) throw std::runtime_error("Could not add the app-local VLC DLL directory.");
-            constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-            core = LoadLibraryExW((directory / L"libvlccore.dll").c_str(), nullptr, flags);
+            core = backend_runtime::loadModule(runtime / L"libvlccore.dll");
             if (!core) throw std::runtime_error("Could not load the app-local VLC core.");
-            library = LoadLibraryExW((directory / L"libvlc.dll").c_str(), nullptr, flags);
+            library = backend_runtime::loadModule(runtime / L"libvlc.dll");
             if (!library) throw std::runtime_error("Could not load the app-local VLC runtime.");
 #define LOAD_EXPORT(symbol) \
             symbol = reinterpret_cast<decltype(symbol)>(GetProcAddress(library, #symbol)); \
@@ -164,7 +158,7 @@ struct VlcApi {
 }
 
 struct VlcBackend::Impl {
-    explicit Impl(std::filesystem::path path) : runtime(std::filesystem::absolute(std::move(path))) {}
+    explicit Impl(std::filesystem::path path) : runtime(std::move(path)) {}
     const std::filesystem::path runtime;
     bool stopIssued=false;
     std::atomic<bool> openingNative{};
@@ -203,6 +197,11 @@ struct VlcBackend::Impl {
     }
     void ensureInstance() {
         if (instance) return;
+        // VLC reads additional plugin roots from its process environment.
+        // The normal isolated worker receives a clean copy. Do not mutate a
+        // compatibility host's environment or import its extra plugin paths.
+        if (GetEnvironmentVariableW(L"VLC_PLUGIN_PATH", nullptr, 0) > 1)
+            throw std::runtime_error("In-process playback cannot use an external VLC plugin path.");
         api.load(runtime);
         // Instance-only settings; never read/save installed VLC preferences,
         // change the OS HDR toggle, copy video frames, or force an SDR conversion.
@@ -333,6 +332,12 @@ const wchar_t* VlcBackend::id() const { return L"vlc"; }
 const wchar_t* VlcBackend::name() const { return L"VLC"; }
 bool VlcBackend::open(const std::wstring& path, HWND video, HWND, std::wstring& error) {
     error.clear();
+    openingOrigin_ = {};
+    if (!backend_runtime::localPath(impl_->runtime)) {
+        openingOrigin_ = MEDIA_ORIGIN(initialization);
+        error = L"The VLC runtime requires an absolute local directory.";
+        return false;
+    }
     DWORD videoProcess{};
     const auto videoThread = GetWindowThreadProcessId(video, &videoProcess);
     if (!videoThread) { error = L"The native video window is not available."; return false; }
