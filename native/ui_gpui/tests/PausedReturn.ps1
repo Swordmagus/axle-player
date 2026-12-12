@@ -25,8 +25,21 @@ public static class PausedPlayerDesktop {
 }
 '@
 }
+$traceGuard=Join-Path $PSScriptRoot 'PausedWindowTrace.ps1'
+$proof.traceGuardSha256=(Get-FileHash -LiteralPath $traceGuard).Hash
+. $traceGuard
+function Confirm-PausedTrace {
+    $history=@(Get-Content -LiteralPath $trace -ErrorAction Stop)
+    if(!(Test-PausedWindowTrace -Lines $history -Engine $engineName)){
+        # Stop before any automated reactivation or subsequent input. The
+        # operator may now be using this test instance as a regular player.
+        $proof.interruptedByPlayback=$true
+        throw 'The test no longer has a single unchanged pause on the requested engine. Leaving this player open.'
+    }
+}
 $pausedGlyph=Get-PaintedGlyph 'Play' 'before-paused'
 $before=Read-Position
+Confirm-PausedTrace
 [GpuiWindowKeys]::Unpin($handle,$player.Id,$false)
 if(![PausedPlayerDesktop]::Lower($handle,$player.Id)){throw 'Cannot park the owned floating window.'}
 $away=[ordered]@{startedUtc=[DateTime]::UtcNow.ToString('o');requestedSeconds=$AwaySeconds;pid=$player.Id;hwnd=$handle.ToInt64()
@@ -42,9 +55,15 @@ function Wait-PausedBackground($coverForm){
     $previous=0
     $marker=Join-Path $folder 'away.json'
     $nextMarker=Join-Path $folder "away-$PID.tmp"
+    $lastLength=0L
     do{
         if($coverForm){[Windows.Forms.Application]::DoEvents()}
         if($player.HasExited){throw 'Paused player exited while in the background.'}
+        $length=(Get-Item -LiteralPath $trace).Length
+        if($length -ne $lastLength){
+            Confirm-PausedTrace
+            $lastLength=$length
+        }
         if(![PausedPlayerDesktop]::IsWindowVisible($handle) -or [PausedPlayerDesktop]::IsIconic($handle) -or [GpuiWindowKeys]::IsZoomed($handle)){throw 'Background player left floating window mode.'}
         if(![PausedPlayerDesktop]::ExternalForeground($player.Id)){
             $clock.Restart();$previous=0;$away.samples=0;$away.coveredCenter=0;$away.restarts++
@@ -87,6 +106,8 @@ try{
 }finally{
     if($coverForm){$coverForm.Close();$coverForm.Dispose()}
 }
+Confirm-PausedTrace
+if((Get-FileHash -LiteralPath $traceGuard).Hash -ne $proof.traceGuardSha256){throw 'Trace guard changed during the dwell.'}
 $returnScript=Join-Path $PSScriptRoot 'AfterPausedDwell.ps1'
 $proof.returnDriverSha256=(Get-FileHash -LiteralPath $returnScript).Hash
 . $returnScript

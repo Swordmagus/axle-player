@@ -1,11 +1,34 @@
 $away.responsive=[GpuiWindowKeys]::Responsive($handle,$player.Id)
-$null=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
 $proof.interruptedGestures=[Collections.Generic.List[object]]::new()
-function Confirm-PlayerForeground {
-    if([PausedPlayerDesktop]::ExternalForeground($player.Id)){
-        $null=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
-        $null=Wait-For {![PausedPlayerDesktop]::ExternalForeground($player.Id)} 'owned player foreground'
+$proof.captionActivations=[Collections.Generic.List[object]]::new()
+function Confirm-PlayerForeground([switch]$Expose) {
+    if(!$Expose -and [GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){return}
+    $null=[GpuiWindowKeys]::PinForPointer($handle,$player.Id)
+    if([GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){return}
+
+    # Windows can expose the player without granting a background process focus.
+    # Use the blank title area only if it is still a native HTCAPTION hit on this
+    # exact HWND. Never repeat a delivered click or substitute a transport action.
+    for($attempt=1;$attempt -le 8;$attempt++){
+        Start-Sleep -Milliseconds 180
+        if([GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){return}
+        $heading=Find-Control 'View' -Type $item -Enabled
+        $minimize=Find-Control 'Minimize' -Type $button -Enabled
+        if(!$heading -or !$minimize){continue}
+        try{
+            $v=$heading.Current.BoundingRectangle
+            $m=$minimize.Current.BoundingRectangle
+        }catch [System.Windows.Automation.ElementNotAvailableException]{continue}
+        if($v.IsEmpty -or $m.IsEmpty -or $m.Left-$v.Right -le 8*$scale){continue}
+        $tx=[int](($v.Right+$m.Left)/2)
+        $ty=[int]($m.Top+$m.Height/2)
+        if([GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){return}
+        if([GpuiWindowKeys]::ClickVerifiedCaption($handle,$player.Id,$tx,$ty)){
+            $proof.captionActivations.Add(@{point=@($tx,$ty);attempt=$attempt})
+            break
+        }
     }
+    $null=Wait-For {[GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)} 'the tested player window to own the foreground'
 }
 function Click-ReturnedControl($name,$kind){
     for($attempt=1;$attempt -le 12;$attempt++){
@@ -45,7 +68,7 @@ function Read-MenuRowPixels($bounds,[switch]$Closed){
     [pscustomobject]@{pixels=$rgb;inkRange=$range.Maximum-$range.Minimum;owner=$surface.ToInt64()
         bounds=@($left,$top,$width,$height)}
 }
-Confirm-PlayerForeground
+Confirm-PlayerForeground -Expose
 Reveal-Transport
 $null=Wait-For {Find-Control 'Play' -Type $button} 'paused glyph after the background dwell'
 $returned=Get-PaintedGlyph 'Play' 'returned-paused'

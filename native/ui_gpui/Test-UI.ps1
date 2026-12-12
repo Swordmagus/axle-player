@@ -1998,11 +1998,17 @@ $results=@(foreach($backend in $Engine) {
         }
     } finally {
         if($proof.Contains('priorTopmost') -and !$player.HasExited){[GpuiWindowKeys]::Unpin($handle,$player.Id,$proof.priorTopmost)}
-        if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
-            & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
+        if($PausedAway -and $proof.Contains('interruptedByPlayback') -and $proof.interruptedByPlayback){
+            # A changed playback session belongs to the person who took over.
+            # A null exit also prevents starting another engine in this run.
+            $proof.exit=$null
+        }else{
+            if(!$player.HasExited -and $handle -ne [IntPtr]::Zero) {
+                & $BoundsTool close $player.Id $handle.ToInt64() | Out-Null
+            }
+            if($player.WaitForExit(7000)){$proof.exit=$player.ExitCode}
+            else { $proof.error+=" Owned process $($player.Id) did not close." }
         }
-        if($player.WaitForExit(7000)){$proof.exit=$player.ExitCode}
-        else { $proof.error+=" Owned process $($player.Id) did not close." }
         if($BugReports -and !$proof.error -and $proof.exit -eq 0){
             $verifyEngine=if($backend -eq 'vlc'){'vlc'}else{'directshow'}
             $evidence=& python -B "$PSScriptRoot/tests/VerifyBugReport.py" (Join-Path $profile 'userdata/diagnostics') $build.sourceId --engine $verifyEngine --forbid-text ([IO.Path]::GetFileName($Fixture))
