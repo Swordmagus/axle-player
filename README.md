@@ -2,6 +2,8 @@
 
 Axle Player is a Windows desktop media player with a Rust and GPUI interface and a native C++ playback controller. This repository starts with the existing development history through `d859edab5b02e6eca857760db70e1471ec06ed41`.
 
+See the [repair review](docs/repairs/2026-12-13.md) for the preview hashes, measured results and all 63 release findings. The [verification guide](docs/repairs/README.md) covers the test suites and optional release metadata check.
+
 ## Source layout
 
 | Directory | Responsibility |
