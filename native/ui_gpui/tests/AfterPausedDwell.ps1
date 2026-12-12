@@ -70,6 +70,17 @@ function Read-MenuRowPixels($bounds,[switch]$Closed){
 }
 Confirm-PlayerForeground -Expose
 if($DragTitle){
+    # An inactive window can need a real caption click for focus. A second
+    # press in the same spot inside the user's double-click interval would
+    # maximize the client instead of exercising the position-only move loop.
+    if($proof.captionActivations.Count){
+        Add-Type -AssemblyName System.Windows.Forms
+        $proof.captionSettleMs=[Windows.Forms.SystemInformation]::DoubleClickTime+80
+        Start-Sleep -Milliseconds $proof.captionSettleMs
+        if(![GpuiWindowKeys]::IsOwnedForeground($handle,$player.Id)){
+            throw 'Foreground changed after focusing the caption.'
+        }
+    }
     $viewBox=(Find-Control 'View' -Type $item -Enabled).Current.BoundingRectangle
     $minBox=(Find-Control 'Minimize' -Type $button -Enabled).Current.BoundingRectangle
     if($minBox.Left-$viewBox.Right -lt 32*$scale){throw 'No blank caption space for an owned drag.'}
