@@ -11,12 +11,14 @@
 #include "media_address.h"
 #include "mpc_backend_composition.h"
 #include "mpc_picture_clock.h"
+#include "rtx_adapter.h"
 #include "utf_conversion.h"
 #include <dshow.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <dvdmedia.h>
 #include <d3d9.h>
+#include <d3d11.h>
 #include <versionhelpers.h>
 #include <wincodec.h>
 #include <shlwapi.h>
@@ -26,6 +28,7 @@
 #include "../../upstream/mpc-hc/src/thirdparty/LAVFilters/src/include/LAVSplitterSettings.h"
 #include "../../upstream/mpc-video-renderer/Source/IVideoRenderer.h"
 #include "../../upstream/mpc-video-renderer/Include/FilterInterfaces.h"
+#include "../../upstream/mpc-video-renderer/Include/ID3DVideoMemoryConfiguration.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -48,6 +51,8 @@ constexpr GUID rendererSettingsId = {
     0x1ab00f10, 0x5f55, 0x42ac, {0xb5, 0x3f, 0x38, 0x64, 0x9f, 0x11, 0xbe, 0x3e}};
 constexpr GUID rendererConfigId = {
     0x37cbdf10, 0xd65e, 0x4e5a, {0x8f, 0x37, 0x40, 0xe0, 0xc8, 0xea, 0x16, 0x95}};
+constexpr GUID nativeD3D11InputId = {
+    0x2bb66002, 0x46b7, 0x4f13, {0x90, 0x36, 0x70, 0x53, 0x32, 0x87, 0x42, 0xbe}};
 template <class T> struct Release {
   void operator()(T *pointer) const {
     if (pointer)
@@ -197,6 +202,11 @@ struct NativeGraph {
   std::vector<Module> modules;
   Com<IGraphBuilder> graph;
   Com<IBaseFilter> source, video, audio, renderer, output, textSink;
+  Com<IVideoRenderer> videoSettings;
+  rtx::Output rtxOutput;
+  HWND playerWindow = nullptr;
+  ULONGLONG nextRtxCheck = 0;
+  std::uint32_t rtxFlags = 0;
   Com<IMediaControl> control;
   Com<IMediaSeeking> seeking;
   Com<IMediaEvent> events;
@@ -217,6 +227,76 @@ struct NativeGraph {
   directshow_detail::ActiveFormats formats;
   int formatChecks = 4;
   ULONGLONG nextFormatCheck = 0;
+
+  // Only native D3D11 shares the decoder's actual device with the renderer.
+  // Never identify a device from a preferred index or the hidden 16x16
+  // composition site alone. NV12 keeps high-depth/HDR paths unchanged.
+  bool rtxEligible(const Settings_t& settings) noexcept {
+    long width = 0, height = 0;
+    if (!settings.bUseD3D11 || !settings.bVPScaling || !settings.VPFmts.bNV12 ||
+        settings.bVPRTXVideoHDR || !videoSettings->GetActive() || !basicVideo || !video ||
+        basicVideo->GetVideoSize(&width, &height) != S_OK || !rtx::supportsSize(width, height)) return false;
+
+    ILAVVideoStatus* rawStatus = nullptr;
+    if (FAILED(video->QueryInterface(IID_ILAVVideoStatus, reinterpret_cast<void**>(&rawStatus))) || !rawStatus)
+      return false;
+    Com<ILAVVideoStatus> decoder(rawStatus);
+    const auto mode = decoder->GetActiveDecoderName();
+    if (!mode || wcscmp(mode, L"d3d11 native")) return false;
+    BSTR device = nullptr;
+    const auto hr = decoder->GetHWAccelActiveDevice(&device);
+    std::unique_ptr<OLECHAR, decltype(&SysFreeString)> name(device, SysFreeString);
+    if (hr != S_OK || !name || !rtx::supportedModel({device, SysStringLen(device)})) return false;
+
+    IEnumPins* rawPins = nullptr;
+    if (FAILED(renderer->EnumPins(&rawPins)) || !rawPins) return false;
+    Com<IEnumPins> pins(rawPins);
+    IPin* nextPin = nullptr;
+    while (pins->Next(1, &nextPin, nullptr) == S_OK) {
+      Com<IPin> pin(nextPin);
+      PIN_DIRECTION direction{};
+      if (FAILED(pin->QueryDirection(&direction)) || direction != PINDIR_INPUT) continue;
+      ID3D11DecoderConfiguration* rawInput = nullptr;
+      if (FAILED(pin->QueryInterface(nativeD3D11InputId, reinterpret_cast<void**>(&rawInput))) || !rawInput)
+        return false;
+      Com<ID3D11DecoderConfiguration> input(rawInput);
+      AM_MEDIA_TYPE type{};
+      if (pin->ConnectionMediaType(&type) != S_OK) return false;
+      const bool nv12 = type.majortype == MEDIATYPE_Video && type.subtype == MEDIASUBTYPE_NV12;
+      CoTaskMemFree(type.pbFormat);
+      if (type.pUnk) type.pUnk->Release();
+      return nv12 && rtxOutput.permitted(playerWindow, input->GetD3D11AdapterIndex(), {device, SysStringLen(device)});
+    }
+    return false;
+  }
+
+  // Graph apartment only. An explicit command revalidates the output and
+  // driver preference even if the last published status is still recent.
+  bool refreshRtx(std::optional<bool> command = {}) noexcept {
+    if (!videoSettings) return false;
+    const auto now = GetTickCount64();
+    if (!command && now < nextRtxCheck) return true;
+    nextRtxCheck = now + 3000;
+    Settings_t current;
+    videoSettings->GetSettings(current);
+    const bool eligible = rtxEligible(current);
+    const bool want = eligible && command.value_or((rtxFlags & rtx::requested) != 0);
+    // The 1440p setting is MPCVR's input-size limit, never a quality level.
+    const int target = want ? SUPERRES_1440p : SUPERRES_Disable;
+    // Do not silently retry an enable that the renderer rejected.
+    if (current.iVPSuperRes != target && (command || !want)) {
+      current.iVPSuperRes = target;
+      videoSettings->SetSettings(current);
+      Settings_t confirmed;
+      videoSettings->GetSettings(confirmed);
+      current = confirmed;
+    }
+    // Readback establishes only the renderer request. MPCVR does not expose
+    // the driver's per-frame execution status over this interface.
+    rtxFlags = eligible ? rtx::available | (want ? rtx::requested : 0u) |
+               (current.iVPSuperRes == SUPERRES_1440p ? rtx::rendererEnabled : 0u) : 0u;
+    return current.iVPSuperRes == target && (!command.value_or(false) || eligible);
+  }
 
   template<class Char, size_t N>
   static void copyFormat(char (&dest)[N], const Char *name) noexcept {
@@ -467,15 +547,16 @@ struct NativeGraph {
               L"Choose hardware resolution classes");
       require(graph->AddFilter(video.get(), L"App-local LAV Video"), L"Add video decoder");
       const HWND target = attachCompositionHost(host);
+      playerWindow = GetAncestor(host, GA_ROOT);
       renderer = loadRenderer(runtime / L"MPCVR" / L"MpcVideoRenderer64.ax");
-      auto rendererSettings = query<IVideoRenderer>(renderer.get(), rendererSettingsId);
+      videoSettings = query<IVideoRenderer>(renderer.get(), rendererSettingsId);
       Settings_t configured;
       configured.bUseD3D11 = true;
       configured.iHdrToggleDisplay = HDRTD_Disabled;
       configured.bVPRTXVideoHDR = false;
       configured.iVPSuperRes = SUPERRES_Disable;
       configured.bHdrLocalToneMapping = false;
-      rendererSettings->SetSettings(configured);
+      videoSettings->SetSettings(configured);
       require(graph->AddFilter(renderer.get(), L"App-local MPC Video Renderer"), L"Add video renderer");
       videoWindow = query<IVideoWindow>(renderer.get(), IID_IVideoWindow);
       basicVideo = query<IBasicVideo>(renderer.get(), IID_IBasicVideo);
@@ -756,7 +837,8 @@ struct NativeGraph {
     case DiscAction::down: return dvdControl->SelectRelativeButton(DVD_Relative_Lower);
     case DiscAction::left: return dvdControl->SelectRelativeButton(DVD_Relative_Left);
     case DiscAction::right: return dvdControl->SelectRelativeButton(DVD_Relative_Right);
-    case DiscAction::open: break;
+    case DiscAction::open:
+    case DiscAction::popup: break;
     }
     return E_INVALIDARG;
   }
@@ -884,6 +966,7 @@ struct Shared {
   Snapshot snapshot;
   TrackList audio, subtitles;
   directshow_detail::ActiveFormats formats;
+  std::uint32_t rtxFlags = 0;
   NavigationChoices navigation;
   std::shared_ptr<text_subtitles::Timeline> textTimeline;
   std::deque<Command> commands;
@@ -917,13 +1000,14 @@ struct Shared {
       CloseHandle(wake);
   }
   void publish(unsigned generationId, Snapshot value, TrackList tracks = {},
-               directshow_detail::ActiveFormats current = {}) {
+               directshow_detail::ActiveFormats current = {}, std::uint32_t rtxReport = 0) {
     std::lock_guard lock(mutex);
     if (generationId != generation.load())
       return;
     snapshot = std::move(value);
     audio = std::move(tracks);
     formats = current;
+    rtxFlags = rtxReport;
   }
   void publishNavigation(unsigned generationId, NavigationChoices choices, TrackList tracks,
                          std::shared_ptr<text_subtitles::Timeline> timeline = {}) {
@@ -972,6 +1056,7 @@ struct Shared {
     navigation = {};
     textTimeline.reset();
     hasVideo = false;
+    rtxFlags = 0;
     workerId = 0;
     cleanupComplete = true;
   }
@@ -1167,6 +1252,10 @@ DWORD WINAPI worker(void *argument) noexcept {
             case Kind::snapshot:
               graph->savePng(command.text);
               break;
+            case Kind::rtx:
+              if (!graph->refreshRtx(command.value != 0))
+                throw std::runtime_error("RTX Video Super Resolution is unavailable for this video or display.");
+              break;
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
             case Kind::testHold:
             case Kind::testSilentGraph:
@@ -1190,7 +1279,7 @@ DWORD WINAPI worker(void *argument) noexcept {
             // A rejected control leaves the graph alive. The next poll still
             // reports its true transport state and any separate EC_ERRORABORT.
             auto origin = failureOrigin(failure,MEDIA_ORIGIN(transportRejected)).warning(diagnostic::Cause::transportRejected);
-            state->diagnosticSink.publish(origin);
+            state->diagnosticSink.publish(origin, diagnostic::Publication::command);
             state->complete(command, Outcome::failed, origin, widen(failure.what()));
           } else {
             graph.reset();
@@ -1214,9 +1303,11 @@ DWORD WINAPI worker(void *argument) noexcept {
             state->publishNavigation(activeGeneration, {}, subtitleCache, graph->textTimeline);
             subtitlesChanged = false;
           }
-          if (snapshot.status == Status::playing || snapshot.status == Status::paused)
+          if (snapshot.status == Status::playing || snapshot.status == Status::paused) {
             graph->sampleFormats();
-          state->publish(activeGeneration, snapshot, trackCache, graph->formats);
+            graph->refreshRtx();
+          }
+          state->publish(activeGeneration, snapshot, trackCache, graph->formats, graph->rtxFlags);
         } catch (const std::exception &failure) {
           graph.reset();
           snapshot.status = Status::error;
@@ -1386,6 +1477,7 @@ public:
       state_->lastApplied.reset();
       state_->audio.reset();
       state_->formats = {};
+      state_->rtxFlags = 0;
       state_->subtitles.reset();
       state_->navigation = {};
       state_->textTimeline.reset();
@@ -1477,6 +1569,19 @@ public:
     return result;
   }
   void rate(double value) override { submitRate(value); }
+  std::uint32_t rtxStatus() const override {
+    std::lock_guard lock(state_->mutex);
+    if (state_->stopping || (state_->snapshot.status != Status::playing &&
+                            state_->snapshot.status != Status::paused)) return 0;
+    return state_->rtxFlags;
+  }
+  CommandAdmission submitRtx(bool enable) override {
+    std::lock_guard lock(state_->mutex);
+    if (!(state_->rtxFlags & rtx::available) || (state_->snapshot.status != Status::playing &&
+                                                state_->snapshot.status != Status::paused))
+      return {Admission::unsupported};
+    return pushLocked({Kind::rtx, {}, enable ? 1.0 : 0.0});
+  }
   directshow_detail::ActiveFormats activeFormats() const {
     std::lock_guard lock(state_->mutex);
     if (state_->stopping || (state_->snapshot.status != Status::playing &&
@@ -1527,6 +1632,8 @@ public:
   bool selectNavigation(NavigationKind kind, int id, int title) override {
     std::lock_guard lock(state_->mutex);
     if (kind == NavigationKind::videoTrack || state_->navigation.interactiveMenu < 0) return false;
+    if (kind == NavigationKind::discMenu &&
+        !navigation::discActionAllowed(id, title, state_->navigation.interactiveMenu, false)) return false;
     Command command{Kind::navigation, {}, static_cast<double>(id)};
     command.navigation = kind;
     command.title = title;

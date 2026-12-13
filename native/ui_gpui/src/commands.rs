@@ -254,6 +254,17 @@ impl MediaApp {
                 fields.push(("Current Windows display", output));
                 fields.push(("Source presentation", presentation));
             }
+            if self.state.supports(Capability::RtxAvailable) {
+                let message = if self.state.supports(Capability::RtxConfigured) {
+                    "Enabled in the renderer. The NVIDIA app controls quality and reports driver activity."
+                } else {
+                    "Available for this video. Turn it on with the VSR button."
+                };
+                fields.push(("RTX Video Super Resolution", message.to_owned()));
+            }
+            if self.is_bluray() && self.navigation.as_ref().is_some_and(Navigation::has_menu) {
+                fields.push(("Disc menu", "Home opens the top menu. P opens the pop-up. Use the arrows and Enter to select.".to_owned()));
+            }
             self.show_properties("Media properties", fields, window, cx);
         }
     }

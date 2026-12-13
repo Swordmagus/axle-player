@@ -11,6 +11,40 @@ int wmain(int argc,wchar_t** argv) {
     auto check=[&](bool ok,const char* name){++checks;std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n';if(!ok)++failures;};
     auto put=[&](const wchar_t* name,const std::string& bytes){std::ofstream f(root/name,std::ios::binary);f<<bytes;};
     auto parse=[&](const wchar_t* name,std::vector<std::wstring>& entries){std::wstring e;entries.clear();return readPlaylist(root/name,entries,e);};
+    {
+        const auto formats = root / L"formats";
+        const auto nested = formats / L"nested";
+        fs::create_directories(nested);
+        for (const auto ext : {L"mp3", L"flac", L"wav", L"m4a", L"aac", L"ogg", L"opus", L"wma",
+                              L"alac", L"aiff", L"MKA", L"mp4", L"mkv", L"avi", L"mov", L"m4v",
+                              L"wmv", L"webm", L"m2ts", L"mts", L"mpg", L"mpeg", L"ts", L"vob",
+                              L"flv", L"ogv", L"3GP", L"Av1", L"srt", L"m3u8", L"txt", L"mp"}) {
+            std::ofstream fixture(formats / (std::wstring(L"sample.") + ext));
+        }
+        Store discovery(root / L"formats-profile");
+        discovery.folders = {formats.wstring()};
+        check(discovery.scan(true).size() == 11 && audioFile(L"track.mKa") &&
+              discovery.scan(false).size() == 17 && mediaFile(L"clip.3gp") && mediaFile(L"clip.AV1") &&
+              !mediaFile(L"clip.m3u8") && !mediaFile(L"clip.srt") && !mediaFile(L"clip.mp"),
+              "28 media extensions agree with import, without treating lists or subtitles as media");
+        std::ofstream(nested / L"sample.mp4");
+        const auto single = discovery.scanDetailed(false);
+        discovery.videoFolders = {nested.wstring()};
+        auto overlap = discovery.scanDetailed(false);
+        check(overlap.files == single.files && overlap.modified == single.modified &&
+              overlap.visited == single.visited && !overlap.truncated && !overlap.errorCount,
+              "a nested video root is not re-enumerated after its parent");
+        discovery.videoFolders.push_back((nested / L"offline").wstring());
+        overlap = discovery.scanDetailed(false);
+        check(overlap.files == single.files && overlap.visited == single.visited && overlap.errorCount == 1,
+              "an unavailable nested location still reports a partial scan");
+        discovery.folders = {nested.wstring()};
+        discovery.videoFolders = {formats.wstring()};
+        overlap = discovery.scanDetailed(false);
+        check(overlap.files == single.files && overlap.modified == single.modified &&
+              overlap.visited == single.visited && !overlap.truncated && !overlap.errorCount,
+              "a configured parent skips already enumerated children without changing ordering");
+    }
     std::vector<std::wstring> entries;
     check(utf16(std::string("\xc3\x28",2)).empty() && utf8(std::wstring(1,wchar_t(0xd800))).empty() &&
           utf16(utf8(L"clip \U0001F3AC"))==L"clip \U0001F3AC","strict Unicode round trip and rejected encodings");

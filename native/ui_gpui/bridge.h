@@ -37,7 +37,7 @@ struct PlaybackState {
 enum class PlaybackAction : std::uint32_t {
     play, pause, stop, seek, back10, forward30, volume, mute, rate,
     audioTrack, subtitleTrack, subtitleFile, snapshot, nextFrame,
-    previousChapter, nextChapter, rendererSettings, audioDelay, subtitleDelay
+    previousChapter, nextChapter, rendererSettings, audioDelay, subtitleDelay, rtxSuperResolution
 };
 
 using TrackVisitor = void (*)(void*, std::int32_t, const wchar_t*, std::size_t, bool);
@@ -91,6 +91,8 @@ __declspec(dllexport) void mp_destroy(Playback*) noexcept;
 __declspec(dllexport) bool mp_set_mpc_runtime(Playback*, const wchar_t* directory) noexcept;
 __declspec(dllexport) bool mp_open(Playback*, const wchar_t* media, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_open_disc(Playback*, const wchar_t* folder, const wchar_t* engine) noexcept;
+// Explicit, user-initiated live preview only. 1 = video camera, 2 = desktop.
+__declspec(dllexport) bool mp_preview_capture(Playback*, std::uint32_t kind) noexcept;
 __declspec(dllexport) bool mp_switch(Playback*, const wchar_t* engine) noexcept;
 __declspec(dllexport) bool mp_poll(Playback*, PlaybackState*) noexcept;
 __declspec(dllexport) bool mp_native_diagnostic(Playback*, bool current, std::uint64_t after, NativeDiagnosticRecord*) noexcept;

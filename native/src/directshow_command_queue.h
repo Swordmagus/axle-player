@@ -21,6 +21,7 @@ enum class Kind {
   navigation,
   chapter,
   resize,
+  rtx,
   snapshot
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
   ,
@@ -97,6 +98,7 @@ inline const wchar_t* operationName(Kind kind) noexcept {
     case Kind::navigation: return L"navigation";
     case Kind::chapter: return L"chapter selection";
     case Kind::resize: return L"video resize";
+    case Kind::rtx: return L"RTX Video Super Resolution";
     case Kind::snapshot: return L"snapshot";
     default: return L"";
   }

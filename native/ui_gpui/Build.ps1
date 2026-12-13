@@ -91,6 +91,16 @@ $rustInputs=@(foreach ($source in $PSScriptRoot,$client) {
     }
 })
 
+# Rust include! resolves the same relative path in both source and staged trees.
+# Clang already tracks the table in the bridge input closure. Validate its
+# staged copy alongside the Rust files without adding a duplicate receipt key.
+$extensionTable=Join-Path $NativeSource 'src/library_extensions.h'
+$tableTarget=Join-Path $BuildRoot 'native/src/library_extensions.h'
+$stagedRust[$extensionTable]=$tableTarget
+if ($extensionTable -ne $tableTarget) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $tableTarget) | Out-Null
+    Copy-Item -LiteralPath $extensionTable -Destination $tableTarget
+}
 $clang=Join-Path $LlvmMinGw 'clang++.exe'
 $ffmpeg=Join-Path $SharedProject 'upstream/mpc-hc/src/thirdparty/LAVFilters/src/ffmpeg'
 $ffmpegConfig=Join-Path $BuildRoot 'ffmpeg-headers'

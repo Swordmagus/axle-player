@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -99,7 +101,7 @@ impl SelectedPlaylist {
 
 pub struct VideoFolder {
     pub path: PathBuf,
-    pub parent: Option<PathBuf>,
+    parent: Option<usize>,
     pub title: String,
     pub count: usize,
 }
@@ -114,7 +116,7 @@ pub struct BrowserData {
     pub videos: Vec<MediaItem>,
     pub locations: [Vec<PathBuf>; 2],
     pub playlists: Vec<PathBuf>,
-    pub video_folders: Vec<VideoFolder>,
+    pub video_folders: folders::Index,
 }
 
 pub struct Browser {
@@ -199,29 +201,15 @@ impl Browser {
         }
     }
 
-    pub fn visible(&self, page: Page, item: &MediaItem, query: &str) -> bool {
-        item.matches(query)
-            && (page != Page::Videos
-                || !self.folders
-                || self.folder.as_ref().is_some_and(|folder| {
-                    item.path
-                        .parent()
-                        .is_some_and(|parent| same_folder(parent, folder))
-                }))
-    }
-
-    pub fn visible_folders(&self, query: &str) -> Vec<usize> {
+    fn visible_folders(&self, current: Option<usize>, query: &str) -> Vec<usize> {
+        if self.folder.is_some() && current.is_none() { return Vec::new(); }
         let mut folders = self
             .data
             .video_folders
             .iter()
             .enumerate()
             .filter_map(|(index, folder)| {
-                let at_level = match (&self.folder, &folder.parent) {
-                    (None, None) => true,
-                    (Some(current), Some(parent)) => same_folder(current, parent),
-                    _ => false,
-                };
+                let at_level = current == folder.parent;
                 (at_level && (query.is_empty() || folder.title.to_lowercase().contains(query)))
                     .then_some(index)
             })
@@ -267,34 +255,24 @@ impl Browser {
             return Vec::new();
         };
         match card {
-            LibraryCard::Folder(_) => self
-                .data
-                .videos
-                .iter()
-                .filter(|item| in_folder(&item.path, path))
-                .map(|item| item.path.clone())
-                .collect(),
+            LibraryCard::Folder(row) => {
+                let folders = &self.data.video_folders;
+                let selected = folders.descendants([row.index]);
+                self.data.videos.iter()
+                    .filter(|item| folders.media_parent(&item.path).is_some_and(|id| selected[id]))
+                    .map(|item| item.path.clone())
+                    .collect()
+            }
             LibraryCard::Media(_) => vec![path.to_owned()],
         }
     }
 
     pub fn parent_folder(&self) -> Option<PathBuf> {
         let current = self.folder.as_ref()?;
-        self.data
-            .video_folders
-            .iter()
-            .find(|folder| same_folder(&folder.path, current))?
-            .parent
-            .clone()
+        let folders = &self.data.video_folders;
+        let parent = folders[folders.find(current)?].parent?;
+        Some(folders[parent].path.clone())
     }
-}
-
-fn in_folder(path: &Path, folder: &Path) -> bool {
-    path.starts_with(folder)
-        || path
-            .ancestors()
-            .skip(1)
-            .any(|parent| same_folder(parent, folder))
 }
 
 impl Browser {
@@ -362,7 +340,7 @@ impl MediaApp {
                         .map(|item| (item.path.clone(), item.modified)),
                     LibraryCard::Folder(_) => None,
                 }).take(durations::MAX_VISIBLE).collect();
-                browser.durations.viewport(visible);
+                browser.durations.publish(visible, Instant::now());
                 view.probe_durations(cx);
             });
         });
@@ -376,11 +354,15 @@ impl MediaApp {
         if self.browser.pending_viewport.is_some() {
             return;
         }
-        while let Some((path, modified)) = self.browser.durations.next(Instant::now()) {
+        while let Some((path, modified, cancelled)) = self.browser.durations.next(Instant::now()) {
             let runtime = self.options.runtime.clone();
             cx.spawn(async move |view, cx| {
                 let (path, duration) = cx.background_executor().spawn(async move {
-                    let duration = library::duration(&runtime, &path);
+                    let duration = if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        None
+                    } else {
+                        library::duration(&runtime, &path)
+                    };
                     (path, duration)
                 }).await;
                 let _ = view.update(cx, |view, cx| {
@@ -412,6 +394,11 @@ impl MediaApp {
     // their decoded pixels and GPUI atlas entries once, on the transition.
     // A later return requests the same source-quality thumbnails on demand.
     pub(crate) fn sync_library_cache(&mut self, cx: &mut Context<Self>) {
+        if self.now_playing || !matches!(self.page, Page::Music | Page::Videos)
+            || self.browser.visible_cards(self.page, &self.library_query).len() == 0
+        {
+            self.browser.clear_viewport();
+        }
         if self.browser.caches_parked == self.now_playing {
             return;
         }
@@ -420,6 +407,7 @@ impl MediaApp {
             return;
         }
         self.browser.release_projections();
+        self.trace_thumbnails();
         // Do not permit an old thumbnail task to publish if the user switches
         // pages again while it runs. Its slot stays occupied until completion.
         self.thumbnail_requests.epoch = self.thumbnail_requests.epoch.wrapping_add(1);
@@ -524,10 +512,7 @@ impl MediaApp {
                         browser.selected.retain(|path| present.contains(path));
                     }
                     if browser.folder.as_ref().is_some_and(|path| {
-                        !data
-                            .video_folders
-                            .iter()
-                            .any(|folder| same_folder(&folder.path, path))
+                        data.video_folders.find(path).is_none()
                     }) {
                         browser.folder = None;
                         browser.selected.clear();
@@ -583,26 +568,7 @@ impl MediaApp {
     }
 
     pub(crate) fn library_selection(&self, only_selected: bool) -> Vec<PathBuf> {
-        let folders = if self.page == Page::Videos && self.browser.folders {
-            self.browser
-                .visible_folders(&self.library_query)
-                .into_iter()
-                .map(|index| self.browser.data.video_folders[index].path.as_path())
-                .filter(|path| !only_selected || self.browser.selected.contains(*path))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        self.browser
-            .items(self.page)
-            .iter()
-            .filter(|item| {
-                (self.browser.visible(self.page, item, &self.library_query)
-                    && (!only_selected || self.browser.selected.contains(&item.path)))
-                    || folders.iter().any(|path| in_folder(&item.path, path))
-            })
-            .map(|item| item.path.clone())
-            .collect()
+        self.browser.selection(self.page, &self.library_query, only_selected)
     }
 
     pub(crate) fn select_all_visible(&mut self) {

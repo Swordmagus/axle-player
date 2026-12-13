@@ -214,7 +214,11 @@ mod tests {
             assert_eq!(edit.bytes(edit.utf16(range.clone())), range);
         }
         assert_eq!(edit.bytes(2..3), 1..5);
-        assert_eq!(edit.bytes(999..1), edit.text.len()..edit.text.len());
+        // Windows can report an invalid, backward UTF-16 selection. These
+        // are offsets from a platform callback, never an iteration range.
+        for (start, end) in [(999, 1), (usize::MAX, 0)] {
+            assert_eq!(edit.bytes(start..end), edit.text.len()..edit.text.len());
+        }
     }
 
     #[test]

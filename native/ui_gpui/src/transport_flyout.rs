@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+
+use media_player_client::popup_windows::{self as native, Point, Rect};
+
 use std::{
     env, fs,
     io::{self, Write},
@@ -386,8 +390,7 @@ pub(super) fn hover(
     };
     // Respect the user's Windows submenu delay. The task belongs to this
     // uninterrupted hover and is cancelled on exit, keyboard input or dismissal.
-    let mut milliseconds = 400u32;
-    unsafe { SystemParametersInfoW(0x006a, 0, (&raw mut milliseconds).cast(), 0); }
+    let milliseconds = native::submenu_delay_ms();
     view.menu_bar.hover_timer = Some(cx.spawn(async move |_, cx| {
         cx.background_executor().timer(std::time::Duration::from_millis(milliseconds.into())).await;
         let _ = owner.update(cx, |view, window, cx| {
@@ -501,7 +504,7 @@ impl Render for Pane {
                 spec.selected = pane.selected;
             } else {
                 if self.shown && let Some(id) = hwnd(window) {
-                    unsafe { ShowWindow(id, 0); }
+                    native::hide(id);
                     self.shown = false;
                 }
                 return div().into_any_element();
@@ -522,8 +525,8 @@ impl Render for Pane {
                         || !owner.read(cx).menu_instance(key.0, key.1) {
                         return;
                     }
+                    if !native::show_inactive(id) { return; } // await_first_paint handles failure.
                     pane.shown = true;
-                    unsafe { ShowWindow(id, 4); } // SW_SHOWNOACTIVATE
                     if owner.read(cx).options.trace.is_some() {
                         owner.read(cx).options.record(&format!(
                             "transport-popup-show {} hwnd {id:x} generation {} request-us {}",
@@ -561,43 +564,6 @@ impl Render for Pane {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct MonitorInfo {
-    bytes: u32,
-    monitor: Rect,
-    work: Rect,
-    flags: u32,
-}
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut std::ffi::c_void, flags: u32) -> i32;
-    fn GetForegroundWindow() -> isize;
-    fn PostMessageW(hwnd: isize, message: u32, w: usize, l: isize) -> i32;
-    fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
-    fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
-    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
-    fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
-    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
-    fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32)
-    -> i32;
-    fn GetWindow(hwnd: isize, which: u32) -> isize;
-    fn ShowWindow(hwnd: isize, show: i32) -> i32;
-}
 fn hwnd(window: &Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(raw) => Some(raw.hwnd.get()),
@@ -610,18 +576,16 @@ fn client_to_monitor(
     trigger: Bounds<gpui::Pixels>,
     scale: f32,
 ) -> Option<(Point, Rect)> {
-    let mut origin = Point::default();
-    if hwnd == 0 || scale <= 0.0 || !scale.is_finite()
-        || unsafe { ClientToScreen(hwnd as isize, &mut origin) } == 0
-    {
+    if scale <= 0.0 || !scale.is_finite() {
         return None;
     }
+    let origin = native::client_origin(hwnd as isize)?;
     let device = |value: gpui::Pixels| (f32::from(value) * scale).round() as i32;
     let rect = Rect {
-        left: origin.x + device(trigger.left()),
-        top: origin.y + device(trigger.top()),
-        right: origin.x + device(trigger.right()),
-        bottom: origin.y + device(trigger.bottom()),
+        left: origin.x.checked_add(device(trigger.left()))?,
+        top: origin.y.checked_add(device(trigger.top()))?,
+        right: origin.x.checked_add(device(trigger.right()))?,
+        bottom: origin.y.checked_add(device(trigger.bottom()))?,
     };
     Some((origin, rect))
 }
@@ -641,35 +605,6 @@ pub(super) fn client_work_area(
     ))
 }
 
-impl Rect {
-    fn work_for(self) -> Option<Rect> {
-        let mut info = MonitorInfo {
-            bytes: std::mem::size_of::<MonitorInfo>() as u32,
-            ..Default::default()
-        };
-        unsafe { (GetMonitorInfoW(MonitorFromRect(&self, 2), &mut info) != 0).then_some(info.work) }
-    }
-    fn place(self, window: isize, initial_owner_topmost: Option<bool>) -> bool {
-        // Set the owner's z-band once. Moving an open pane must preserve focus
-        // and the stacking order of all its siblings and its owner.
-        let (after, flags) = if let Some(topmost) = initial_owner_topmost {
-            (if topmost { -1 } else { -2 }, 0x10 | 0x20 | 0x200)
-        } else {
-            (0, 0x10 | 0x4 | 0x200) // NOACTIVATE | NOZORDER | NOOWNERZORDER
-        };
-        unsafe {
-            SetWindowPos(
-                window,
-                after,
-                self.left,
-                self.top,
-                self.right - self.left,
-                self.bottom - self.top,
-                flags,
-            ) != 0
-        }
-    }
-}
 // Windows validates a reentrant WM_PAINT without drawing, and the normal
 // display-link invalidation cannot wake a hidden popup. Keep this single
 // outstanding presentation request alive until the first populated frame,
@@ -691,7 +626,7 @@ fn await_first_paint(
                 {
                     return None;
                 }
-                let hwnd = hwnd(popup)?;
+                let Some(hwnd) = hwnd(popup) else { return Some(false) };
                 if retry == 0 && let Some(view) = pane.view.upgrade()
                     && view.read(cx).options.trace.is_some()
                 {
@@ -700,14 +635,16 @@ fn await_first_paint(
                     ));
                 }
                 popup.refresh();
-                Some(retry < 24 && unsafe { PostMessageW(hwnd, 0x000f, 0, 0) } != 0)
+                Some(retry < 24 && native::request_paint(hwnd))
             });
             match pending {
                 Ok(Some(true)) => {}
-                Ok(Some(false)) => {
+                Ok(Some(false)) | Err(_) => {
                     let _ = owner.update(cx, |view, _, cx| {
                         if view.transport_windows.panes.get(spec.depth).is_some_and(|p|
                             p.handle == handle && p.spec.group == spec.group && p.spec.opened_at == spec.opened_at)
+                            && view.open_panes().nth(spec.depth).is_some_and(|p|
+                                p.menu == spec.group && p.opened_at == spec.opened_at)
                         {
                             view.options.record("transport-popup native first frame unavailable; using in-client menus");
                             view.fallback_transport_windows(cx);
@@ -715,40 +652,27 @@ fn await_first_paint(
                     });
                     return;
                 }
-                _ => return,
+                Ok(None) => return,
             }
         }
     }).detach();
 }
 
-fn attach_popup(pane: isize, owner: isize, rect: Rect) -> bool {
-    // The toolkit's generic PopUp is a global topmost window. Establish its
-    // native owner and make it nonactivating before showing it for the first time.
-    let owner_topmost = unsafe {
-        let topmost = GetWindowLongPtrW(owner, -20) & 8 != 0; // WS_EX_TOPMOST
-        SetWindowLongPtrW(pane, -8, owner); // GWLP_HWNDPARENT, top-level owner
-        if GetWindow(pane, 4) != owner {
-            return false;
-        }
-        let style = GetWindowLongPtrW(pane, -16);
-        SetWindowLongPtrW(pane, -16, (style & !0x00cf0000) | 0x80000000u32 as isize);
-        let extended = GetWindowLongPtrW(pane, -20);
-        SetWindowLongPtrW(pane, -20, (extended & !0x00040000) | 0x08000080);
-        // This HWND stays at its final bounds during the reveal. A DWM
-        // outline or shadow would expose that rectangle ahead of the menu.
-        // GPUI paints the themed outline, rounded surface and rows together.
-        let disable_nonclient = 1u32; // DWMNCRP_DISABLED
-        let no_border = 0xffff_fffeu32; // DWMWA_COLOR_NONE on Windows 11
-        let _ = DwmSetWindowAttribute(pane, 2, &disable_nonclient, 4);
-        let _ = DwmSetWindowAttribute(pane, 34, &no_border, 4);
-        topmost
-    };
-    rect.place(pane, Some(owner_topmost))
+// The test switch reaches the same cleanup and fallback path as an owner
+// attachment failure, while leaving the newly created pane hidden.
+fn try_attach(inject_failure: bool, attach: impl FnOnce() -> bool) -> bool {
+    !inject_failure && attach()
 }
 
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, data: *const u32, len: u32) -> i32;
+// Back renews the invocation generation, but preserves the root opening
+// clock. A failed native host must not return halfway through this menu.
+#[derive(Clone, Copy, PartialEq)]
+struct Opening(Menu, Instant);
+
+impl From<crate::OpenPane> for Opening {
+    fn from(pane: crate::OpenPane) -> Self {
+        Self(pane.menu, pane.opened_at)
+    }
 }
 
 struct Hosted {
@@ -763,12 +687,13 @@ pub(super) struct Windows {
     panes: Vec<Hosted>,
     owner: Option<WindowHandle<MediaApp>>,
     owner_was_active: bool,
-    failed: Option<u64>,
+    failed: Option<Opening>,
     measured: Option<(u64, Menu, f32)>,
 }
 impl Windows {
     pub(super) fn is_empty(&self) -> bool {
-        self.panes.is_empty()
+        // An in-client fallback still belongs to this activation session.
+        self.panes.is_empty() && self.failed.is_none()
     }
     pub(super) fn owner_for(&self, window: &Window) -> Option<WindowHandle<MediaApp>> {
         (window.window_handle().downcast::<Pane>().is_some())
@@ -778,9 +703,7 @@ impl Windows {
     fn truncate(&mut self, count: usize, cx: &mut App) {
         for pane in self.panes.drain(count..).rev() {
             gpui_windows::set_video_scene(pane.hwnd as usize, None);
-            unsafe {
-                ShowWindow(pane.hwnd, 0);
-            }
+            native::hide(pane.hwnd);
             let _ = pane
                 .handle
                 .update(cx, |_, window, _| window.remove_window());
@@ -790,31 +713,37 @@ impl Windows {
         self.truncate(0, cx);
         self.owner = None;
         self.owner_was_active = false;
+        self.failed = None;
         self.measured = None;
     }
     pub(super) fn lost_activation(&mut self, owner: isize) -> bool {
-        let front = unsafe { GetForegroundWindow() };
+        self.observe_foreground(owner, native::foreground())
+    }
+    fn observe_foreground(&mut self, owner: isize, front: isize) -> bool {
+        if front == 0 { return false; }
         if front == owner || self.panes.iter().any(|pane| pane.hwnd == front) {
             self.owner_was_active = true;
             false
         } else {
-            self.owner_was_active && front != 0
+            self.owner_was_active
         }
     }
 }
 
 impl MediaApp {
-    fn transport_root_generation(&self) -> u64 {
-        self.menu_parents.first().map_or(self.menu_generation, |p| p.generation)
-    }
-
     pub(super) fn transport_fallback_required(&self) -> bool {
-        self.transport_windows.failed == Some(self.transport_root_generation())
+        self.open_panes().next().is_some_and(|root|
+            self.transport_windows.failed == Some(Opening::from(root)))
     }
 
     fn fallback_transport_windows(&mut self, cx: &mut Context<Self>) {
-        self.transport_windows.failed = Some(self.transport_root_generation());
-        self.transport_windows.close(cx);
+        let root = self.open_panes().next().map(Opening::from);
+        // Keep menu state, focus history and foreground tracking on the
+        // owner. Only the native views and their layout cache are retired.
+        self.transport_windows.truncate(0, cx);
+        self.transport_windows.owner = None;
+        self.transport_windows.measured = None;
+        self.transport_windows.failed = root;
         cx.notify();
     }
 
@@ -831,6 +760,7 @@ impl MediaApp {
         if self.transport_fallback_required() {
             return;
         }
+        self.transport_windows.failed = None;
         let Some(trigger) = crate::controls::menu_anchor_bounds(self, root, window) else {
             self.fallback_transport_windows(cx);
             return;
@@ -959,16 +889,20 @@ impl MediaApp {
                 let moved = pane.rect != rect;
                 let replacing = (pane.spec.group, pane.spec.opened_at) != (spec.group, spec.opened_at);
                 if replacing && moved {
-                    unsafe { ShowWindow(pane.hwnd, 0); }
+                    native::hide(pane.hwnd);
                 }
                 if moved {
-                    rect.place(pane.hwnd, None);
+                    if !rect.reposition(pane.hwnd) {
+                        self.options.record("transport-popup native placement failed; using in-client menus");
+                        self.fallback_transport_windows(cx);
+                        return;
+                    }
                     pane.rect = rect;
                 }
                 if moved || pane.spec != spec || pane.hot != hot {
                     pane.spec = spec;
                     pane.hot = hot;
-                    let _ = pane.handle.update(cx, |pane, popup, cx| {
+                    let updated = pane.handle.update(cx, |pane, popup, cx| {
                         pane.spec = spec;
                         pane.extent = extent;
                         if replacing {
@@ -982,6 +916,11 @@ impl MediaApp {
                         }
                         cx.notify();
                     });
+                    if updated.is_err() || (replacing && !native::request_paint(pane.hwnd)) {
+                        self.options.record("transport-popup native update failed; using in-client menus");
+                        self.fallback_transport_windows(cx);
+                        return;
+                    }
                     if replacing {
                         if self.options.trace.is_some() {
                             self.options.record(&format!(
@@ -989,7 +928,6 @@ impl MediaApp {
                                 pane.hwnd
                             ));
                         }
-                        unsafe { PostMessageW(pane.hwnd, 0x000f, 0, 0); } // WM_PAINT
                         await_first_paint(pane.handle, spec, owner, cx);
                     }
                 }
@@ -1028,7 +966,7 @@ impl MediaApp {
                 let attached = pane.ok().and_then(|handle| {
                     let result = handle.update(cx, |pane, popup, cx| {
                         let id = hwnd(popup)?;
-                        if !attach_popup(id, self.hwnd as isize, rect) {
+                        if !try_attach(self.options.test_popup_failure, || native::attach(id, self.hwnd as isize, rect)) {
                             return None;
                         }
                         // Only the rounded exterior is transparent. The shared
@@ -1039,11 +977,11 @@ impl MediaApp {
                         popup.bounds_changed(cx);
                         pane.ready = true;
                         cx.notify();
-                        let posted = unsafe { PostMessageW(id, 0x000f, 0, 0) }; // WM_PAINT
-                        if posted == 0 {
+                        let posted = native::request_paint(id);
+                        if !posted {
                             gpui_windows::set_video_scene(id as usize, None);
                         }
-                        (posted != 0).then_some(id)
+                        posted.then_some(id)
                     });
                     if let Ok(Some(id)) = result {
                         Some((handle, id))
@@ -1085,6 +1023,41 @@ impl MediaApp {
         if changed {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn injected_failure_never_attaches_a_native_window() {
+        let mut calls = 0;
+        let mut attach = || { calls += 1; true };
+        assert!(!try_attach(true, &mut attach));
+        assert!(try_attach(false, &mut attach));
+        assert_eq!(calls, 1);
+        assert!(!try_attach(false, || false));
+    }
+
+    #[test]
+    fn fallback_survives_back_and_selection_until_a_new_opening() {
+        let first = crate::OpenPane {
+            menu: Menu::Languages, opened_at: Instant::now(), generation: 7, selected: None,
+        };
+        let back = crate::OpenPane { generation: 9, selected: Some(1), ..first };
+        let reopened = crate::OpenPane {
+            opened_at: first.opened_at + std::time::Duration::from_millis(1), ..back
+        };
+        let mut windows = Windows { failed: Some(Opening::from(first)), ..Windows::default() };
+        assert!(!windows.is_empty());
+        assert!(windows.failed == Some(Opening::from(back)));
+        assert!(windows.failed != Some(Opening::from(reopened)));
+        assert!(windows.failed != Some(Opening::from(crate::OpenPane { menu: Menu::Speed, ..back })));
+        assert!(!windows.observe_foreground(19, 31));
+        assert!(!windows.observe_foreground(19, 19));
+        assert!(!windows.observe_foreground(19, 0));
+        assert!(windows.observe_foreground(19, 31));
     }
 }
 

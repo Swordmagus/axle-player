@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     ops::Range,
     sync::{Arc, OnceLock},
@@ -146,6 +148,18 @@ pub fn video_tabs(view: &MediaApp, cx: &Context<MediaApp>) -> Stateful<Div> {
         )
 }
 
+// tiny-skia produces premultiplied RGBA. GPUI's atlas takes straight BGRA.
+fn illustration_bgra(bytes: &mut [u8]) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        if let Some(alpha) = std::num::NonZeroU16::new(u16::from(pixel[3])) {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * 255 / alpha).min(255) as u8;
+            }
+        }
+        pixel.swap(0, 2);
+    }
+}
+
 fn gradient_art(page: Page) -> Arc<RenderImage> {
     static IMAGES: OnceLock<[Arc<RenderImage>; 3]> = OnceLock::new();
     let images = IMAGES.get_or_init(|| {
@@ -163,15 +177,7 @@ fn gradient_art(page: Page) -> Arc<RenderImage> {
             let mut pixels = resvg::tiny_skia::Pixmap::new(320, 320).expect("library illustration");
             resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
             let mut bytes = pixels.take();
-            for pixel in bytes.chunks_exact_mut(4) {
-                let alpha = u16::from(pixel[3]);
-                if alpha > 0 {
-                    for channel in &mut pixel[..3] {
-                        *channel = (u16::from(*channel) * 255 / alpha).min(255) as u8;
-                    }
-                }
-                pixel.swap(0, 2);
-            }
+            illustration_bgra(&mut bytes);
             let image = image::RgbaImage::from_raw(320, 320, bytes).expect("320 pixel illustration");
             Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
         })
@@ -1932,6 +1938,13 @@ pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
 #[cfg(test)]
 mod library_layout_tests {
     use super::*;
+
+    #[test]
+    fn illustration_channels_keep_alpha_rounding_and_saturation() {
+        let mut pixels = [12, 34, 56, 0, 1, 64, 130, 128, 11, 32, 250, 255];
+        illustration_bgra(&mut pixels);
+        assert_eq!(pixels, [56, 34, 12, 0, 255, 127, 1, 128, 250, 32, 11, 255]);
+    }
 
     #[test]
     fn recorded_wide_gallery_keeps_an_incomplete_last_column() {

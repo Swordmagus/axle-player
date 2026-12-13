@@ -119,7 +119,11 @@ impl MediaApp {
             return self.composition_key(key, window, cx);
         }
         match key {
+            "enter" if !event.is_held && self.open_media.is_some() =>
+                self.media_action(crate::open_media::Action::Submit, window, cx),
             "enter" if !event.is_held => self.submit_entry(window, cx),
+            "escape" if self.open_media.is_some() =>
+                self.media_action(crate::open_media::Action::Cancel, window, cx),
             "escape" => self.close_entry(window, cx),
             _ => return self.edit_key(event, window, cx),
         }

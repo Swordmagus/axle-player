@@ -83,12 +83,17 @@ def rust_count(group, text):
     return passed, "tests"
 
 
-def run_cpp(source, folder, clang, execute, shared):
+def run_cpp(source, folder, clang, execute, shared, bdj=None):
     name = source.stem
     exe = folder / f"{name}.exe"
     flags = ["-std=c++20", "-O1", "-static", "-DUNICODE", "-D_UNICODE", "-fms-extensions",
              "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-DNTDDI_VERSION=0x0A00000B"]
     sources, args = [source], []
+    if name == "bdj_worker_tests":
+        if not bdj or not bdj.is_dir():
+            raise FileNotFoundError("A full menu-capable release with the pinned bdj directory is required")
+        flags.extend(["-municode", "-I", NATIVE / "src"])
+        args.append(bdj)
     if name in ("scrub_preview_test", "library_tests"):
         flags.append("-municode")
         args.append(folder)
@@ -175,7 +180,7 @@ def main():
     groups = json.loads(MANIFEST.read_text())["groups"]
     found = discover()
     selected = {"manifest": set(), "native": {"cpp"}, "contracts": {"cpp", "python", "client"},
-                "application": {"application"}, "all": {"cpp", "python", "client", "application"}}[args.scope]
+                "application": {"application"}, "all": {"cpp", "python", "client", "application", "bdj", "rust-standalone"}}[args.scope]
     report = dict(scope=args.scope, status="incomplete", groups={}, manifest=sha(MANIFEST), driver=sha(__file__),
                   discovered=sorted(found), inputs={}, results=[])
     def save():
@@ -235,7 +240,7 @@ def main():
             if report["groups"][name] != "pending":
                 continue
             state = "passed"
-            cases = [NATIVE / file for file in group["files"]] if runner in {"cpp", "python"} else [None]
+            cases = [NATIVE / file for file in group["files"]] if runner in {"cpp", "python", "bdj", "rust-standalone"} else [None]
             for source in cases:
                 case = source.stem if source else name
                 folder = out / case
@@ -258,8 +263,21 @@ def main():
 
                 try:
                     llvm = args.llvm.resolve()
-                    if runner == "cpp":
-                        count, unit = run_cpp(source, folder, llvm / "clang++.exe", execute, shared)
+                    if runner in ("cpp", "bdj"):
+                        bdj = None
+                        if runner == "bdj":
+                            pin(NATIVE / "src/vlc_worker.cpp")
+                            bdj = runtime.parent / "bdj"
+                        count, unit = run_cpp(source, folder, llvm / "clang++.exe", execute, shared, bdj)
+                    elif runner == "rust-standalone":
+                        pin(HERE / "src/source_route/pending.rs")
+                        exe = folder / "delayed_route.exe"
+                        execute("compile", ["rustc", "--edition=2024", "--test", source,
+                                           "--target", TARGET, "-C", "link-self-contained=no",
+                                           "-C", f"linker={llvm / 'x86_64-w64-mingw32-clang.exe'}", "-o", exe])
+                        text = execute("test", [exe, "--test-threads=1"])
+                        group_with_scheduler = dict(group, files=group["files"] + ["ui_gpui/src/source_route/pending.rs"])
+                        count, unit = rust_count(group_with_scheduler, text)
                     elif runner == "python":
                         count, unit = run_python(source, folder, llvm / "clang++.exe", execute, bridge)
                     else:

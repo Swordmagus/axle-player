@@ -7,8 +7,32 @@ use std::{
     rc::Rc,
 };
 
-// The native subtitle decoder limits a canvas to 4096 x 2304, with at most
-// 32 regions and that many pixels in total. Thumbnails fit within 512 x 512.
+// Reject malformed callback spans before creating references. The native caller
+// still has to guarantee provenance, initialized storage and exclusive access
+// to the context for the duration of each synchronous callback.
+fn readable_span<T>(data: *const T, count: usize) -> bool {
+    !data.is_null()
+        && data.is_aligned()
+        && count.checked_mul(size_of::<T>()).is_some_and(|bytes| {
+            bytes <= isize::MAX as usize && data.addr().checked_add(bytes).is_some()
+        })
+}
+
+fn numeric_action(action: Action, value: f64) -> bool {
+    value.is_finite()
+        && match action {
+            Action::SubtitleFile | Action::Snapshot => false,
+            Action::AudioTrack | Action::SubtitleTrack => {
+                value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value)
+            }
+            Action::RtxSuperResolution => value == 0.0 || value == 1.0,
+            _ => true,
+        }
+}
+
+/// # Safety
+/// The bridge supplies the original, exclusively borrowed region vector and
+/// a distinct BGRA allocation valid for the entire callback. Neither escapes.
 unsafe extern "C" fn collect_image(
     output: *mut c_void,
     x: u32,
@@ -19,8 +43,9 @@ unsafe extern "C" fn collect_image(
     length: usize,
 ) {
     const MAX_BYTES: usize = 4096 * 2304 * 4;
-    if output.is_null()
-        || bytes.is_null()
+    let output = output.cast::<Vec<BitmapRegion>>();
+    if !readable_span(output, 1)
+        || !readable_span(bytes, length)
         || width == 0
         || height == 0
         || width > 4096
@@ -31,12 +56,14 @@ unsafe extern "C" fn collect_image(
     {
         return;
     }
-    // mp_thumbnail and mp_subtitle_picture call this visitor synchronously.
-    let output = unsafe { &mut *output.cast::<Vec<BitmapRegion>>() };
+    // SAFETY: both image calls pass a local Vec<BitmapRegion> and visit it serially.
+    let output = unsafe { &mut *output };
     if output.len() >= 32 || output.iter().map(|r| r.bgra.len()).sum::<usize>() > MAX_BYTES - length
     {
         return;
     }
+    // SAFETY: the native vector holds initialized pixels for this checked span.
+    // Copy them while the native allocation is still alive.
     let bgra = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
     output.push(BitmapRegion {
         x,
@@ -47,6 +74,9 @@ unsafe extern "C" fn collect_image(
     });
 }
 
+/// Sole owner of one native Playback allocation. Every session method borrows
+/// this owner until the bridge returns. Shutdown requests leave it allocated.
+/// The Rc marker also keeps destruction on the window's creating thread.
 pub struct Player {
     handle: NonNull<c_void>,
     // The subclass and controller must be used and dropped on the window thread.
@@ -82,10 +112,11 @@ impl Player {
     /// Opt-in diagnostics for the current generation. No track labels or file names.
     pub fn active_formats(&self, generation: u64) -> Option<ActiveFormats> {
         let mut raw = std::mem::MaybeUninit::<RawFormats>::uninit();
+        // SAFETY: the live session writes only to this aligned repr(C) output.
         if !unsafe { mp_active_formats(self.handle.as_ptr(), generation, raw.as_mut_ptr()) } {
             return None;
         }
-        // The bridge initializes the entire structure on success.
+        // SAFETY: mp_active_formats zeroes all fields before filling them on success.
         let raw = unsafe { raw.assume_init() };
         let name = |data: &[u8]| {
             let end = data.iter().position(|&v| v == 0)?;
@@ -108,11 +139,17 @@ impl Player {
     }
 
     pub fn new(window: usize, runtime: &Path, worker: &Path) -> Result<Self, &'static str> {
+        if window == 0 {
+            return Err("Playback requires a window");
+        }
         if !runtime.join("runtimes").is_dir() {
             return Err("The playback runtimes are missing");
         }
         let runtime = wide(runtime)?;
         let worker = wide(worker)?;
+        // SAFETY: the HWND is an opaque Win32 token, never dereferenced as Rust
+        // memory. The bridge checks subclass installation, copies both terminated
+        // paths and returns either null or a new exclusively owned Playback.
         let handle = unsafe { mp_create(window as *mut c_void, runtime.as_ptr(), worker.as_ptr()) };
         Ok(Self {
             handle: NonNull::new(handle).ok_or("Could not initialize playback")?,
@@ -124,6 +161,7 @@ impl Player {
         let Ok(directory) = wide(directory) else {
             return false;
         };
+        // SAFETY: the live controller copies the terminated runtime path during this call.
         unsafe { mp_set_mpc_runtime(self.handle.as_ptr(), directory.as_ptr()) }
     }
 
@@ -131,6 +169,7 @@ impl Player {
         let (Ok(path), Ok(engine)) = (wide(path), wide(engine.id())) else {
             return false;
         };
+        // SAFETY: the controller copies both terminated paths before async dispatch.
         unsafe { mp_open(self.handle.as_ptr(), path.as_ptr(), engine.as_ptr()) }
     }
 
@@ -138,18 +177,30 @@ impl Player {
         let (Ok(path), Ok(engine)) = (wide(path), wide(engine.id())) else {
             return false;
         };
+        // SAFETY: the session owns the live handle. Both nul-terminated buffers
+        // outlive the call and the bridge copies them before scheduling work.
         unsafe { mp_open_disc(self.handle.as_ptr(), path.as_ptr(), engine.as_ptr()) }
+    }
+
+    /// Start a preview only after an explicit user selection in Open Media.
+    pub fn preview_capture(&self, kind: crate::CaptureSource) -> bool {
+        // SAFETY: the session retains its controller for this synchronous FFI
+        // call. CaptureSource is a closed repr(u32) value, with no borrowed
+        // buffers, callbacks or caller-owned device handles.
+        unsafe { mp_preview_capture(self.handle.as_ptr(), kind as u32) }
     }
 
     pub fn change_engine(&self, engine: Engine) -> bool {
         let Ok(engine) = wide(engine.id()) else {
             return false;
         };
+        // SAFETY: the live session reads the terminated engine ID before returning.
         unsafe { mp_switch(self.handle.as_ptr(), engine.as_ptr()) }
     }
 
     pub fn poll(&self) -> Option<PlaybackState> {
         let mut state = PlaybackState::default();
+        // SAFETY: state is a unique repr(C) snapshot. Its surface token stays borrowed.
         unsafe { mp_poll(self.handle.as_ptr(), &mut state) }.then_some(state)
     }
 
@@ -166,6 +217,8 @@ impl Player {
     fn read_native_diagnostic(&self, current: bool, after: u64) -> Option<crate::NativeDiagnostic> {
         use crate::native_diagnostic::Raw;
         let mut record = std::mem::MaybeUninit::<Raw>::uninit();
+        // SAFETY: mp_native_diagnostic zeroes this exclusive repr(C) slot before
+        // filling it. Decode only after success, without retaining a native pointer.
         unsafe {
             if !mp_native_diagnostic(self.handle.as_ptr(), current, after, record.as_mut_ptr()) {
                 return None;
@@ -176,6 +229,11 @@ impl Player {
 
     /// Ok(true) accepted, Ok(false) busy, Err permanent refusal.
     pub fn finish_scrub(&self, generation: u64, target: Option<f64>) -> Result<bool, &'static str> {
+        if target.is_some_and(|seconds| !seconds.is_finite()) {
+            return Err("Playback rejected the operation");
+        }
+        // SAFETY: the live session receives only scalars, with resume selecting
+        // whether the finite target is used. The controller verifies generation.
         match unsafe {
             mp_finish_scrub(
                 self.handle.as_ptr(),
@@ -191,22 +249,36 @@ impl Player {
     }
 
     pub fn host_startup_failed(&self, generation: u64) -> bool {
+        // SAFETY: this reads the live controller's startup status for a scalar generation.
         unsafe { mp_host_startup_failed(self.handle.as_ptr(), generation) }
     }
 
     pub fn scrub(&self, generation: u64, seconds: f64, final_target: bool) -> bool {
+        if !seconds.is_finite() {
+            return false;
+        }
+        // SAFETY: the bridge bounds the finite target to the active generation's duration.
         unsafe { mp_scrub(self.handle.as_ptr(), generation, seconds, final_target) }
     }
 
     pub fn refine_scrub(&self, generation: u64, seconds: f64) -> bool {
+        if !seconds.is_finite() {
+            return false;
+        }
+        // SAFETY: the live controller checks the settled scalar target and generation.
         unsafe { mp_refine_scrub(self.handle.as_ptr(), generation, seconds) }
     }
 
     pub fn seek_pending(&self, generation: u64) -> bool {
+        // SAFETY: the borrowed session owns the seek state queried by generation.
         unsafe { mp_seek_pending(self.handle.as_ptr(), generation) }
     }
 
     pub fn command(&self, action: Action, value: f64) -> bool {
+        if !numeric_action(action, value) {
+            return false;
+        }
+        // SAFETY: the validated repr(u32) action accepts a null path and scalar payload.
         unsafe { mp_action(self.handle.as_ptr(), action, value, ptr::null()) }
     }
 
@@ -224,17 +296,30 @@ impl Player {
     }
 
     pub fn session_command(&self, generation: u64, action: Action, value: f64) -> bool {
+        if !numeric_action(action, value) {
+            return false;
+        }
+        // SAFETY: no path is required. Native dispatch checks the scalar generation.
         unsafe { mp_session_action(self.handle.as_ptr(), generation, action, value, ptr::null()) }
     }
 
     pub fn command_with_path(&self, generation: u64, action: Action, path: &Path) -> bool {
+        if !matches!(action, Action::SubtitleFile | Action::Snapshot) || path.as_os_str().is_empty()
+        {
+            return false;
+        }
         let Ok(path) = wide(path) else {
             return false;
         };
+        // SAFETY: the subtitle or snapshot command consumes the terminated path
+        // during dispatch and retains no pointer into the caller's buffer.
         unsafe { mp_session_action(self.handle.as_ptr(), generation, action, 0.0, path.as_ptr()) }
     }
 
     pub fn tracks(&self, audio: bool) -> Vec<Track> {
+        /// # Safety
+        /// mp_tracks supplies an exclusive track vector and a separate live
+        /// Windows wchar_t array for each serial call.
         unsafe extern "C" fn collect(
             output: *mut c_void,
             id: i32,
@@ -242,15 +327,13 @@ impl Player {
             len: usize,
             selected: bool,
         ) {
-            if output.is_null() || text.is_null() || len > isize::MAX as usize / 2 {
+            let output = output.cast::<Vec<Track>>();
+            if !readable_span(output, 1) || !readable_span(text, len) {
                 return;
             }
-            let (tracks, label) = unsafe {
-                (
-                    &mut *output.cast::<Vec<Track>>(),
-                    std::slice::from_raw_parts(text, len),
-                )
-            };
+            // SAFETY: mp_tracks preserves the context and the checked name span
+            // refers to one immutable std::wstring until this callback returns.
+            let (tracks, label) = unsafe { (&mut *output, std::slice::from_raw_parts(text, len)) };
             tracks.push(Track {
                 id,
                 label: String::from_utf16_lossy(label),
@@ -258,6 +341,8 @@ impl Player {
             });
         }
         let mut tracks = Vec::new();
+        // SAFETY: the local Vec<Track> is exclusively available to collect until
+        // mp_tracks finishes. The bridge retains neither callback nor context.
         unsafe {
             mp_tracks(
                 self.handle.as_ptr(),
@@ -273,6 +358,8 @@ impl Player {
     pub fn subtitle_update(&self, cursor: &mut u64) -> Option<String> {
         let mut text = [0u16; 4096];
         let mut length = 0;
+        // SAFETY: cursor, text and length are disjoint writable outputs. Native
+        // copying receives the exact capacity in UTF-16 units and is synchronous.
         let changed = unsafe {
             mp_subtitle_update(
                 self.handle.as_ptr(),
@@ -287,6 +374,7 @@ impl Player {
 
     pub fn subtitle(&self) -> String {
         let mut text = [0u16; 4096];
+        // SAFETY: the bridge copies at most text.len() units to this unique buffer.
         let length = unsafe { mp_subtitle(self.handle.as_ptr(), text.as_mut_ptr(), text.len()) };
         String::from_utf16_lossy(&text[..length.min(text.len())])
     }
@@ -296,6 +384,8 @@ impl Player {
     pub fn bitmap_subtitle(&self, current: u64) -> Option<Option<BitmapSubtitle>> {
         let mut picture = SubtitlePicture::default();
         let mut regions: Vec<BitmapRegion> = Vec::new();
+        // SAFETY: the separate repr(C) picture and vector live through all serial
+        // visits. collect_image copies each region before native storage expires.
         unsafe {
             mp_subtitle_picture(
                 self.handle.as_ptr(),
@@ -306,7 +396,15 @@ impl Player {
             );
         }
         (picture.serial != current).then(|| {
-            (picture.serial != 0 && !regions.is_empty()).then_some(BitmapSubtitle {
+            let valid = picture.serial != 0
+                && picture.width <= 4096
+                && picture.height <= 2304
+                && !regions.is_empty()
+                && regions.iter().all(|region| {
+                    region.x + region.width <= picture.width
+                        && region.y + region.height <= picture.height
+                });
+            valid.then_some(BitmapSubtitle {
                 serial: picture.serial,
                 width: picture.width,
                 height: picture.height,
@@ -316,6 +414,9 @@ impl Player {
     }
 
     pub fn navigation(&self) -> Option<Navigation> {
+        /// # Safety
+        /// mp_navigation passes our unique three-group context and a separate
+        /// UTF-16 string that remains readable until this invocation returns.
         unsafe extern "C" fn collect(
             output: *mut c_void,
             group: u32,
@@ -324,11 +425,14 @@ impl Player {
             len: usize,
             selected: bool,
         ) {
-            if output.is_null() || text.is_null() || len > isize::MAX as usize / 2 {
+            let output = output.cast::<[Vec<Track>; 3]>();
+            if !readable_span(output, 1) || !readable_span(text, len) {
                 return;
             }
-            let groups = unsafe { &mut *output.cast::<[Vec<Track>; 3]>() };
+            // SAFETY: only this serial visitor accesses the original tracks array.
+            let groups = unsafe { &mut *output };
             if let Some(tracks) = groups.get_mut(group as usize) {
+                // SAFETY: native track.name owns this checked span for the callback.
                 let label = unsafe { std::slice::from_raw_parts(text, len) };
                 tracks.push(Track {
                     id,
@@ -338,6 +442,8 @@ impl Player {
             }
         }
         let mut choices = Navigation::default();
+        // SAFETY: the repr(C) state and array context are disjoint. Native code
+        // synchronously enumerates the cached choices without retaining either.
         unsafe {
             mp_navigation(
                 self.handle.as_ptr(),
@@ -350,6 +456,13 @@ impl Player {
     }
 
     pub fn navigate(&self, choices: &Navigation, kind: NavigationKind, id: i32) -> bool {
+        if matches!(kind, NavigationKind::DiscMenu)
+            && !(DiscAction::Activate as i32..=DiscAction::Popup as i32).contains(&id)
+        {
+            return false;
+        }
+        // SAFETY: dispatch copies the scalar IDs and repr(u32) kind. Native
+        // code verifies generation before consulting the cached navigation.
         unsafe {
             mp_navigate(
                 self.handle.as_ptr(),
@@ -369,6 +482,7 @@ impl Player {
         activity: bool,
     ) -> ChromeFrame {
         let mut frame = ChromeFrame::default();
+        // SAFETY: the live session writes one repr(C) frame to our exclusive slot.
         unsafe {
             mp_chrome(
                 self.handle.as_ptr(),
@@ -383,18 +497,24 @@ impl Player {
     }
 
     pub fn request_shutdown(&self) {
+        // SAFETY: mp_shutdown signals the controller and leaves ownership with Drop.
         unsafe { mp_shutdown(self.handle.as_ptr()) }
     }
 
     pub fn set_window_pin(&self, pinned: bool) -> bool {
+        // SAFETY: the session runs on the window thread. The native subclass clears
+        // its HWND when destroyed and mp_set_window_pin checks it before use.
         unsafe { mp_set_window_pin(self.handle.as_ptr(), pinned) }
     }
 
     pub fn apply_equalizer(&self, generation: u64, equalizer: &EqualizerConfig) -> bool {
+        // SAFETY: the bridge copies and validates the borrowed repr(C) bands
+        // before submitting the independent settings to the engine.
         unsafe { mp_apply_equalizer(self.handle.as_ptr(), generation, equalizer) }
     }
 
     pub fn equalizer_result(&self, generation: u64) -> Option<bool> {
+        // SAFETY: polling the session-owned future returns only a scalar status.
         match unsafe { mp_poll_equalizer(self.handle.as_ptr(), generation) } {
             0 => None,
             1 => Some(true),
@@ -403,23 +523,30 @@ impl Player {
     }
 
     pub fn recent_media(root: &Path, opened: Option<&Path>) -> Vec<PathBuf> {
+        /// # Safety
+        /// mp_recent_media passes our exclusive paths vector and one separate
+        /// initialized std::wstring buffer for the duration of each call.
         unsafe extern "C" fn visit(output: *mut c_void, value: *const u16, length: usize) {
             use std::os::windows::ffi::OsStringExt;
-            if output.is_null()
-                || value.is_null()
-                || length == 0
-                || length > isize::MAX as usize / 2
-            {
+            let output = output.cast::<Vec<PathBuf>>();
+            if !readable_span(output, 1) || length == 0 || !readable_span(value, length) {
                 return;
             }
-            let paths = unsafe { &mut *output.cast::<Vec<PathBuf>>() };
+            // SAFETY: callbacks are serial and the original vector is still live.
+            let paths = unsafe { &mut *output };
+            // SAFETY: the checked span belongs to one native recent entry. Copy
+            // it before the callback returns, rejecting embedded path terminators.
             let value = unsafe { std::slice::from_raw_parts(value, length) };
-            paths.push(std::ffi::OsString::from_wide(value).into());
+            if paths.len() < 30 && !value.contains(&0) {
+                paths.push(std::ffi::OsString::from_wide(value).into());
+            }
         }
         let (Ok(root), Ok(opened)) = (wide(root), opened.map(wide).transpose()) else {
             return Vec::new();
         };
         let mut paths: Vec<PathBuf> = Vec::new();
+        // SAFETY: terminated paths and unique vector outlive the synchronous
+        // enumeration. A null opened pointer requests read-only history.
         unsafe {
             mp_recent_media(
                 root.as_ptr(),
@@ -434,34 +561,48 @@ impl Player {
     pub fn thumbnail(path: &Path) -> Option<BitmapRegion> {
         let mut images: Vec<BitmapRegion> = Vec::new();
         let path = wide(path).ok()?;
+        // SAFETY: the terminated file path and exclusive vector stay live until
+        // the synchronous thumbnail visitor finishes copying native pixels.
         unsafe { mp_thumbnail(path.as_ptr(), 224, collect_image, (&raw mut images).cast()) }
             .then(|| images.pop())
             .flatten()
+            .filter(|image| {
+                image.x == 0 && image.y == 0 && image.width <= 512 && image.height <= 512
+            })
     }
 
     pub fn loop_action(&self, action: LoopAction, markers: &mut LoopMarkers) -> bool {
+        // SAFETY: the closed repr(u32) command updates one unique repr(C) marker record.
         unsafe { mp_loop(self.handle.as_ptr(), action, markers) }
     }
 
     pub fn parse_time(text: &str, duration: f64) -> Option<f64> {
+        if !duration.is_finite() {
+            return None;
+        }
         let text = wide(text).ok()?;
         let mut seconds = 0.0;
+        // SAFETY: a terminated input and a distinct writable f64 live through parsing.
         unsafe { mp_parse_time(text.as_ptr(), duration, &mut seconds) }.then_some(seconds)
     }
 
     pub fn trace(&self, path: &Path) {
         if let Ok(path) = wide(path) {
+            // SAFETY: GeometryTrace owns a copy of this terminated path after return.
             unsafe { mp_trace(self.handle.as_ptr(), path.as_ptr()) }
         }
     }
 
     pub fn trace_f11(&self) {
+        // SAFETY: only the live session's trace and window are accessed on the UI thread.
         unsafe { mp_trace_f11(self.handle.as_ptr()) }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // SAFETY: this is the sole owner returned by mp_create, still on the
+        // window thread. Destruction removes the subclass and frees it exactly once.
         unsafe { mp_destroy(self.handle.as_ptr()) }
     }
 }
@@ -471,14 +612,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callback_spans_require_alignment_and_representable_addresses() {
+        let text = [1u16, 2];
+        assert!(readable_span(text.as_ptr(), text.len()));
+        assert!(!readable_span(ptr::null::<u16>(), 0));
+        assert!(!readable_span(ptr::without_provenance::<u16>(1), 1));
+        assert!(!readable_span(text.as_ptr(), usize::MAX));
+        assert!(!readable_span(text.as_ptr(), isize::MAX as usize / 2 + 1));
+        assert!(!readable_span(ptr::without_provenance::<u8>(usize::MAX), 1));
+    }
+
+    #[test]
+    fn scalar_commands_require_the_correct_payload() {
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(!numeric_action(Action::Seek, value));
+        }
+        for action in [Action::AudioTrack, Action::SubtitleTrack] {
+            assert!(numeric_action(action, -1.0));
+            assert!(numeric_action(action, f64::from(i32::MAX)));
+            assert!(!numeric_action(action, f64::from(i32::MIN) - 1.0));
+            assert!(!numeric_action(action, f64::from(i32::MAX) + 1.0));
+            assert!(!numeric_action(action, 1.5));
+        }
+        assert!(numeric_action(Action::RtxSuperResolution, 1.0));
+        assert!(!numeric_action(Action::RtxSuperResolution, 2.0));
+        assert!(!numeric_action(Action::SubtitleFile, 0.0));
+        assert!(!numeric_action(Action::Snapshot, 0.0));
+        assert!(numeric_action(Action::Seek, 0.25));
+    }
+
+    #[test]
     fn visitor_checks_the_span_and_owns_the_bgra_bytes() {
         let mut regions: Vec<BitmapRegion> = Vec::new();
         let out = (&raw mut regions).cast();
         let mut bgra = [10, 20, 30, 40];
+        // SAFETY: out is exclusively borrowed for these serial calls. The null
+        // and mismatched spans must be rejected before reading any pixel bytes.
         unsafe {
             collect_image(out, 0, 0, 1, 1, ptr::null(), 4);
             collect_image(out, 0, 0, u32::MAX, 2, bgra.as_ptr(), 4);
             collect_image(out, 0, 0, 2, 1, bgra.as_ptr(), 4);
+            collect_image(out, 4096, 0, 1, 1, bgra.as_ptr(), 4);
+            collect_image(out, 0, 2304, 1, 1, bgra.as_ptr(), 4);
             collect_image(out, 4, 3, 1, 1, bgra.as_ptr(), 4);
         }
         assert_eq!(regions.len(), 1);

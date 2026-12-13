@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use crate::{
     Engine,
-    source_evidence::{ProbeStatus, SourceEvidence},
+    source_evidence::{CompatibleBase, ProbeStatus, SourceEvidence},
 };
 
 // DXGI_COLOR_SPACE_TYPE values from dxgicommon.h. Only explicitly matched
@@ -40,8 +42,7 @@ impl OutputEvidence {
     }
 
     pub(crate) fn sdr_709(self) -> bool {
-        self.hdr_active == Some(false)
-            && matches!(self.space, Some(RGB_FULL_G22_P709 | RGB_STUDIO_G22_P709))
+        self.hdr_active == Some(false) && matches!(self.space, Some(RGB_FULL_G22_P709 | RGB_STUDIO_G22_P709))
     }
 
     fn pq_10(self) -> bool {
@@ -84,10 +85,8 @@ impl OutputEvidence {
             Some(n) => format!("DXGI colour space {n}"),
             None => "unknown colour space".into(),
         };
-        let depth = self.bits.map_or_else(
-            || "unreported bit depth".into(),
-            |n| format!("{n} bits per colour"),
-        );
+        let depth =
+            self.bits.map_or_else(|| "unreported bit depth".into(), |n| format!("{n} bits per colour"));
         format!("Windows HDR {active}, {space}, {depth}")
     }
 }
@@ -96,9 +95,8 @@ impl SourceEvidence {
     /// Only confirmed encryption of the container or relevant stream blocks
     /// automatic dispatch. Bare URLs and missing fields have no such meaning.
     pub fn automatic_block_reason(&self) -> Option<&'static str> {
-        ((self.status == ProbeStatus::Observed || self.qualified_video()) && self.encrypted).then_some(
-            "Encryption is signalled. This package has no authorized protected-media provider.",
-        )
+        ((self.status == ProbeStatus::Observed || self.qualified_video()) && self.encrypted)
+            .then_some("Encryption is signalled. This package has no authorized protected-media provider.")
     }
 
     pub fn presentation(&self, engine: Engine, output: OutputEvidence) -> String {
@@ -110,18 +108,13 @@ impl SourceEvidence {
             if self.status == ProbeStatus::Limited {
                 notes.push("The HDR header is available. Stream inspection was limited.");
             }
-            let base = self.hdr10_base();
-            let hlg = self.hlg || (self.dolby_vision && self.declares_base("HLG"));
-            let sdr_base = self.dolby_vision && self.declares_base("SDR");
+            let base = self.compatible_base();
             if self.dolby_vision {
-                notes.push(if base {
-                    "An HDR10-compatible base is signalled."
-                } else if hlg {
-                    "An HLG base is signalled."
-                } else if sdr_base {
-                    "An SDR-compatible base is signalled."
-                } else {
-                    "No compatible HDR10, HLG or SDR base was identified."
+                notes.push(match base {
+                    CompatibleBase::Hdr10 => "An HDR10-compatible base is signalled.",
+                    CompatibleBase::Hlg => "An HLG base is signalled.",
+                    CompatibleBase::Sdr => "An SDR-compatible base is signalled.",
+                    CompatibleBase::Unconfirmed => "No compatible HDR10, HLG or SDR base was identified.",
                 });
                 notes.push(if engine == Engine::Mpc {
                     "Native Dolby Vision output is unverified for the compatibility player."
@@ -129,12 +122,17 @@ impl SourceEvidence {
                     "The packaged composition presenter has no native Dolby Vision signalling path."
                 });
             }
-            if (!self.dolby_vision || base || hlg) && (self.pq || hlg || base) {
+            let hdr_input = if self.dolby_vision {
+                matches!(base, CompatibleBase::Hdr10 | CompatibleBase::Hlg)
+            } else {
+                self.pq || self.hlg
+            };
+            if hdr_input {
                 notes.push(if engine == Engine::Mpc {
                     "The compatibility player's active renderer format is unverified."
                 } else if output.sdr_709() {
                     "HDR-to-SDR conversion is available for the reported SDR output."
-                } else if output.pq_10() && engine == Engine::MpcNative && self.pq && base {
+                } else if output.pq_10() && engine == Engine::MpcNative && base == CompatibleBase::Hdr10 {
                     "The native presenter supports a 10-bit PQ swap chain and HDR10 metadata."
                 } else if output.pq_10() {
                     "The reported output accepts a 10-bit PQ desktop. Video presentation is unverified."
@@ -145,6 +143,14 @@ impl SourceEvidence {
             if self.depth > 10 {
                 notes.push("The package has no verified video path preserving more than 10 bits per colour.");
             }
+        }
+        let audio_note;
+        if let Some(dolby) = self.first_dolby_audio() {
+            audio_note = format!(
+                "The first audio stream signals {}. Active track, bitstream and Atmos output are unverified.",
+                dolby.label()
+            );
+            notes.push(&audio_note);
         }
         notes.push("Physical output is unverified.");
         notes.join(" ")

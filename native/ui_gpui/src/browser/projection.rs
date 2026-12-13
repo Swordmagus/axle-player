@@ -43,10 +43,9 @@ impl Browser {
                 let Some(path) = self.location_path(false, row)
                     .and_then(|path| std::path::absolute(path).ok())
                 else { return };
-                let Some(folder) = self.data.video_folders.iter()
-                    .find(|folder| super::same_folder(&folder.path, &path))
-                else { return };
-                Some(folder.path.clone())
+                let folders = &self.data.video_folders;
+                let Some(id) = folders.find(&path) else { return };
+                Some(folders[id].path.clone())
             }
         };
         self.selected.clear();
@@ -231,12 +230,15 @@ impl Browser {
         let cards = if query.is_empty() && !folder_view {
             Cards { revision, count: items.len(), rows: None }
         } else {
-            let folders = if folder_view { self.visible_folders(query) } else { Vec::new() };
+            let index = &self.data.video_folders;
+            let current = self.folder.as_ref().and_then(|path| index.find(path));
+            let folders = if folder_view { self.visible_folders(current, query) } else { Vec::new() };
             let rows: Rc<[LibraryCard]> = folders.into_iter()
                 .map(|index| LibraryCard::Folder(CardRow { index, revision }))
-                .chain(items.iter().enumerate().filter_map(|(index, item)| {
-                    self.visible(page, item, query)
-                        .then_some(LibraryCard::Media(CardRow { index, revision }))
+                .chain(items.iter().enumerate().filter_map(|(slot, item)| {
+                    (item.matches(query) && (!folder_view ||
+                        current.is_some_and(|id| index.media_parent(&item.path) == Some(id))))
+                        .then_some(LibraryCard::Media(CardRow { index: slot, revision }))
                 }))
                 .collect();
             Cards { revision, count: rows.len(), rows: Some(rows) }
@@ -247,12 +249,78 @@ impl Browser {
         });
         cards
     }
+
+    pub(super) fn selection(&self, page: Page, query: &str, only_selected: bool) -> Vec<PathBuf> {
+        let cards = self.visible_cards(page, query);
+        let items = self.items(page);
+        let folders = &self.data.video_folders;
+        let mut roots = Vec::new();
+        let mut direct = vec![false; items.len()];
+        for card in cards.iter() {
+            match card {
+                LibraryCard::Media(row) => {
+                    direct[row.index] = !only_selected || self.selected.contains(&items[row.index].path);
+                }
+                LibraryCard::Folder(row) => {
+                    if !only_selected || self.selected.contains(&folders[row.index].path) {
+                        roots.push(row.index);
+                    }
+                }
+            }
+        }
+        let nested = (!roots.is_empty()).then(|| folders.descendants(roots));
+        // Each sorted item contributes at most once, including overlapping roots.
+        items.iter().enumerate()
+            .filter(|&(i, item)| {
+                direct[i] || nested.as_ref().is_some_and(|selected| {
+                    folders.media_parent(&item.path).is_some_and(|id| selected[id])
+                })
+            })
+            .map(|(_, item)| item.path.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::MediaItem;
+
+    #[test]
+    fn five_thousand_videos_keep_folder_navigation_and_sorted_selection() {
+        let root = std::path::absolute("gallery-parent").unwrap();
+        let mut browser = Browser { folders: true, ..Browser::default() };
+        // Construct one metadata fixture and reuse it without opening 5,000 paths.
+        let item = MediaItem::new(root.join("clip.mp4"));
+        browser.data.videos = (0..5_000).map(|n| {
+            let mut row = item.clone();
+            row.path = root.join(format!("series-{:03}", n % 250))
+                .join("season").join(format!("{n:04}.mp4"));
+            row
+        }).collect();
+        browser.data.locations[1] = vec![root.clone(), root.join("SERIES-001")];
+        browser.data.video_folders = super::super::folders::index(
+            &browser.data.locations[1], &browser.data.videos,
+        );
+        let page = Page::Videos;
+        browser.show_folder(Some(browser.location_row(false, 0)));
+        assert_eq!(browser.visible_cards(page, "").len(), 250);
+        assert_eq!(browser.selection(page, "", false).len(), 5_000);
+        let row = browser.visible_cards(page, "series-001").iter().next().unwrap();
+        let series = browser.card_path(page, row).unwrap().to_owned();
+        browser.selected.insert(series.clone());
+        let chosen = browser.selection(page, "", true);
+        assert_eq!(chosen.len(), 20);
+        assert_eq!(chosen[0], browser.data.videos[1].path);
+        browser.show_folder(Some(browser.location_row(false, 1)));
+        assert_eq!(browser.parent_folder(), Some(root));
+        let season = browser.visible_cards(page, "").iter().next().unwrap();
+        browser.folder = Some(browser.card_path(page, season).unwrap().to_owned());
+        assert_eq!(browser.parent_folder(), Some(series));
+        browser.data.videos.reverse();
+        browser.invalidate_gallery();
+        assert_eq!(browser.selection(page, "", false), chosen.into_iter().rev().collect::<Vec<_>>());
+    }
 
     #[test]
     fn old_folder_targets_neither_remove_nor_browse_a_replacement() {

@@ -1,5 +1,7 @@
 //! Cost accounting independent of the GPUI image handles. Decoded BGRA bytes
 //! exclude allocator, renderer and driver overhead.
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,9 +22,16 @@ pub(super) struct Policy {
     entries: HashMap<PathBuf, Entry>,
     serial: u64,
     bytes: usize,
+    hits: u64,
+    evictions: u64,
 }
 
 impl Policy {
+    pub fn trace(&self) -> String {
+        format!("resident={} bgra={} positive_touches={} evictions={}",
+            self.entries.len(), self.bytes, self.hits, self.evictions)
+    }
+
     fn discard(&mut self, path: &Path) -> PathBuf {
         let (key, entry) = self.entries.remove_entry(path).expect("known thumbnail");
         self.bytes -= entry.cost;
@@ -65,6 +74,8 @@ impl Policy {
                 e.last = self.serial;
                 if e.retry.is_some_and(|deadline| now >= deadline) {
                     expired.push(self.discard(path));
+                } else if e.cost > 0 {
+                    self.hits = self.hits.saturating_add(1);
                 }
             }
         }
@@ -89,19 +100,23 @@ impl Policy {
             || self.entries.len() >= limit
             || (cost == 0 && negatives >= MAX_NEGATIVE)
         {
-            // Never cycle through a viewport full of failures.
+            // Visible failures stay pinned until retry, even if there are
+            // more than MAX_NEGATIVE. They may not bypass the hard entry
+            // limit when all remaining offscreen candidates are positives.
             let negative_limit = cost == 0 && negatives >= MAX_NEGATIVE;
+            let full = self.entries.len() >= limit;
             let victim = self
                 .entries
                 .iter()
-                .filter(|(p, e)| !visible.contains(p) && (!negative_limit || e.retry.is_some()))
-                .min_by_key(|(_, e)| e.last)
+                .filter(|(p, e)| !visible.contains(p) && (!negative_limit || full || e.retry.is_some()))
+                .min_by_key(|(_, e)| (negative_limit && e.retry.is_none(), e.last))
                 .map(|(p, e)| (p.clone(), e.retry.is_some()));
             let Some((old, negative)) = victim else { break };
             if negative {
                 negatives -= 1;
             }
             drop_list.push(self.discard(&old));
+            self.evictions = self.evictions.saturating_add(1);
         }
         // The native thumbnail request is bounded to 224x224 with at most
         // 96 visible cards. That entire viewport fits even with no eviction.
@@ -169,5 +184,52 @@ mod tests {
         p.insert(&visible[0], 0, None, &[], now, 128);
         assert!(p.touch(&visible, now).is_empty());
         assert_eq!(p.touch(&visible, now + RETRY), visible);
+    }
+
+    #[test]
+    fn a_viewport_of_failed_thumbnails_cannot_grow_the_cache_or_trigger_a_retry_loop() {
+        let mut policy = Policy::default();
+        let now = Instant::now();
+        let visible = (0..96).map(|i| PathBuf::from(format!("miss-{i}"))).collect::<Vec<_>>();
+        for i in 0..128 {
+            policy.insert(Path::new(&format!("prior-{i}")), 4096, None, &[], now, 128);
+        }
+        for path in &visible {
+            policy.insert(path, 0, None, &visible, now, 128);
+            assert!(policy.entries.len() <= 128);
+        }
+        assert!(visible.iter().all(|p| policy.entries.contains_key(p)));
+        assert!(policy.touch(&visible, now).is_empty());
+        assert_eq!(policy.touch(&visible, now + RETRY).len(), 96);
+        assert_eq!(policy.bytes, 32 * 4096);
+    }
+
+    #[test]
+    fn scroll_five_hundred_covers_then_reverse_and_refresh() {
+        let paths = (0..500).map(|i| PathBuf::from(format!("{i}.mka"))).collect::<Vec<_>>();
+        let mut policy = Policy::default();
+        let now = Instant::now();
+        let revision = Some(SystemTime::UNIX_EPOCH);
+        let bytes = 224 * 224 * 4;
+        let (mut loads, mut hits, mut peak) = (0, 0, 0);
+        for path in paths.iter().chain(paths.iter().rev()) {
+            let visible = std::slice::from_ref(path);
+            policy.touch(visible, now);
+            if policy.entries.contains_key(path) {
+                hits += 1;
+            } else {
+                loads += 1;
+                policy.insert(path, bytes, revision, visible, now, 128);
+            }
+            peak = peak.max(policy.bytes);
+            assert!(policy.entries.len() <= 128 && policy.bytes <= MAX_BYTES);
+        }
+        let capacity = MAX_BYTES / bytes;
+        assert_eq!((loads, hits, peak), (1000 - capacity, capacity, capacity * bytes));
+        assert_eq!(policy.hits, hits as u64);
+        assert_eq!(policy.evictions, (loads - capacity) as u64);
+        assert!(policy.refresh(paths.iter().map(|p| (p.as_path(), revision))).is_empty());
+        assert_eq!(policy.entries.len(), capacity);
+        println!("thumbnail policy loads={loads} hits={hits} peak_bgra={peak}");
     }
 }

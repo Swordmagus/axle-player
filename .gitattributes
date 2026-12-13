@@ -28,3 +28,12 @@ native/src/audio_reference.h text eol=lf
 native/src/local_read_policy.h text eol=lf
 native/tests/audio_reference_tests.cpp text eol=lf
 native/src/audio_endpoint.h text eol=lf
+
+# Recreate the pinned disc, library and renderer build inputs.
+native/src/disc_input.h text eol=lf
+native/src/library_extensions.h text eol=lf
+native/src/rtx_adapter.h text eol=lf
+native/tests/bdj_worker_tests.cpp text eol=lf
+native/tests/directshow_command_warning_tests.cpp text eol=lf
+native/tests/disc_input_tests.cpp text eol=lf
+tools/disc/** text eol=lf

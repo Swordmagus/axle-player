@@ -4,12 +4,14 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime},
 };
 
 pub(super) const MAX_VISIBLE: usize = 96;
 const MAX_RUNNING: usize = 2;
 const BACKOFF: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -28,7 +30,8 @@ enum Failure {
 pub(super) struct Durations {
     entries: HashMap<PathBuf, State>,
     visible: Vec<(PathBuf, Option<SystemTime>)>,
-    active: usize,
+    active: HashMap<PathBuf, Arc<AtomicBool>>,
+    settle_at: Option<Instant>,
     epoch: u64,
 }
 
@@ -41,7 +44,7 @@ impl Durations {
     }
 
     pub fn refresh<'a>(&mut self, files: impl Iterator<Item = (&'a Path, Option<SystemTime>)>) {
-        self.visible.clear();
+        self.viewport(Vec::new());
         self.epoch = self.epoch.wrapping_add(1);
         if self.entries.is_empty() {
             return;
@@ -63,26 +66,48 @@ impl Durations {
         self.entries.extend(old.into_iter().filter(|(_, state)| matches!(state, State::Running { .. })));
     }
 
+    // Coalesce fast scrolling before calling the synchronous native reader.
+    // A completed row causes a repaint, which must not restart this deadline.
+    pub fn publish(&mut self, items: Vec<(PathBuf, Option<SystemTime>)>, now: Instant) {
+        if self.visible != items {
+            self.viewport(items);
+            if self.visible.iter().any(|(path, _)| matches!(self.entries.get(path), Some(State::Queued))) {
+                self.settle_at = Some(now + SETTLE);
+            }
+        }
+    }
+
     pub fn viewport(&mut self, mut items: Vec<(PathBuf, Option<SystemTime>)>) {
         items.truncate(MAX_VISIBLE);
         if self.visible == items {
             return;
         }
-        for (path, _) in self.visible.drain(..) {
+        self.settle_at = None;
+        for (path, modified) in self.visible.drain(..) {
             if matches!(self.entries.get(&path), Some(State::Queued)) {
                 self.entries.remove(&path);
+            } else if let Some(cancelled) = self.active.get(&path)
+                && !items.iter().any(|(p, m)| p == &path && m == &modified)
+            {
+                // Calls inside native code cannot be interrupted. Keep their
+                // worker and path reserved until they actually return.
+                cancelled.store(true, Ordering::Relaxed);
             }
         }
-        for (path, _) in &items {
-            self.entries.entry(path.clone()).or_insert(State::Queued);
+        for (path, stamp) in &items {
+            let state = self.entries.entry(path.clone()).or_insert(State::Queued);
+            if matches!(state, State::Ready { modified, .. } if modified != stamp) {
+                *state = State::Queued;
+            }
         }
         self.visible = items;
     }
 
-    pub fn next(&mut self, now: Instant) -> Option<(PathBuf, Option<SystemTime>)> {
-        if self.active == MAX_RUNNING {
+    pub fn next(&mut self, now: Instant) -> Option<(PathBuf, Option<SystemTime>, Arc<AtomicBool>)> {
+        if self.active.len() == MAX_RUNNING || self.settle_at.is_some_and(|at| now < at) {
             return None;
         }
+        self.settle_at = None;
         for (path, modified) in &self.visible {
             let Some(state) = self.entries.get_mut(path) else { continue };
             let retry = match *state {
@@ -92,17 +117,19 @@ impl Durations {
                 _ => continue,
             };
             *state = State::Running { epoch: self.epoch, retry };
-            self.active += 1;
-            return Some((path.clone(), *modified));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.active.insert(path.clone(), cancelled.clone());
+            return Some((path.clone(), *modified, cancelled));
         }
         None
     }
 
     pub fn retry_deadline(&self) -> Option<Instant> {
-        if self.active == MAX_RUNNING {
+        if self.active.len() == MAX_RUNNING {
             // A completion already guarantees a scheduling pass.
             return None;
         }
+        if self.settle_at.is_some() { return self.settle_at; }
         self.visible.iter().filter_map(|(path, _)| match self.entries.get(path)? {
             State::Failed { retry_at, .. } => *retry_at,
             _ => None,
@@ -113,9 +140,9 @@ impl Durations {
         let Some(State::Running { epoch, retry }) = self.entries.get(&path).copied() else {
             return false;
         };
-        self.active -= 1;
+        let Some(cancelled) = self.active.remove(&path) else { return false };
         let visible = self.visible.iter().any(|(item, _)| item == &path);
-        if self.epoch != epoch {
+        if self.epoch != epoch || cancelled.load(Ordering::Relaxed) {
             if visible {
                 self.entries.insert(path, State::Queued);
             } else {
@@ -123,6 +150,7 @@ impl Durations {
             }
             return false;
         }
+        let duration = duration.filter(|&ms| ms > 0);
         let state = match duration {
             Some(millis) => State::Ready { millis, modified },
             None => State::Failed {
@@ -155,7 +183,7 @@ mod tests {
         let mut cache = Durations::default();
         let now = Instant::now();
         cache.viewport(visible(&["A", "A"]));
-        let (path, stamp) = cache.next(now).unwrap();
+        let (path, stamp, _) = cache.next(now).unwrap();
         assert!(cache.next(now).is_none());
         assert!(!cache.finish(path.clone(), stamp, None, now));
         assert_eq!(cache.retry_deadline(), Some(now + BACKOFF));
@@ -180,13 +208,13 @@ mod tests {
         let mut cache = Durations::default();
         let now = Instant::now();
         cache.viewport(visible(&["A", "B", "C"]));
-        let (a, stamp) = cache.next(now).unwrap();
-        let (b, _) = cache.next(now).unwrap();
+        let (a, stamp, _) = cache.next(now).unwrap();
+        let (b, _, _) = cache.next(now).unwrap();
         assert!(cache.next(now).is_none());
         cache.viewport(visible(&["D"]));
         assert!(cache.next(now).is_none());
         assert!(!cache.finish(a, stamp, Some(1), now));
-        let (d, _) = cache.next(now).unwrap();
+        let (d, _, _) = cache.next(now).unwrap();
         assert_eq!(d, Path::new("D"));
         cache.finish(b, stamp, None, now);
         cache.finish(d.clone(), stamp, None, now);
@@ -203,13 +231,41 @@ mod tests {
         let now = Instant::now();
         let mut cache = Durations::default();
         cache.viewport(visible(&["A"]));
-        let (path, stamp) = cache.next(now).unwrap();
+        let (path, stamp, _) = cache.next(now).unwrap();
         cache.refresh(std::iter::empty());
         cache.viewport(visible(&["A"]));
         assert!(cache.next(now).is_none());
         assert!(!cache.finish(path.clone(), stamp, Some(123), now));
         assert_eq!(cache.duration(&path), None);
         assert_eq!(cache.next(now).unwrap().0, path);
+    }
+
+    #[test]
+    fn rapid_scroll_settles_once_and_a_delayed_result_cannot_replace_a_new_revision() {
+        let mut cache = Durations::default();
+        let start = Instant::now();
+        let stamp = Some(SystemTime::UNIX_EPOCH);
+        let mut last = start;
+        for i in 0..5_000 {
+            last = start + Duration::from_millis(i);
+            cache.publish(vec![(PathBuf::from(i.to_string()), stamp)], last);
+            assert!(cache.next(last).is_none());
+            assert_eq!(cache.entries.len(), 1);
+        }
+        let due = last + SETTLE;
+        let path = PathBuf::from("4999");
+        cache.publish(vec![(path.clone(), stamp)], last + Duration::from_millis(20));
+        assert_eq!(cache.retry_deadline(), Some(due));
+        let (_, old, token) = cache.next(due).unwrap();
+        let new = Some(SystemTime::UNIX_EPOCH + BACKOFF);
+        cache.publish(vec![(path.clone(), new)], due);
+        assert!(token.load(Ordering::Relaxed));
+        assert!(cache.next(due + BACKOFF).is_none());
+        assert!(!cache.finish(path.clone(), old, Some(7), due + BACKOFF));
+        assert_eq!(cache.duration(&path), None);
+        assert_eq!(cache.next(due + BACKOFF).unwrap().1, new);
+        assert!(cache.finish(path.clone(), new, Some(9), due + BACKOFF));
+        assert_eq!(cache.duration(&path), Some(9));
     }
 }
 

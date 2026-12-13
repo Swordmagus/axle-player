@@ -32,6 +32,7 @@ unsafe extern "C" {
     pub(crate) fn mp_set_mpc_runtime(player: *mut c_void, directory: *const u16) -> bool;
     pub(crate) fn mp_open(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
     pub(crate) fn mp_open_disc(player: *mut c_void, path: *const u16, engine: *const u16) -> bool;
+    pub(crate) fn mp_preview_capture(player: *mut c_void, kind: u32) -> bool;
     pub(crate) fn mp_switch(player: *mut c_void, engine: *const u16) -> bool;
     pub(crate) fn mp_poll(player: *mut c_void, snapshot: *mut PlaybackState) -> bool;
     pub(crate) fn mp_action(

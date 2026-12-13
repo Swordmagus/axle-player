@@ -207,7 +207,9 @@ struct Playback {
     std::wstring error;
     std::unique_ptr<GeometryTrace> trace;
     std::shared_future<media::NavigationChoices> navigationRequest;
-    std::shared_future<media::NavigationSubmission> navigationSubmission;
+    // Held arrows can enqueue several distinct commands between UI polls.
+    // Preserve each reply until observed or the playback generation changes.
+    std::vector<std::shared_future<media::NavigationSubmission>> navigationSubmissions;
     std::shared_future<media::SubmissionResult> equalizerSubmission;
     std::uint64_t equalizerGeneration{};
     std::optional<media::NavigationChoices> navigation;
@@ -297,25 +299,71 @@ bool mp_set_mpc_runtime(Playback* player, const wchar_t* directory) noexcept {
     } catch (...) { return false; }
 }
 
+static bool openSource(Playback* player, const wchar_t* path, const wchar_t* engine) {
+    if (!player->controller.open(path, player->anchor.get(), player->window, engine, player->error)) return false;
+    player->scrubTargets = {};
+    player->scrubCues.select(player->controller.generation(), path);
+    return true;
+}
+
 bool mp_open(Playback* player, const wchar_t* path, const wchar_t* engine) noexcept {
     try {
-        if (!player || player->closing || !path || !engine ||
-            !player->controller.open(path, player->anchor.get(), player->window, engine, player->error)) return false;
-        player->scrubTargets = {};
-        player->scrubCues.select(player->controller.generation(), path);
-        return true;
+        if (!player || player->closing || !path || !engine) return false;
+        if (!media::disc::ordinarySource(path)) {
+            player->error = L"Choose a file or supported network address. Use the disc or capture command for other sources.";
+            return false;
+        }
+        return openSource(player, path, engine);
     } catch (...) { return false; }
 }
 
 bool mp_open_disc(Playback* player, const wchar_t* folder, const wchar_t* engine) noexcept {
     try {
-        if (!player || !folder || !engine || std::wstring_view(engine) == L"mpc") return false;
-        const auto address = media::dvdFolderUrl(folder);
-        if (address.empty()) {
-            player->error = L"Choose a DVD folder containing VIDEO_TS.";
+        if (!player || player->closing || !folder || !engine) return false;
+        const std::wstring_view source(folder);
+        const bool vlc = !_wcsicmp(engine, L"vlc");
+        if (!vlc && _wcsicmp(engine, L"directshow")) {
+            player->error = L"Use VLC for discs or native MPC for a local DVD.";
             return false;
         }
-        return mp_open(player, address.c_str(), engine);
+        if (const auto drive = media::disc::opticalAddress(source)) {
+            if (!vlc) player->error = L"Use VLC for a Video CD, Super Video CD or audio CD.";
+            else if (!media::disc::opticalDrive(drive->drive)) player->error = L"Choose an optical CD drive.";
+            else return openSource(player, folder, engine);
+            return false;
+        }
+        if (source.empty() || source.size() > 32767 || source.find(L"://") != source.npos ||
+            !media::disc::ordinarySource(source) || source.starts_with(LR"(\\.\)")) {
+            player->error = L"Choose a disc folder or a valid optical drive and CD track.";
+            return false;
+        }
+        if (const auto address = media::disc::blurayUrl(folder); !address.empty()) {
+            if (vlc) return openSource(player, address.c_str(), engine);
+            player->error = L"Use VLC for authored Blu-ray menus.";
+            return false;
+        }
+        const auto address = media::dvdFolderUrl(folder);
+        if (address.empty()) {
+            player->error = L"Choose a local Blu-ray folder with a readable BDMV\\index.bdmv or a DVD with VIDEO_TS\\VIDEO_TS.IFO.";
+            return false;
+        }
+        if (!vlc && !address.starts_with(L"dvd:///")) {
+            player->error = L"Use VLC for a shared DVD folder.";
+            return false;
+        }
+        return openSource(player, address.c_str(), engine);
+    } catch (...) { return false; }
+}
+
+bool mp_preview_capture(Playback* player, std::uint32_t kind) noexcept {
+    try {
+        if (!player || player->closing) return false;
+        const auto source = media::disc::previewLocation(kind);
+        if (!source) {
+            player->error = L"Choose camera or desktop preview.";
+            return false;
+        }
+        return openSource(player, source, L"vlc");
     } catch (...) { return false; }
 }
 
@@ -344,13 +392,14 @@ bool mp_poll(Playback* player, PlaybackState* out) noexcept {
         // LibVLC reports Opening while it buffers a seek. Keep the last
         // published picture on the same surface until the decoder replaces it.
         const bool hasPicture = active && (ready || (extent && player->displayedGeneration == generation));
+        const auto rtx = ready && hasPicture && extent ? backend->rtxStatus() & 7u : 0u;
         *out = {generation, player->surfaceGeneration,
                 hasPicture ? player->surface->handle() : 0, state.position, state.duration, state.rate,
                 hasPicture ? extent : 0, static_cast<std::uint32_t>(state.status),
                 (capabilities.externalSubtitles ? 1u : 0u) | (capabilities.videoSnapshot ? 2u : 0u) |
                 (capabilities.frameStep ? 4u : 0u) | (capabilities.chapters ? 8u : 0u) |
                 (capabilities.timingDelays ? 16u : 0u) | (capabilities.nativeSettings ? 32u : 0u) |
-                (backend && backend->equalizerSupported() ? 64u : 0u),
+                (backend && backend->equalizerSupported() ? 64u : 0u) | (rtx << 7),
                 state.volume, state.muted, !backend, {}};
         const auto& error = state.error.empty() ? player->error : state.error;
         error.copy(out->error, std::size(out->error) - 1);
@@ -422,6 +471,9 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         case PlaybackAction::nextChapter:
             if (!capabilities.chapters) return false;
             return backend->submitChapter(action == PlaybackAction::previousChapter ? -1 : 1);
+        case PlaybackAction::rtxSuperResolution:
+            if ((value != 0 && value != 1) || !(backend->rtxStatus() & 1u)) return false;
+            return backend->submitRtx(value == 1);
         case PlaybackAction::rendererSettings:
             if (!capabilities.nativeSettings) return false;
             backend->settings(player->window);
@@ -596,17 +648,20 @@ bool mp_navigation(Playback* player, NavigationState* state, NavigationVisitor v
             player->navigationGeneration = generation;
             player->navigation.reset();
             player->navigationRequest = {};
-            player->navigationSubmission = {};
+            player->navigationSubmissions.clear();
             player->nextNavigationRequest = 0;
         }
         constexpr auto immediate = std::chrono::milliseconds(0);
-        if (player->navigationSubmission.valid() &&
-            player->navigationSubmission.wait_for(immediate) == std::future_status::ready) {
-            auto submission = std::exchange(player->navigationSubmission, {});
-            if (submission.get() != media::NavigationSubmission::submitted)
+        std::erase_if(player->navigationSubmissions, [&](const auto& submission) {
+            if (submission.wait_for(immediate) != std::future_status::ready) return false;
+            const auto result = submission.get();
+            if (result == media::NavigationSubmission::rejected)
                 player->error = L"The playback engine did not accept that navigation command.";
+            else if (result == media::NavigationSubmission::unknown)
+                player->error = L"The playback engine did not confirm that navigation command.";
             player->nextNavigationRequest = 0;
-        }
+            return true;
+        });
         const auto now = GetTickCount64();
         if (!player->navigationRequest.valid() && now >= player->nextNavigationRequest) {
             player->navigationRequest = backend->requestNavigation();
@@ -636,18 +691,25 @@ bool mp_navigate(Playback* player, std::uint64_t generation, std::uint32_t kind,
     try {
         auto* backend = player->controller.backend();
         if (!backend) return false;
+        if (player->navigationGeneration != generation || !player->navigation ||
+            player->navigationSubmissions.size() >= 32) return false;
+        player->navigationSubmissions.reserve(32);
         player->error.clear();
-        player->navigationSubmission =
-            backend->submitNavigation(static_cast<media::NavigationKind>(kind), id, title);
-        if (player->navigationSubmission.valid() &&
-            (kind == static_cast<std::uint32_t>(media::NavigationKind::videoTrack) ||
-             kind == static_cast<std::uint32_t>(media::NavigationKind::title))) {
+        auto submitted = backend->submitNavigation(static_cast<media::NavigationKind>(kind), id, title);
+        if (!submitted.valid()) return false;
+        if (submitted.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            if (submitted.get() != media::NavigationSubmission::submitted) return false;
+        } else {
+            player->navigationSubmissions.push_back(std::move(submitted));
+        }
+        if (kind == static_cast<std::uint32_t>(media::NavigationKind::videoTrack) ||
+            kind == static_cast<std::uint32_t>(media::NavigationKind::title)) {
             // The file index describes the default video track and edition.
             player->scrubCues.select(generation, L"");
             player->scrubTargets = {};
         }
         player->nextNavigationRequest = 0;
-        return player->navigationSubmission.valid();
+        return true;
     } catch (...) { return false; }
 }
 

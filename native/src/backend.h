@@ -23,7 +23,7 @@ enum class Status { stopped, opening, playing, paused, ended, error };
 enum class BackendRetirement { useShutdown, pending, overdue };
 struct Track { int id; std::wstring name; bool selected = false; };
 enum class NavigationKind { videoTrack, title, chapter, discMenu };
-enum class DiscAction { activate, up, down, left, right, open };
+enum class DiscAction { activate, up, down, left, right, open, popup };
 enum class SubmissionResult { submitted, rejected, unknown };
 using NavigationSubmission = SubmissionResult;
 // Admission is separate from worker completion. The classic host can ignore
@@ -151,6 +151,10 @@ public:
         return {scrub(seconds, final) ? Admission::submitted : Admission::rejected};
     }
     virtual CommandAdmission submitStop() { stop(); return {Admission::submitted}; }
+    // The graph owner publishes availability, requested and read-back flags.
+    // No driver query or settings mutation is performed on the UI thread.
+    virtual std::uint32_t rtxStatus() const { return 0; }
+    virtual CommandAdmission submitRtx(bool) { return {Admission::unsupported}; }
     virtual CommandAdmission submitSeek(double seconds) {
         if (!std::isfinite(seconds)) return {};
         seek(seconds);
@@ -181,6 +185,14 @@ std::unique_ptr<Backend> makeMpc(const std::filesystem::path& runtime, const std
 }
 
 namespace media::navigation {
+// BD popups overlay the current title. DVD directions apply only on the
+// flagged menu itself. In both cases the worker rechecks the live title.
+inline constexpr bool discActionAllowed(int id, int title, int menu, bool bluray) noexcept {
+    if (menu < 0 || id < 0 || id > static_cast<int>(DiscAction::popup)) return false;
+    if (id == static_cast<int>(DiscAction::open)) return true;
+    if (id == static_cast<int>(DiscAction::popup)) return bluray && title >= 0;
+    return title == menu || (bluray && title >= 0);
+}
 inline constexpr size_t maxEntries=4096, maxLabelUnits=256, pageSize=128;
 // Three catalogs share one 1 MiB worker frame. Reserve count/metadata space,
 // nine wire bytes per entry, and the worst-case UTF-8 size per UTF-16 unit.

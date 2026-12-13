@@ -42,6 +42,10 @@ void workerEnvironment() {
           "private environment preserves drive pseudovariables, values, unrelated names and terminators");
     check(vlcChildEnvironment(L"vlc_plugin_path=value\0VLC_DATA_PATH=more\0") == std::vector<wchar_t>(2, 0) &&
           vlcChildEnvironment(L"\0") == std::vector<wchar_t>(2, 0), "empty output double terminator");
+    check(vlcChildEnvironment(L"LIBBLURAY_CP=helper.jar\0ClassPath=classes\0_JAVA_OPTIONS=value\0"
+            L"java_tool_options=options\0JDK_JAVA_OPTIONS=x\0JAVA_HOME=\\\\server\\java\0"
+            L"LIBBLURAY_CACHE_ROOT=x\0LIBBLURAY_PERSISTENT_ROOT=y\0") == std::vector<wchar_t>(2, 0),
+          "BD-J Java redirects and non-local Java home are excluded from the child");
     std::puts("PASS child-only case-insensitive plugin and data override filtering");
 }
 }

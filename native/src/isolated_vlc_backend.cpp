@@ -307,7 +307,7 @@ class IsolatedVlcBackend final:public Backend {
             }
             if (packet->op == wire::Op::navigationAvailable && !packet->request &&
                   (packet->payload.empty() || (packet->payload.size()==1 &&
-                   (packet->payload[0]==1 || packet->payload[0]==2)))) {
+                   (packet->payload[0]>=1 && packet->payload[0]<=3)))) {
                 std::lock_guard lock(mutex_);
                 navigationSupported_ = true;
                 navigationVersion_ = packet->payload.empty() ? 0 : packet->payload.front();
@@ -1043,8 +1043,11 @@ public:
     std::shared_future<NavigationSubmission> submitNavigation(NavigationKind kind, int id, int title) override {
         std::lock_guard lock(mutex_);
         if (!navigationSupported_ || closing_.load()) return {};
-        if (kind==NavigationKind::discMenu && (navigationVersion_<1 || interactiveMenu_<0 || id<0 ||
-            id>static_cast<int>(DiscAction::open) || (id!=static_cast<int>(DiscAction::open) && title!=interactiveMenu_))) return {};
+        if (kind==NavigationKind::discMenu) {
+            const bool bluray = state_.path.starts_with(L"bluray:///");
+            if (navigationVersion_ < (bluray ? 3u : 1u) ||
+                !navigation::discActionAllowed(id, title, interactiveMenu_, bluray)) return {};
+        }
         wire::Writer out;
         out.u32(static_cast<unsigned>(kind)).i32(id).i32(title);
         auto request=submitLocked(wire::Op::chooseNavigation,out.take(),false);

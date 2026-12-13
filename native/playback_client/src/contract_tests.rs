@@ -116,7 +116,8 @@ fn matches_native_headers() {
         NextChapter,
         RendererSettings,
         AudioDelay,
-        SubtitleDelay
+        SubtitleDelay,
+        RtxSuperResolution
     );
     ids!(
         Source,
@@ -144,7 +145,8 @@ fn matches_native_headers() {
         Down,
         Left,
         Right,
-        Open
+        Open,
+        Popup
     );
 
     let native = std::env::var_os("MEDIA_PLAYER_NATIVE_DIR")

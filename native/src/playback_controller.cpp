@@ -4,6 +4,7 @@
 #include "isolated_vlc_backend.h"
 #endif
 #include "directshow_backend.h"
+#include "disc_input.h"
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -145,6 +146,10 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     if (!validChoice(selected)) { error = L"Choose VLC, MPC-HC or the experimental DirectShow engine."; return false; }
     if (path.empty() || path.find(L'\0') != std::wstring::npos || !IsWindow(video) || !IsWindow(controller)) {
         error = L"Choose a media source and keep the playback window open."; return false;
+    }
+    if (disc::requiresWorker(path) && (selected != L"vlc" || isolatedVlcWorker_.empty())) {
+        error = L"This source requires the full player with the isolated VLC worker.";
+        return false;
     }
     ChangingGuard guard(changing_);
     if (!retireForTransition()) {
@@ -380,6 +385,10 @@ bool PlaybackController::switchBackend(const std::wstring& choice, std::wstring&
     const auto target = normalizedChoice(choice);
     if (!validChoice(target)) { error = L"Choose VLC, MPC-HC or the experimental DirectShow engine."; return false; }
     if (target == choice_ && active_) return true;
+    if (disc::requiresWorker(path_) && (target != L"vlc" || disc::isPreview(path_))) {
+        error = L"This source cannot be transferred to another playback engine.";
+        return false;
+    }
     if (path_.empty()) { choice_ = target; return true; }
     const auto previousPath = path_;
     Snapshot desired = restore_ ? restore_->desired : poll();
@@ -407,6 +416,9 @@ bool PlaybackController::copyData(HWND sender, const COPYDATASTRUCT& data) {
 }
 CommandAdmission PlaybackController::play() {
     if (changing_ || cleanupPending_ || deferredClose_) return {};
+    // A stale Play / queue replay may not restart a stopped or failed preview.
+    if (disc::isPreview(path_) && !restore_ && (retiring_ || !active_ ||
+        (state_.status != Status::playing && state_.status != Status::paused))) return {};
     CommandAdmission result{Admission::deferred, generation_};
     if (restore_) {
         if (restore_->pauseRequestedAt || restore_->positionIssuedAt) {

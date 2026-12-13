@@ -5,6 +5,9 @@
 #include "vlc_worker_request_queue.h"
 #include "vlc_composition_contract.h"
 #include "backend_debug.h"
+#include "backend_runtime.h"
+#include <wincrypt.h>
+#include <cstdlib>
 #include <objbase.h>
 #include <shellapi.h>
 #include <algorithm>
@@ -22,6 +25,7 @@
 #include <utility>
 
 namespace {
+#ifndef MEDIA_BDJ_HELPER_TEST
 namespace wire = media::vlc_worker;
 constexpr UINT drainMessage = WM_APP + 0x3a1;
 constexpr UINT_PTR heartbeatTimer = 1;
@@ -31,6 +35,7 @@ constexpr std::size_t queueLimit = 64;
 constexpr std::size_t replyAdmitLimit = queueLimit - 6;
 constexpr DWORD replySendMs = 350;
 constexpr unsigned maxReplyTimeouts = 5;
+#endif
 
 class Handle {
     HANDLE value_{};
@@ -56,6 +61,143 @@ class Handle {
     }
     explicit operator bool() const noexcept { return value_ && value_ != INVALID_HANDLE_VALUE; }
 };
+// This worker owns one playback session. Never use the disc, profile, PATH or
+// CWD to locate the BD-J support code. The launcher verifies the full package.
+// Retain read-only handles to the critical helpers throughout the session.
+class BdjSupport {
+    using Path = std::filesystem::path;
+    std::vector<Handle> held_;
+    static bool digest(HANDLE file, std::string_view expected) {
+        struct Hash {
+            HCRYPTPROV provider{};
+            HCRYPTHASH hash{};
+            ~Hash() {
+                if (hash) CryptDestroyHash(hash);
+                if (provider) CryptReleaseContext(provider, 0);
+            }
+        } state;
+        if (!CryptAcquireContextW(&state.provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
+            !CryptCreateHash(state.provider, CALG_SHA_256, 0, 0, &state.hash)) return false;
+        BYTE bytes[65536];
+        for (;;) {
+            DWORD count{};
+            if (!ReadFile(file, bytes, sizeof(bytes), &count, nullptr)) return false;
+            if (!count) break;
+            if (!CryptHashData(state.hash, bytes, count, 0)) return false;
+        }
+        BYTE value[32];
+        DWORD size = sizeof(value);
+        if (!CryptGetHashParam(state.hash, HP_HASHVAL, value, &size, 0) ||
+            size != sizeof(value) || expected.size() != 2 * size) return false;
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (DWORD i = 0; i < size; ++i)
+            if (hex[value[i] >> 4] != expected[i*2] || hex[value[i] & 15] != expected[i*2+1]) return false;
+        return true;
+    }
+    bool pin(const Path& path, std::string_view expected) {
+        Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!file || !GetFileInformationByHandle(file.get(), &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+            info.nFileSizeHigh || info.nFileSizeLow > 100 * 1024 * 1024) return false;
+        wchar_t resolved[MAX_PATH+4]{};
+        const DWORD count = GetFinalPathNameByHandleW(file.get(), resolved, DWORD(std::size(resolved)), 0);
+        if (!count || count >= std::size(resolved) || !std::wstring_view(resolved).starts_with(LR"(\\?\)") ||
+            _wcsicmp(path.c_str(), resolved+4) || !digest(file.get(), expected)) return false;
+        held_.push_back(std::move(file));
+        return true;
+    }
+public:
+    static Path directory(const Path& executable) {
+        if (!media::backend_runtime::localPath(executable)) return {};
+        auto folder = executable.parent_path();
+        for (const auto* name : {L"native-gpui", L"artifacts", L"runtime"}) {
+            if (_wcsicmp(folder.filename().c_str(), name)) return {};
+            folder = folder.parent_path();
+        }
+        return folder / L"bdj";
+    }
+    bool verify(const Path& root) {
+        // libbluray 1.4.1 uses narrow getenv() and MAX_PATH on Windows.
+        // An ambiguous path or a classpath list must not select other code.
+        if (!media::backend_runtime::localPath(root) || root.native().size() + 48 >= MAX_PATH ||
+            std::any_of(root.native().begin(), root.native().end(),
+                        [](wchar_t c) { return c < 32 || c > 126 || c == L';'; })) return false;
+        for (const auto* sub : {L"", L"jre", LR"(jre\bin)", LR"(jre\bin\server)", LR"(jre\lib)"}) {
+            const DWORD flags = GetFileAttributesW((*sub ? root / sub : root).c_str());
+            if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) ||
+                (flags & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        }
+        // The Java 8 legacy subtree would precede bin/server in libbluray.
+        if (GetFileAttributesW((root / L"jre/jre").c_str()) != INVALID_FILE_ATTRIBUTES ||
+            GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        static constexpr struct { const wchar_t* file; const char* hash; } pins[] = {
+            {L"libbluray-j2se-1.4.1.jar", "D5E77DC1F606D16E2A0D65FE7DF694EF51B5CAF7769469A28FB0B1026D66F75B"},
+            {L"libbluray-awt-j2se-1.4.1.jar", "32ABCA728318F04108DC057C747D75451E7E3138EA2EFA4917F17FBC28D2263E"},
+            {LR"(jre\bin\server\jvm.dll)", "E5C169A8EAC2E7DD5447312DAE8572A5C7C80B27FAAE26D47CBB049F12186B23"},
+            {LR"(jre\bin\vcruntime140.dll)", "02C6AA0E6E624411A9F19B0360A7865AB15908E26024510E5C38A9C08362C35A"},
+            {LR"(jre\bin\vcruntime140_1.dll)", "7DD9AA02E271C68CA6D5F18D651D23A15D7259715AF43326578F7DDE27F37637"},
+            {LR"(jre\bin\msvcp140.dll)", "A4C2229BDC2A2A630ACDC095B4D86008E5C3E3BC7773174354F3DA4F5BEB9CDE"},
+            {LR"(jre\bin\java.dll)", "357AF12DAAABF314C009AA21F271B6E11272FB7706C9B39B4AC07764C9D3C537"},
+            {LR"(jre\bin\jimage.dll)", "1125970D688AEF8C82C281336AC36BE04552324FB9C52BD8E322DE9D98C772EE"},
+            {LR"(jre\bin\zip.dll)", "E36733CB30E6008F5575C3ECBBD27CC1E3796E5A79042CAF050538326D5CDDF8"},
+            {LR"(jre\bin\awt.dll)", "CD81EC9E6A1FE6CD508F3A7BDF3ED6F5E332C33E3C5B514BA3732D826037BF3D"},
+            {LR"(jre\lib\modules)", "D0835DF3237848029DAB472A80C95E81B29D32A6723CAA502C363901E9022B65"},
+        };
+        for (const auto& item : pins)
+            if (!pin(root / item.file, item.hash)) return false;
+        return true;
+    }
+    static bool environment(const Path& root) {
+        // The VLC plugin imports getenv from MSVCRT, while this executable
+        // uses UCRT. Update both private CRT snapshots before loading VLC.
+        using Put = int (__cdecl*)(const wchar_t*, const wchar_t*);
+        const auto crt = LoadLibraryExW(L"msvcrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto put = crt ? reinterpret_cast<Put>(GetProcAddress(crt, "_wputenv_s")) : nullptr;
+        if (!put) return false;
+        const auto set = [put](const wchar_t* name, const wchar_t* value) {
+            return _wputenv_s(name, value) == 0 && put(name, value) == 0;
+        };
+        for (const auto* name : {L"BDJ_JVM_DEBUG", L"BDJ_JVM_TRACE", L"BDJ_JVM_DISABLE_JIT",
+                                 L"CLASSPATH", L"JAVA_TOOL_OPTIONS", L"_JAVA_OPTIONS", L"JDK_JAVA_OPTIONS"})
+            if (!set(name, L"")) return false;
+        // _find_libbluray_jar1 derives the adjacent AWT filename from jar0.
+        return set(L"LIBBLURAY_CP", (root / L"libbluray-j2se-1.4.1.jar").c_str()) &&
+               set(L"JAVA_HOME", (root / L"jre").c_str());
+    }
+    bool prepare(std::wstring& message) {
+        wchar_t exe[MAX_PATH]{};
+        const auto count = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (!count || count >= MAX_PATH) return false;
+        const auto root = directory(exe);
+        if (root.empty()) return true; // Legacy worker layout.
+        if (GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) return true; // Package without the optional runtime.
+        return load(root, message);
+    }
+    bool load(const Path& root, std::wstring& message) {
+        if (!verify(root) || !environment(root)) {
+            message = L"The private Blu-ray menu runtime is incomplete or could not be verified.";
+            return false;
+        }
+        // libbluray opens the JVM by full path, but its DLL flags do not
+        // include the JRE bin directory for dependent DLLs. Retain the module
+        // for this worker's lifetime. No PATH, system or parent changes.
+        const auto bin = root / L"jre" / L"bin";
+        const auto jvm = bin / L"server" / L"jvm.dll";
+        constexpr DWORD search = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS;
+        if (GetModuleHandleW(L"jvm.dll") || !SetDefaultDllDirectories(search) ||
+            !AddDllDirectory(bin.c_str()) ||
+            !LoadLibraryExW(jvm.c_str(), nullptr, search | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)) {
+            message = L"The verified private Java runtime for Blu-ray menus could not load.";
+            return false;
+        }
+        return true;
+    }
+};
+
+#ifndef MEDIA_BDJ_HELPER_TEST
 struct Arguments {
     DWORD parentPid{};
     HWND parentWindow{};
@@ -137,6 +279,7 @@ class Worker {
     HANDLE parent_{}; // Borrowed from wWinMain; remains valid through shutdown.
     HWND window_{};
     Handle surface_, surfaceReady_, surfaceExtent_;
+    BdjSupport bdj_;
     std::unique_ptr<media::VlcBackend> backend_;
     std::deque<wire::Packet> commands_;
     std::uint64_t lastRequest_{};
@@ -210,7 +353,7 @@ class Worker {
                         reinterpret_cast<WPARAM>(window_),reinterpret_cast<LPARAM>(&data),
                         SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT|SMTO_BLOCK,budget,&accepted)) {
                         if (!accepted && packet.op==wire::Op::navigationAvailable && !packet.payload.empty()) {
-                            if (packet.payload.front()==2) packet.payload.front()=1;
+                            if (packet.payload.front()>1) --packet.payload.front();
                             else packet.payload.clear();
                             continue;
                         }
@@ -261,7 +404,9 @@ class Worker {
             helloSent_ = send(wire::Op::hello, 0, payload.take());
             // Negotiate the disc-aware catalog. Hosts that only recognize the
             // original empty advertisement keep their original payload layout.
-            if (helloSent_) send(wire::Op::navigationAvailable, 0, {2});
+            // V3 accepts the Blu-ray popup action and navigation on overlaid
+            // titles. Its catalog remains byte-compatible with V2.
+            if (helloSent_) send(wire::Op::navigationAvailable, 0, {3});
         } catch (...) {}
     }
     // Probe the opened adapter, not the pre-open player. A minimal test
@@ -342,7 +487,8 @@ class Worker {
                 surfaceExtent_=std::move(incomingExtent);
             }
             std::wstring message;
-            const bool opened = backend_->open(source, video, window_, message);
+            const bool opened = (!source.starts_with(L"bluray:///") || bdj_.prepare(message)) &&
+                                backend_->open(source, video, window_, message);
             result = opened ? wire::ackBooleanTrue : wire::ackBooleanFalse;
             rejectedOpen_.reset();
             if (!opened) {
@@ -573,8 +719,10 @@ class Worker {
         return DefWindowProcW(window, message, wp, lp);
     }
 };
+#endif
 } // namespace
 
+#ifndef MEDIA_BDJ_HELPER_TEST
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     try {
         auto options = arguments();
@@ -605,3 +753,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
     } catch (...) { return ERROR_UNHANDLED_EXCEPTION; }
 }
+#endif

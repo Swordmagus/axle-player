@@ -1,6 +1,9 @@
 //! Independent lifetimes for playback alerts, fullscreen headings and the pointer.
 //! Never change the process-wide ShowCursor counter or a system preference.
+#![forbid(unsafe_code)]
+
 use gpui::SharedString;
+use media_player_client::windows_appearance::update_cursor;
 use std::time::{Duration, Instant};
 
 const ALERT: Duration = Duration::from_secs(10);
@@ -90,39 +93,10 @@ impl Overlay {
         if !enabled && self.last_pointer.is_none() && !self.cursor_hidden {
             return;
         }
-        let mut point = Point { x: 0, y: 0 };
-        // Check native ownership even while GPUI retains a stale hover flag.
-        let ours = unsafe {
-            GetForegroundWindow() as usize == hwnd
-                && GetCursorPos(&mut point) != 0
-                && WindowFromPoint(point) == hwnd
-        };
-        let hide = self.resting((enabled && ours).then_some((point.x, point.y)), now);
-        unsafe {
-            if ours && hide && (!self.cursor_hidden || GetCursor() != 0) {
-                SetCursor(0);
-            } else if ours && self.cursor_hidden && !hide && GetCursor() == 0 {
-                SetCursor(LoadCursorW(0, 32512));
-            }
-        }
-        self.cursor_hidden = hide;
+        self.cursor_hidden = update_cursor(hwnd, self.cursor_hidden, |point| {
+            self.resting(point.filter(|_| enabled), now)
+        });
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetCursorPos(point: *mut Point) -> i32;
-    fn WindowFromPoint(point: Point) -> usize;
-    fn GetForegroundWindow() -> isize;
-    fn GetCursor() -> usize;
-    fn SetCursor(cursor: usize) -> usize;
-    fn LoadCursorW(instance: usize, name: usize) -> usize;
 }
 
 #[cfg(test)]
@@ -151,6 +125,19 @@ mod tests {
         assert!(!state.resting(Some((51, 14)), now + IDLE));
         assert!(!state.resting(None, now + IDLE));
         assert!(!state.resting(start, now + IDLE + IDLE));
+    }
+
+    #[test]
+    fn missing_window_cannot_hide_or_restore_another_windows_cursor() {
+        let now = Instant::now();
+        let mut state = Overlay {
+            cursor_hidden: true,
+            last_pointer: Some((12, 24, now)),
+            ..Overlay::default()
+        };
+        state.cursor(0, true, now + IDLE);
+        assert!(state.last_pointer.is_none());
+        assert!(!state.cursor_hidden);
     }
     #[test]
     fn title_motion_can_reverse_and_respects_reduced_motion() {

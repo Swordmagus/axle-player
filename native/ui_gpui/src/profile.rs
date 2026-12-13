@@ -107,9 +107,26 @@ impl MediaApp {
         let Some(path) = self.current.clone() else {
             return;
         };
+        if matches!(open.queue, OpenQueue::Preview(_) | OpenQueue::Stream) {
+            // A live source can carry a private endpoint or signed URL. Keep
+            // the file queue intact and never advance it on a live-source EOF.
+            self.end_of_item.stop();
+            return;
+        }
+        let queue = if let OpenQueue::WithSubtitle(subtitle) = open.queue {
+            if self.player.as_ref().is_none_or(|player| !player.command_with_path(
+                generation, Action::SubtitleFile, &subtitle,
+            )) {
+                self.error = Some(self.reports.issue("playback", "MediaApp::confirm_open",
+                    "The file opened, but the subtitle could not be added."));
+            }
+            OpenQueue::Replace(vec![path.clone()])
+        } else {
+            open.queue
+        };
         let mut replace = false;
         if self.browser.queue_revision() == open.revision {
-            match open.queue {
+            match queue {
                 _ if self.disc => {
                     self.queue.clear();
                     replace = true;

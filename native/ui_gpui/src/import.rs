@@ -1,10 +1,22 @@
 //! File picker, direct files and drop share one ordered, bounded expansion.
 //! Library and playlist selection still own their original playback slots.
+#![forbid(unsafe_code)]
+
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_FILES: usize = 10_000;
 const MAX_VISITED: usize = 50_000;
+
+const MEDIA_EXTENSIONS: &str = include!("../../src/library_extensions.h");
+
+pub(super) fn classify(path: &Path) -> Option<bool> {
+    let extension = path.extension()?.to_str()?;
+    let (audio, video) = MEDIA_EXTENSIONS.split_once('|')?;
+    [audio, video].into_iter().position(|group| {
+        group.split_ascii_whitespace().any(|ext| ext.eq_ignore_ascii_case(extension))
+    }).map(|group| group == 1)
+}
 
 fn playlist(path: &Path) -> bool {
     SourceKind::of(path, false) == SourceKind::Local
@@ -117,13 +129,19 @@ impl MediaApp {
         }
         let stop = Arc::new(AtomicBool::new(false));
         self.import_cancel = Some(stop.clone());
+        let worker_token = stop.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { expand(paths, folder, &stop) });
+            .spawn(async move { expand(paths, folder, &worker_token) });
         cx.spawn(async move |entity, cx| {
             let outcome = task.await;
             let _ = entity.update(cx, |view, cx| {
-                if view.closing || view.open_request != id || view.import_cancel.take().is_none() {
+                // An intervening picker or queue edit can change open_request
+                // without launching another import. Retire our own hold on
+                // end-of-item advancement even in that case, never a new one.
+                if view.import_cancel.take_if(|active| Arc::ptr_eq(active, &stop)).is_none()
+                    || view.closing || view.open_request != id
+                {
                     return;
                 }
                 match outcome {
@@ -149,10 +167,24 @@ mod tests {
 
     #[test]
     fn consistent_extensions_and_import_limits() {
-        for name in ["x.FLV", "x.ogv", "x.MTS", "x.vob", "x.mp4"] {
-            assert_eq!(media_extension(Path::new(name)), Some(true));
-            assert!(droppable(&[name.into()]));
+        let mut paths = Vec::new();
+        for (video, extensions) in [
+            (false, "mp3 flac wav m4a aac ogg opus wma alac aiff MKA"),
+            (true, "mp4 mkv avi mov m4v wmv webm m2ts MTS mpg mpeg ts vob FLV ogv 3GP Av1"),
+        ] {
+            for ext in extensions.split_ascii_whitespace() {
+                let path = PathBuf::from(format!("name.{ext}"));
+                assert_eq!(media_extension(&path), Some(video));
+                paths.push(path);
+            }
         }
+        assert_eq!(paths.len(), 28);
+        assert_eq!(MEDIA_EXTENSIONS.split([' ', '|']).count(), paths.len());
+        paths.push("list.M3U8".into());
+        assert!(droppable(&paths));
+        paths.push("subtitles.srt".into());
+        assert!(!droppable(&paths));
+        assert!(!droppable(&["x.mp".into()]));
         assert!(playlist(Path::new("list.M3U8")));
         assert!(!playlist(Path::new("https://example.invalid/live.m3u8")));
         let cancelled = AtomicBool::new(false);
@@ -160,5 +192,34 @@ mod tests {
         assert!(expand(files, false, &cancelled).is_err());
         cancelled.store(true, Ordering::Relaxed);
         assert!(expand(vec!["list.m3u".into()], false, &cancelled).is_err());
+    }
+
+    #[test]
+    fn ordered_utf8_playlist_expansion_is_atomic_for_mixed_sources() {
+        let base = std::env::var_os("MEDIA_PLAYER_TEST_ROOT")
+            .map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!("import-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("音楽.mKa");
+        let b = root.join("video.3gp");
+        let list = root.join("music.M3U8");
+        let broken = root.join("bad.m3u");
+        fs::write(&a, []).unwrap();
+        fs::write(&b, []).unwrap();
+        fs::write(&list, "\u{feff}#EXTM3U\n音楽.mKa\n音楽.mKa\n").unwrap();
+        let stop = AtomicBool::new(false);
+        let inputs = vec![b.clone(), list.clone(), b.clone()];
+        assert!(droppable(&inputs));
+        assert_eq!(expand(inputs, false, &stop).unwrap(), [b.clone(), a.clone(), a.clone(), b.clone()]);
+        assert_eq!(expand(vec![root.clone()], true, &stop).unwrap(), [b.clone(), a.clone()]);
+        for invalid in ["music.M3U8\nbad.m3u\n", "video.3gp\nunavailable.m3u8\n"] {
+            fs::write(&broken, invalid).unwrap();
+            assert!(expand(vec![b.clone(), list.clone(), broken.clone()], false, &stop).is_err());
+        }
+        for file in [a, b, list, broken] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
     }
 }

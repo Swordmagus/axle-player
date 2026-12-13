@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+
 use std::{fs, io, path::Path};
+use media_player_client::windows_appearance::ContrastColors;
 
 use gpui::{Background, Rgba, WindowAppearance, linear_color_stop, linear_gradient, rgb};
 use windows::UI::ViewManagement::{UIColorType, UISettings};
@@ -166,7 +169,7 @@ impl Appearance {
 
     pub fn palette(self, playing: bool) -> Palette {
         if let Some(roles) = self.contrast {
-            return roles.palette();
+            return roles.into();
         }
         let light = !playing
             && match self.theme {
@@ -227,86 +230,29 @@ impl Appearance {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ContrastColors {
-    window: u32,
-    window_text: u32,
-    menu: u32,
-    menu_text: u32,
-    highlight: u32,
-    highlight_text: u32,
-    disabled: u32,
-    button_face: u32,
-}
-
-impl ContrastColors {
-    fn read() -> Option<Self> {
-        #[repr(C)]
-        struct HighContrast {
-            size: u32,
-            flags: u32,
-            scheme: *mut u16,
-        }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn SystemParametersInfoW(
-                action: u32,
-                size: u32,
-                data: *mut std::ffi::c_void,
-                flags: u32,
-            ) -> i32;
-            fn GetSysColor(index: i32) -> u32;
-        }
-        let size = size_of::<HighContrast>() as u32;
-        let mut contrast = HighContrast {
-            size,
-            flags: 0,
-            scheme: std::ptr::null_mut(),
-        };
-        // SPI_GETHIGHCONTRAST, HCF_HIGHCONTRASTON. Re-read on Windows color notifications.
-        if unsafe { SystemParametersInfoW(0x0042, size, (&raw mut contrast).cast(), 0) } == 0
-            || contrast.flags & 1 == 0
-        {
-            return None;
-        }
-        let color = |index| {
-            let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
-            u32::from_be_bytes([0, r, g, b])
-        };
-        Some(Self {
-            window: color(5),
-            window_text: color(8),
-            menu: color(4),
-            menu_text: color(7),
-            highlight: color(13),
-            highlight_text: color(14),
-            disabled: color(17),
-            button_face: color(15),
-        })
-    }
-
-    fn palette(self) -> Palette {
+impl From<ContrastColors> for Palette {
+    fn from(roles: ContrastColors) -> Self {
         let opaque = |color: u32| color << 8 | 0xff;
-        let [_, r, g, b] = self.window.to_be_bytes();
+        let [_, r, g, b] = roles.window.to_be_bytes();
         Palette {
             light: u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 >= 128_000,
             high_contrast: true,
-            accent: self.highlight,
-            accent_ink: self.highlight_text,
-            system: Some(self.highlight),
-            text: self.window_text,
-            menu_text: self.menu_text,
-            disabled_text: self.disabled,
-            muted: self.window_text,
-            content_start: self.window,
-            content_end: self.window,
-            pane_start: self.window,
-            pane_end: self.window,
-            chrome: self.window,
-            popup: self.menu,
-            surface: opaque(self.button_face),
-            hover: opaque(self.highlight),
-            border: opaque(self.menu_text),
+            accent: roles.highlight,
+            accent_ink: roles.highlight_text,
+            system: Some(roles.highlight),
+            text: roles.window_text,
+            menu_text: roles.menu_text,
+            disabled_text: roles.disabled,
+            muted: roles.window_text,
+            content_start: roles.window,
+            content_end: roles.window,
+            pane_start: roles.window,
+            pane_end: roles.window,
+            chrome: roles.window,
+            popup: roles.menu,
+            surface: opaque(roles.button_face),
+            hover: opaque(roles.highlight),
+            border: opaque(roles.menu_text),
         }
     }
 }
@@ -417,6 +363,39 @@ fn gradient(degrees: f32, from: Rgba, to: Rgba) -> Background {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_roles_override_theme_and_playback_colors() {
+        let roles = ContrastColors {
+            window: 0xe5e6e7,
+            window_text: 0x010203,
+            menu: 0x121314,
+            menu_text: 0x232425,
+            highlight: 0x343536,
+            highlight_text: 0x454647,
+            disabled: 0x565758,
+            button_face: 0x676869,
+        };
+        let style = Appearance {
+            theme: Theme::Dark,
+            contrast: Some(roles),
+            ..Appearance::default()
+        };
+        for playing in [false, true] {
+            let palette = style.palette(playing);
+            assert!(palette.high_contrast && palette.light);
+            assert_eq!(palette.chrome, roles.window);
+            assert_eq!(palette.text, roles.window_text);
+            assert_eq!(palette.menu_text, roles.menu_text);
+            assert_eq!(palette.popup, roles.menu);
+            assert_eq!(palette.accent, roles.highlight);
+            assert_eq!(palette.accent_ink, roles.highlight_text);
+            assert_eq!(palette.disabled_text, roles.disabled);
+            assert_eq!(palette.surface, 0x676869ff);
+            assert_eq!(palette.hover, 0x343536ff);
+            assert_eq!(palette.border, 0x232425ff);
+        }
+    }
 
     #[test]
     fn blocked_preferences_keep_the_last_applied_values() {

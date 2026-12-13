@@ -19,15 +19,29 @@
 
 namespace media {
 inline std::wstring lower(std::wstring value) { for (auto& c : value) c = (wchar_t)towlower(c); return value; }
-inline bool audioFile(const std::filesystem::path& p) {
-    const auto ext = lower(p.extension().wstring());
-    return std::wstring(L"|.mp3|.flac|.wav|.m4a|.aac|.ogg|.opus|.wma|.alac|.aiff|").find(L"|" + ext + L"|") != std::wstring::npos && !ext.empty();
+enum class LibraryKind { other, audio, video };
+inline LibraryKind libraryKind(const std::filesystem::path& path) {
+    constexpr std::string_view names =
+#include "library_extensions.h"
+    ;
+    const auto suffix = path.extension().wstring();
+    if (suffix.size() < 2) return LibraryKind::other;
+    const auto ext = std::wstring_view(suffix).substr(1);
+    auto kind = LibraryKind::audio;
+    for (size_t pos = 0; pos < names.size();) {
+        const auto end = names.find_first_of(" |", pos);
+        const auto name = names.substr(pos, end - pos);
+        if (std::equal(ext.begin(), ext.end(), name.begin(), name.end(), [](wchar_t a, char b) {
+            return (a >= L'A' && a <= L'Z' ? a + (L'a' - L'A') : a) == b;
+        })) return kind;
+        if (end == names.npos) break;
+        if (names[end] == '|') kind = LibraryKind::video;
+        pos = end + 1;
+    }
+    return LibraryKind::other;
 }
-inline bool mediaFile(const std::filesystem::path& p) {
-    if (audioFile(p)) return true;
-    const auto ext = lower(p.extension().wstring());
-    return std::wstring(L"|.mp4|.mkv|.avi|.mov|.m4v|.wmv|.webm|.m2ts|.mts|.mpg|.mpeg|.ts|.vob|.flv|.ogv|").find(L"|" + ext + L"|") != std::wstring::npos && !ext.empty();
-}
+inline bool audioFile(const std::filesystem::path& p) { return libraryKind(p) == LibraryKind::audio; }
+inline bool mediaFile(const std::filesystem::path& p) { return libraryKind(p) != LibraryKind::other; }
 struct ScanLimits {
     size_t maxFiles = 5000, maxVisited = 50000, maxFolders = 256;
 };
@@ -260,9 +274,12 @@ public:
     }
     std::vector<std::wstring> foldersFor(bool audio) const {
         auto result = folders;
-        for (const auto& path : audio ? musicFolders : videoFolders)
-            if (std::none_of(result.begin(), result.end(), [&](const auto& entry) { return lower(entry) == lower(path); }))
-                result.push_back(path);
+        const auto& typed = audio ? musicFolders : videoFolders;
+        if (typed.empty()) return result;
+        std::set<std::wstring> keys;
+        for (const auto& path : folders) keys.insert(lower(path));
+        for (const auto& path : typed)
+            if (keys.insert(lower(path)).second) result.push_back(path);
         return result;
     }
     void addFolder(bool audio, const std::wstring& path) {
@@ -310,7 +327,7 @@ public:
         // invalid paths, so repeated aliases cannot bypass the work bound.
         size_t folderRecords = 0;
         bool stop = false;
-        std::set<std::wstring> seenFolders, seenFiles;
+        std::set<std::wstring> seenFolders, seenFiles, coveredRoots;
         using Entry = std::tuple<std::wstring, std::wstring, std::wstring, std::uint64_t>;
         std::vector<Entry> selected; // cached name/key/path; no lowercase work in sort
         for (const auto* paths : {&folders, &typed}) {
@@ -323,28 +340,50 @@ public:
                 auto directory = std::filesystem::absolute(std::filesystem::path(dir), pathError).lexically_normal();
                 if (pathError) { ++result.errorCount; continue; }
                 while (!directory.has_filename() && directory != directory.root_path()) directory = directory.parent_path();
-                if (!seenFolders.insert(lower(directory.wstring())).second) continue;
+                const auto rootKey = lower(directory.wstring());
+                if (!seenFolders.insert(rootKey).second) continue;
+                // Only skip a subtree after a complete recursive scan. An
+                // explicit root behind a skipped junction can still be opened.
+                if (!coveredRoots.empty()) {
+                    auto parent = directory;
+                    bool covered = false;
+                    while (parent.has_relative_path()) {
+                        parent = parent.parent_path();
+                        if (coveredRoots.contains(lower(parent.wstring()))) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (covered) {
+                        if (!std::filesystem::is_directory(directory, pathError)) ++result.errorCount;
+                        continue;
+                    }
+                }
                 std::error_code openError;
                 auto it = std::filesystem::recursive_directory_iterator(directory, openError);
                 if (openError) { ++result.errorCount; continue; }
+                const auto priorErrors = result.errorCount;
+                bool recursive = !audio;
                 while (it != std::filesystem::recursive_directory_iterator()) {
                     if (cancelled()) { stop = true; break; }
                     if (result.visited >= limits.maxVisited) { result.truncated = true; stop = true; break; }
                     ++result.visited;
-                    std::error_code entryError;
                     // Existing music roots represent albums. Video roots include
                     // nested folders. Both obey identical quotas and skip junctions.
                     WIN32_FILE_ATTRIBUTE_DATA info{};
                     const auto attr = GetFileAttributesExW(extendedFilePath(it->path()).c_str(),
                         GetFileExInfoStandard, &info) ? info.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
-                    if (audio || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+                    if (audio || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
                         it.disable_recursion_pending();
+                        recursive = false;
+                    } else if ((attr & FILE_ATTRIBUTE_DIRECTORY) && !coveredRoots.empty() &&
+                               coveredRoots.contains(lower(it->path().wstring()))) {
+                        it.disable_recursion_pending();
+                    }
                     if (attr == INVALID_FILE_ATTRIBUTES) ++result.errorCount;
-                    const bool regular = attr != INVALID_FILE_ATTRIBUTES &&
-                        !(attr & FILE_ATTRIBUTE_REPARSE_POINT) && it->is_regular_file(entryError);
-                    if (entryError) ++result.errorCount;
-                    else if (regular && mediaFile(it->path()) && audioFile(it->path()) == audio) {
-                        auto path = it->path().lexically_normal();
+                    else if (!(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) &&
+                             libraryKind(it->path()) == (audio ? LibraryKind::audio : LibraryKind::video)) {
+                        const auto& path = it->path(); // the root was already normalized
                         auto key = lower(path.wstring());
                         if (seenFiles.insert(key).second) {
                             const auto& time = info.ftLastWriteTime;
@@ -360,6 +399,7 @@ public:
                     if (iterationError) { ++result.errorCount; break; }
                 }
                 if (stop) break;
+                if (recursive && result.errorCount == priorErrors) coveredRoots.insert(rootKey);
             }
             if (stop) break;
         }

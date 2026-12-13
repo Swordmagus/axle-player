@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![forbid(unsafe_code)]
 
 mod appearance;
 mod browser;
@@ -11,6 +12,7 @@ mod import;
 mod library_ui;
 mod menu_bar;
 mod navigation;
+mod open_media;
 mod overlay;
 mod playback;
 mod profile;
@@ -73,6 +75,7 @@ struct Options {
     profile: Option<PathBuf>,
     smoke_report: Option<PathBuf>,
     test_window_title: Option<SharedString>,
+    test_popup_failure: bool,
 }
 
 impl Options {
@@ -100,6 +103,7 @@ impl Options {
             profile: None,
             smoke_report: None,
             test_window_title: None,
+            test_popup_failure: false,
         };
         let mut requested_engine = None;
         let mut chrome_smoke = false;
@@ -111,9 +115,12 @@ impl Options {
             };
             if options.files.len() > 10_000 { bail!("Open up to 10,000 items at a time."); }
             match arg.to_str() {
-                Some("--open" | "--dvd") => {
-                    options.files.push(value()?.into());
-                    options.disc |= arg == "--dvd";
+                Some("--open" | "--dvd" | "--bluray") => {
+                    let source = PathBuf::from(value()?);
+                    options.files.push(if arg == "--bluray" {
+                        open_media::bluray_path(source)
+                    } else { source });
+                    options.disc |= arg != "--open";
                 }
                 Some("--") => {
                     options.files.extend(args.take(10_001-options.files.len()).map(PathBuf::from));
@@ -123,6 +130,7 @@ impl Options {
                 Some("--reference-assets") => options.assets = value()?.into(),
                 Some("--worker") => options.worker = value()?.into(),
                 Some("--trace") => options.trace = Some(value()?.into()),
+                Some("--test-popup-failure") => options.test_popup_failure = true,
                 Some("--profile-root") => options.profile = Some(value()?.into()),
                 Some("--test-window-title") => {
                     options.test_window_title =
@@ -142,10 +150,12 @@ impl Options {
             }
         }
         ensure!(options.files.len() <= 10_000, "Open up to 10,000 items at a time.");
+        ensure!(!options.test_popup_failure || (options.trace.is_some() && options.profile.is_some()),
+            "Popup testing requires an explicit trace and test profile.");
         ensure!(options.profile.as_ref().is_none_or(|p| p.is_absolute()), "The profile directory must be absolute.");
         ensure!(
             !options.disc || options.files.len() == 1,
-            "Open a DVD folder on its own"
+            "Open a disc folder on its own"
         );
         let valid_image = |name: &str| {
             let file = options.assets.join(name);
@@ -206,7 +216,7 @@ fn startup_profile() -> Option<PathBuf> {
                 explicit = Some(path);
             }
             Some("--trace") => { trace = true; args.next(); }
-            Some("--open" | "--dvd" | "--runtime-root" | "--reference-assets" | "--worker"
+            Some("--open" | "--dvd" | "--bluray" | "--runtime-root" | "--reference-assets" | "--worker"
                 | "--test-window-title" | "--smoke-report" | "--backend") => { args.next(); }
             _ => {}
         }
@@ -221,14 +231,14 @@ fn run() -> Result<()> {
         let profile = startup_profile();
         let journal = diagnostics::Journal::start(profile.as_deref(), option_env!("MEDIA_PLAYER_SOURCE_ID"));
         journal.report(diagnostics::Severity::Error, "startup", "options_rejected", "run",
-            "The player could not validate its launch arguments or required assets.", None, None);
+            "The player could not validate its launch arguments or required assets.", None);
     })?);
     let journal = Rc::new(diagnostics::Journal::start(options.profile.as_deref(), option_env!("MEDIA_PLAYER_SOURCE_ID")));
     journal.install_panic_hook();
     let font = fs::read(options.assets.join("MediaPlayerIcons.ttf")).ok();
     let platform = Rc::new(WindowsPlatform::new(false).inspect_err(|_| {
         journal.report(diagnostics::Severity::Error, "startup", "windows_platform", "run",
-            "The Windows UI platform failed to initialize.", None, None);
+            "The Windows UI platform failed to initialize.", None);
     })?);
     let failed = Rc::new(std::cell::Cell::new(false));
     let failed_in_app = failed.clone();
@@ -266,7 +276,7 @@ fn run() -> Result<()> {
         })();
         if launch.is_err() {
             journal.report(diagnostics::Severity::Error, "startup", "window_creation", "run",
-                "The player could not create its main window.", None, None);
+                "The player could not create its main window.", None);
             options.record("startup-error window_creation");
             failed_in_app.set(true);
             cx.quit();
@@ -377,6 +387,7 @@ struct MenuParent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
+    Media(open_media::Browse),
     Files,
     Folder,
     Subtitle,
@@ -453,6 +464,7 @@ struct FullscreenProbe {
 
 #[derive(Clone, Copy)]
 enum Command {
+    Media(open_media::Action),
     ToggleMenu(Menu),
     ToggleMenuBar,
     Submenu(Menu),
@@ -480,6 +492,7 @@ enum Command {
     DismissError,
     PlayPause,
     Native(Action, f64),
+    Rtx(u64, bool),
     VolumeDelta(i32),
     Previous,
     Next,
@@ -545,6 +558,8 @@ struct ThumbnailRequests {
     active: Vec<(u64, PathBuf)>,
     epoch: u64,
     deferred: bool,
+    started: u64,
+    stale: u64,
 }
 
 impl ThumbnailRequests {
@@ -561,9 +576,14 @@ impl ThumbnailRequests {
     }
 
     fn complete(&mut self, epoch: u64, path: &Path) -> bool {
-        self.active
-            .retain(|(generation, active)| *generation != epoch || active != path);
-        self.epoch == epoch && self.visible.iter().any(|wanted| wanted == path)
+        let Some(slot) = self.active.iter().position(|(id, active)| *id == epoch && active == path)
+        else { return false };
+        self.active.swap_remove(slot);
+        let wanted = self.epoch == epoch && self.visible.iter().any(|wanted| wanted == path);
+        if !wanted {
+            self.stale = self.stale.saturating_add(1);
+        }
+        wanted
     }
 }
 
@@ -578,6 +598,8 @@ impl VolumeRequest {
     // After release, a missing acknowledgement yields to the actual backend.
     const ACK_TIMEOUT: Duration = Duration::from_secs(1);
 }
+
+type MenuAnchors = Rc<RefCell<HashMap<Menu, (gpui::Size<Pixels>, Bounds<Pixels>)>>>;
 
 struct MediaApp {
     reports: bug_report::Reporter,
@@ -622,7 +644,7 @@ struct MediaApp {
     menu_session: u64,
     menu_focus: FocusHandle,
     menu_return_focus: Option<FocusHandle>,
-    menu_anchors: Rc<RefCell<HashMap<Menu, (gpui::Size<Pixels>, Bounds<Pixels>)>>>,
+    menu_anchors: MenuAnchors,
     menu_scrolls: RefCell<HashMap<Menu, ScrollHandle>>,
     open_request: u64,
     import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -642,6 +664,7 @@ struct MediaApp {
     loop_markers: LoopMarkers,
     bookmarks: std::collections::HashMap<PathBuf, Vec<f64>>,
     entry: Option<Entry>,
+    open_media: Option<open_media::Panel>,
     entry_focus: FocusHandle,
     equalizer: Option<EqualizerPanel>,
     equalizer_focus: FocusHandle,
@@ -683,7 +706,7 @@ impl MediaApp {
         let player = Player::new(hwnd, &options.runtime, &options.worker);
         if player.is_err() {
             reports.journal.report(diagnostics::Severity::Error, "playback", "controller_init",
-                "MediaApp::new", "The native playback controller could not start.", None, None);
+                "MediaApp::new", "The native playback controller could not start.", None);
         }
         if let (Ok(player), Some(path)) = (&player, &options.trace) {
             player.trace(path);
@@ -697,6 +720,9 @@ impl MediaApp {
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.chrome_activity = true;
+                if window.focused(cx).is_none() && !view.picker_open {
+                    window.focus(&view.focus, cx);
+                }
                 window.refresh();
                 view.refresh_appearance(window, cx);
                 view.options.record("owner-active 1");
@@ -833,6 +859,7 @@ impl MediaApp {
             loop_markers: LoopMarkers::default(),
             bookmarks: Default::default(),
             entry: None,
+            open_media: None,
             entry_focus: cx.focus_handle(),
             equalizer: None,
             equalizer_focus: cx.focus_handle(),
@@ -952,8 +979,9 @@ impl MediaApp {
                     self.poll_counts = (Instant::now(), 0, 0);
                 }
             }
-            let opening_failure = (state.failed() || Self::empty_opening_end(&state)) && self.opening_route
-                .is_some_and(|(generation,_)| generation == state.generation);
+            let opening_failure = self.opening_route
+                .is_some_and(|(generation,_)| generation == state.generation)
+                && (state.failed() || (state.ended() && Self::empty_opening_end(&state, self.current_source())));
             if self.observe_opening_route(&state, cx) {
                 return Duration::from_millis(16);
             }
@@ -1088,7 +1116,7 @@ impl MediaApp {
                 self.state.ready(),
                 self.state.ended(),
                 held,
-            ) {
+            ) && !matches!(self.current_source(), SourceKind::Address | SourceKind::Capture) {
                 self.record_slot("queue-eof");
                 self.select_adjacent(Step::End, cx);
             }
@@ -1122,10 +1150,17 @@ impl MediaApp {
         }
         let interval = if self.chrome.animating() || self.overlay.animating() {
             12
+        } else if self.state.retired() && !self.closing && self.opening_route.is_none()
+            && self.current.is_some() && self.scrub.is_none() && self.menu.is_none()
+            && self.volume_request.is_none() && self.profile_pending() == 0
+        {
+            // No graph is left to advance. Pointer, keyboard and dialog
+            // events are delivered by GPUI independently of this poll.
+            100
         } else if !window.is_window_active() && !self.closing && self.opening_route.is_none()
             && !self.state.playing() && self.scrub.is_none() && self.menu.is_none()
             && self.volume_request.is_none() && self.current.is_some() {
-            100
+            150
         } else if self.closing || self.current.is_some() {
             33
         } else {
@@ -1246,11 +1281,20 @@ impl MediaApp {
     // Called after the browser publishes a new scan. In-flight Windows thumbnail
     // calls cannot be interrupted, so retain their slots until they finish.
     fn queue_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.trace_thumbnails();
         self.thumbnail_requests.epoch = self.thumbnail_requests.epoch.wrapping_add(1);
         self.thumbnail_requests.visible.clear();
         let items = self.browser.data.music.iter().chain(&self.browser.data.videos);
         for stale in self.thumbnail_policy.refresh(items.map(|i| (i.path.as_path(), i.modified))) {
             if let Some(Some(image)) = self.thumbnails.remove(&stale) { cx.drop_image(image, None); }
+        }
+    }
+
+    fn trace_thumbnails(&self) {
+        if self.options.trace.is_some() {
+            self.options.record(&format!("library-thumbnails started={} stale={} {}",
+                self.thumbnail_requests.started, self.thumbnail_requests.stale,
+                self.thumbnail_policy.trace()));
         }
     }
 
@@ -1285,6 +1329,7 @@ impl MediaApp {
                 break;
             };
             let epoch = self.thumbnail_requests.epoch;
+            self.thumbnail_requests.started = self.thumbnail_requests.started.saturating_add(1);
             self.thumbnail_requests.active.push((epoch, path.clone()));
             cx.spawn(async move |view, cx| {
                 let (path, image, bytes, revision) = cx
@@ -1317,21 +1362,23 @@ impl MediaApp {
     }
 
     fn route_for(&self, source: SourceKind) -> Option<Route> {
-        routing::select(source, self.pinned_engine, &self.options.engines)
+        routing::select(source, source.open_pin(self.pinned_engine), &self.options.engines)
     }
 
     fn current_source(&self) -> SourceKind {
         self.current.as_deref().map_or(SourceKind::Local, |p| SourceKind::of(p, self.disc))
     }
 
-    fn start_route(&mut self, path: &Path, disc: bool, route: Route) -> bool {
+    fn start_route(&mut self, path: &Path, disc: bool, route: Route, preview: Option<media_player_client::CaptureSource>) -> bool {
         let Some(player) = &self.player else { return false };
         let before = player.poll().map(|state| state.generation);
         let source = SourceKind::of(path, disc);
         if self.options.trace.is_some() {
             self.options.record(&format!("route attempt {source:?} {} reason {}",route.engine.id(),route.reason));
         }
-        let accepted = if disc { player.open_disc(path, route.engine) }
+        let accepted = if let Some(kind) = preview {
+            source == SourceKind::Capture && route.engine == Engine::Vlc && player.preview_capture(kind)
+        } else if disc { player.open_disc(path, route.engine) }
             else { player.open(path, route.engine) };
         let state = player.poll().unwrap_or_default();
         // An immediate host startup failure can consume a new controller generation.
@@ -1341,14 +1388,16 @@ impl MediaApp {
             && player.host_startup_failed(state.generation);
         if !accepted && !can_retry {
             self.options.record("route rejected");
-            self.error = Some(self.reports.ui_error("routing", "MediaApp::start_route", "The selected playback engine rejected the source.", state.error().unwrap_or_else(|| if disc {
-                "Choose an authored DVD folder containing VIDEO_TS".into()
+            self.error = Some(self.reports.opening_error(Some(player),
+                before.filter(|old| *old != state.generation).map(|_| state.generation),
+                "MediaApp::start_route", "The selected playback engine rejected the source.", state.error().unwrap_or_else(|| if disc {
+                open_media::rejection(source).into()
             } else { "Could not open the selected media".into() }).into()));
             return false;
         }
         self.opening_route = None;
         self.engine = route.engine;
-        if Self::empty_opening_end(&state) {
+        if Self::empty_opening_end(&state, source) {
             // The controller accepted this generation but it already ended
             // during the first poll. Keep the source available for retry.
             self.state = state;
@@ -1369,11 +1418,14 @@ impl MediaApp {
         true
     }
 
-    fn empty_opening_end(state: &PlaybackState) -> bool {
+    fn empty_opening_end(state: &PlaybackState, source: SourceKind) -> bool {
         // A clip shorter than one poll can reach EOF with a valid clock.
         // Only apply this to an unconfirmed opening, never a seek or replay.
         state.ended() && state.extent == 0 && state.surface == 0
-            && ![state.duration, state.position].into_iter().any(|t| t.is_finite() && t > 0.0)
+            && !(state.position.is_finite() && state.position > 0.0)
+            // A server can expose container duration while refusing the range
+            // needed for the first sample. Duration alone is not progress.
+            && (source == SourceKind::Address || !(state.duration.is_finite() && state.duration > 0.0))
     }
 
     fn report_empty_opening(&mut self) {
@@ -1383,10 +1435,12 @@ impl MediaApp {
         // queue or cause repeat mode to reopen the rejected file.
         self.end_of_item.stop();
         self.options.record("route failed terminal ended-before-ready");
-        self.error = Some(self.reports.issue(
-            "routing",
+        self.error = Some(self.reports.opening_error(
+            self.player.as_ref(),
+            Some(self.state.generation),
             "MediaApp::report_empty_opening",
-            "Playback ended before audio or video could start. Check the file or try another source.",
+            "The opening generation ended before the first media sample.",
+            "Playback ended before audio or video could start. Check the file or try another source.".into(),
         ));
     }
 
@@ -1395,7 +1449,7 @@ impl MediaApp {
         if generation != state.generation || self.closing {
             self.opening_route = None;
             self.pending_open = None;
-        } else if Self::empty_opening_end(state) {
+        } else if state.ended() && Self::empty_opening_end(state, self.current_source()) {
             if self.route_work.waiting() { return false; }
             self.report_empty_opening();
             cx.notify();
@@ -1416,7 +1470,7 @@ impl MediaApp {
                     }
                     let fallback = Route { engine, alternative: None, reason: "host-startup-failure" };
                     self.trace_fallback_presentation(engine);
-                    if self.start_route(&path, self.disc, fallback) {
+                    if self.start_route(&path, self.disc, fallback, None) {
                         if let Some(open) = &mut self.pending_open {
                             open.generation = self.state.generation;
                         }
@@ -1431,7 +1485,9 @@ impl MediaApp {
                 self.pending_open = None;
                 self.options.record("route failed terminal");
                 self.opening_route = None;
-                self.error = Some(self.reports.ui_error("routing", "MediaApp::observe_opening_route", "The opening playback generation reported a terminal failure.", state.error().unwrap_or_else(|| "The playback engine could not open this source.".into()).into()));
+                self.error = Some(self.reports.opening_error(self.player.as_ref(), Some(state.generation),
+                    "MediaApp::observe_opening_route", "The opening playback generation reported a terminal failure.",
+                    state.error().unwrap_or_else(|| "The playback engine could not open this source.".into()).into()));
                 cx.notify();
             }
         }
@@ -1446,11 +1502,13 @@ impl MediaApp {
         let source = SourceKind::of(path, disc);
         self.options.record(&format!("route ineligible {source:?}"));
         self.error = Some(self.reports.ui_error("routing", "MediaApp::show_ineligible", "The installed or pinned engines do not accept this source.", match source {
+            SourceKind::BluRay | SourceKind::AudioCd | SourceKind::Vcd | SourceKind::Capture =>
+                "This input needs the isolated VLC engine in the full player.",
             SourceKind::Address => "Open a network address with the VLC engine in the full player.",
             SourceKind::Share => "Choose an engine that can read network paths.",
             SourceKind::Dvd => "Choose VLC or the native MPC engine for an authored DVD folder.",
             SourceKind::SharedDvd => "Open a shared DVD folder with VLC in the full player.",
-            SourceKind::UnsupportedDvd => "Choose a DVD folder on a local drive or a named network server.",
+            SourceKind::UnsupportedDvd => "Choose a local disc folder or an available optical drive.",
             SourceKind::Local => "Choose an available playback engine in Settings.",
         }.into()));
         self.dismiss_menu();
@@ -1458,9 +1516,13 @@ impl MediaApp {
     }
 
     fn accept_source(&mut self, path: PathBuf, disc: bool, route: Route, queue: OpenQueue, cx: &mut Context<Self>) -> bool {
-        let opened = self.start_route(&path, disc, route);
+        let preview = match &queue {
+            OpenQueue::Preview(kind) => Some(*kind),
+            _ => None,
+        };
+        let opened = self.start_route(&path, disc, route, preview);
         if opened {
-            self.title = media_title(&path);
+            self.title = open_media::source_title(&path, disc).unwrap_or_else(|| media_title(&path));
             self.now_playing = true;
             self.disc = disc;
             self.navigation = None;
@@ -1497,11 +1559,12 @@ impl MediaApp {
         let folders = matches!(
             picker,
             Picker::Folder | Picker::Dvd | Picker::LibraryMusic | Picker::LibraryVideo
+                | Picker::Media(open_media::Browse::Folder)
         );
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: !folders,
             directories: folders,
-            multiple: matches!(picker, Picker::Files | Picker::PlaylistFiles),
+            multiple: matches!(picker, Picker::Files | Picker::PlaylistFiles | Picker::Media(open_media::Browse::Files)),
             prompt: Some(
                 match picker {
                     Picker::Files => "Open file(s)",
@@ -1510,6 +1573,7 @@ impl MediaApp {
                     Picker::Dvd => "Open DVD folder",
                     Picker::LibraryMusic | Picker::LibraryVideo => "Add folder",
                     Picker::PlaylistFiles => "Add files to playlist",
+                    Picker::Media(kind) => kind.label(),
                 }
                 .into(),
             ),
@@ -1538,11 +1602,14 @@ impl MediaApp {
                     cx.notify();
                     return;
                 };
-                if picker == Picker::Subtitle {
-                    if generation == view.state.generation {
-                        if let Some(path) = paths.first() {
-                            view.file_command(Action::SubtitleFile, path, cx);
-                        }
+                if let Picker::Media(kind) = picker {
+                    if let Some(panel) = view.open_media.as_mut() {
+                        panel.picked(kind, paths);
+                    }
+                    cx.notify();
+                } else if picker == Picker::Subtitle {
+                    if generation == view.state.generation && let Some(path) = paths.first() {
+                        view.file_command(Action::SubtitleFile, path, cx);
                     }
                 } else if picker == Picker::Dvd {
                     if let Some(path) = paths.into_iter().next() {
@@ -1698,10 +1765,10 @@ impl MediaApp {
                         && !target.starts_with('/')
                         && !text.chars().any(char::is_whitespace)
                 });
-                if valid {
+                if valid && self.options.engines.contains(&Engine::Vlc) {
                     let path = PathBuf::from(text);
                     self.close_entry(window, cx);
-                    self.open(vec![path], cx);
+                    self.request_open(path, false, OpenQueue::Stream, cx);
                     return;
                 }
             }
@@ -1814,7 +1881,7 @@ impl MediaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.closing || self.picker_open || self.entry.is_some() || self.equalizer.is_some() || self.properties.is_some() {
+        if self.closing || self.picker_open || self.entry.is_some() || self.open_media.is_some() || self.equalizer.is_some() || self.properties.is_some() {
             return;
         }
         let files = paths.paths();
@@ -1896,7 +1963,7 @@ impl MediaApp {
             if !accepted {
                 self.reports.journal.report(diagnostics::Severity::Warning, "controls", "command_rejected",
                     "MediaApp::submit_native", "The active engine did not accept a submitted transport command.",
-                    None, Some(action as i64));
+                    Some(action as i64));
             }
             if accepted {
                 match action {
@@ -2143,6 +2210,9 @@ impl MediaApp {
         if self.properties.is_some() && !matches!(command, Command::CloseProperties | Command::OpenReportFolder) {
             return;
         }
+        if self.open_media.is_some() && !matches!(command, Command::Media(..) | Command::Close) {
+            return;
+        }
         if let Some(action) = bug_report::visual_action(command) {
             self.reports.expect_paint(action);
         }
@@ -2172,6 +2242,16 @@ impl MediaApp {
             self.dismiss_menu();
         }
         match command {
+            Command::Media(action) => self.media_action(action, window, cx),
+            Command::Rtx(generation, enable) => {
+                if generation != self.state.generation || self.engine != Engine::MpcNative
+                    || !self.state.supports(Capability::RtxAvailable)
+                    || !self.submit_native(Action::RtxSuperResolution, f64::from(enable))
+                {
+                    self.error = Some(self.reports.issue("playback", "MediaApp::command",
+                        "The renderer could not accept the RTX Video Super Resolution request."));
+                }
+            }
             Command::ToggleMenu(menu) => self.toggle_menu(menu, previous_anchor, window, cx),
             Command::Submenu(menu) => self.enter_submenu(menu, previous_menu),
             Command::ToggleMenuBar => self.show_menu_bar = !self.show_menu_bar,
@@ -2186,8 +2266,8 @@ impl MediaApp {
             Command::OpenFiles => self.open_picker(Picker::Files, window, cx),
             Command::OpenFolder => self.open_picker(Picker::Folder, window, cx),
             Command::OpenDvd => self.open_picker(Picker::Dvd, window, cx),
-            Command::OpenNetwork if self.route_for(SourceKind::Address).is_some() => {
-                self.show_entry(EntryKind::Network, window, cx)
+            Command::OpenNetwork if self.options.engines.contains(&Engine::Vlc) => {
+                self.media_action(open_media::Action::Show(open_media::Tab::Network), window, cx)
             }
             Command::OpenNetwork => {}
             Command::OpenRecent(index) => {
@@ -2303,7 +2383,16 @@ impl MediaApp {
                 self.cancel_scrub(cx);
                 self.request_preference(preference, cx);
             }
-            Command::Navigate(kind, id) => self.invoke_navigation(kind, id),
+            Command::Navigate(kind, id) => {
+                self.invoke_navigation(kind, id);
+                if matches!(kind, NavigationKind::DiscMenu) {
+                    // The Home button disappears as the player controls fade.
+                    // Give keys back to the video before its focus node goes away.
+                    window.focus(&self.focus, cx);
+                    self.chrome_keyboard = false;
+                    self.chrome_activity = false;
+                }
+            }
             Command::EnterDelay(target) => {
                 if self.menu_session == self.state.generation
                     && target.available(self.engine, &self.state)
@@ -2456,6 +2545,17 @@ impl MediaApp {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if self.disc && self.options.trace.is_some()
+            && matches!(key, "up" | "down" | "right" | "left" | "enter" | "home" | "p")
+            && self.entry.is_none() && self.open_media.is_none()
+        {
+            self.options.record(&format!("disc key {key} interactive={} menu={}",
+                self.disc_keys_enabled(), self.navigation.as_ref().is_some_and(Navigation::has_menu)));
+        }
+        if self.open_media.is_some() {
+            self.media_key(event, window, cx);
+            return;
+        }
         if key == "escape" && self.scrub.as_ref().is_some_and(|s| s.held) {
             self.cancel_scrub(cx);
             cx.stop_propagation();
@@ -2534,13 +2634,13 @@ impl MediaApp {
             cx.stop_propagation();
             return;
         }
-        let disc_action = if self.disc
-            && self
-                .navigation
-                .as_ref()
-                .is_some_and(Navigation::interactive)
+        let disc_action = if self.disc && key == "home" && !event.is_held
+            && self.navigation.as_ref().is_some_and(Navigation::has_menu)
         {
+            Some(DiscAction::Open)
+        } else if self.disc && self.disc_keys_enabled() {
             match key {
+                "p" if self.is_bluray() && !event.is_held => Some(DiscAction::Popup),
                 "up" => Some(DiscAction::Up),
                 "down" => Some(DiscAction::Down),
                 "left" => Some(DiscAction::Left),
@@ -2570,13 +2670,19 @@ impl MediaApp {
             "escape" if window.is_fullscreen() && !event.is_held => Command::Fullscreen,
             "escape" if self.mini_player(window.is_fullscreen()) => Command::Mini,
             "space" if !event.is_held => Command::PlayPause,
+            "o" if event.keystroke.modifiers.control && event.keystroke.modifiers.shift =>
+                Command::Media(open_media::Action::Show(open_media::Tab::Files)),
+            "d" if event.keystroke.modifiers.control =>
+                Command::Media(open_media::Action::Show(open_media::Tab::Disc)),
+            "c" if event.keystroke.modifiers.control && event.keystroke.modifiers.shift =>
+                Command::Media(open_media::Action::Show(open_media::Tab::Capture)),
             "o" if event.keystroke.modifiers.control => Command::OpenFiles,
             "f" if event.keystroke.modifiers.control
                 && !self.mini_player(window.is_fullscreen()) =>
             {
                 Command::Search
             }
-            "u" if event.keystroke.modifiers.control && self.route_for(SourceKind::Address).is_some() => Command::OpenNetwork,
+            "u" if event.keystroke.modifiers.control && self.options.engines.contains(&Engine::Vlc) => Command::OpenNetwork,
             "g" if event.keystroke.modifiers.control => Command::GoTo,
             "left" if self.state.can_seek() => Command::Native(Action::Back10, 0.0),
             "right" if self.state.can_seek() => Command::Native(Action::Forward30, 0.0),
@@ -2646,9 +2752,9 @@ impl MediaApp {
 
     fn update_chrome(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         layout: &TransportLayout,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let viewport = window.viewport_size();
         let geometry = (viewport, window.is_fullscreen());
@@ -2677,7 +2783,7 @@ impl MediaApp {
         let pointer_over = (header_hover && (fullscreen_video || layout.shows(TransportLayout::TITLE)))
             || (inside && y >= f32::from(viewport.height) - layout.footer_height as f32);
         self.overlay.cursor(self.hwnd, fullscreen_video && window.is_window_active()
-            && self.menu.is_none() && self.properties.is_none() && self.entry.is_none()
+            && self.menu.is_none() && self.properties.is_none() && self.entry.is_none() && self.open_media.is_none()
             && self.equalizer.is_none() && !self.picker_open && !self.play_pressed
             && self.volume_grab_offset.is_none() && !self.scrub.as_ref().is_some_and(|s| s.held), now);
         // A recalled heading can have focus before the newly revealed title
@@ -2690,6 +2796,7 @@ impl MediaApp {
         let protect = now < self.chrome_protected_until
             || self.menu.is_some()
             || self.properties.is_some()
+            || self.open_media.is_some()
             || self.entry.is_some()
             || self.equalizer.is_some()
             || self.picker_open
@@ -2697,15 +2804,14 @@ impl MediaApp {
             || self.play_pressed
             || keyboard
             || self.error.is_some();
+        // Authored menus often occupy the bottom of the picture. Leave them
+        // clear while idle, including when a still menu suspends the clock.
+        let disc_menu = self.disc && self.navigation.as_ref().is_some_and(Navigation::interactive);
         let eligible = self.now_playing
             && !self.mini_player(window.is_fullscreen())
             && !self.closing
-            && self.state.playing()
-            && self.state.extent != 0
-            && !self
-                .navigation
-                .as_ref()
-                .is_some_and(Navigation::interactive);
+            && (self.state.playing() || (disc_menu && self.state.ready()))
+            && self.state.extent != 0;
         let activity = std::mem::take(&mut self.chrome_activity);
         let frame = self
             .player
@@ -2725,6 +2831,12 @@ impl MediaApp {
         }
         if frame == self.chrome {
             return title_changed;
+        }
+        if frame.opacity == 0.0 && self.chrome.opacity > 0.0 && !protect
+            && (self.transport_focus.contains_focused(window, cx)
+                || self.title_focus.contains_focused(window, cx) || window.focused(cx).is_none())
+        {
+            window.focus(&self.focus, cx);
         }
         self.chrome = frame;
         true
@@ -2836,15 +2948,7 @@ fn media_title(path: &Path) -> SharedString {
 }
 
 fn media_extension(path: &Path) -> Option<bool> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "mp4" | "mkv" | "avi" | "mov" | "m4v" | "webm" | "wmv" | "m2ts" | "ts" | "mpg" | "mpeg" | "flv" | "ogv" | "mts" | "vob" => {
-            Some(true)
-        }
-        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus" | "aac" | "wma" | "alac" | "aiff" => {
-            Some(false)
-        }
-        _ => None,
-    }
+    import::classify(path)
 }
 
 #[cfg(test)]
@@ -2868,6 +2972,8 @@ mod thumbnail_request_tests {
         assert_eq!(requests.next(&cache), None);
         assert!(!requests.complete(0, &old));
         assert!(requests.complete(0, &new));
+        assert!(!requests.complete(0, &new));
+        assert_eq!(requests.stale, 1);
         assert!(requests.active.is_empty());
     }
 

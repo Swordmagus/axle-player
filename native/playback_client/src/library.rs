@@ -103,28 +103,64 @@ impl MediaItem {
 pub fn duration(runtime: &Path, path: &Path) -> Option<u64> {
     let runtime = wide(runtime).ok()?;
     let path = wide(path).ok()?;
+    // SAFETY: wide rejects embedded NULs. Both terminated buffers outlive
+    // the synchronous duration probe, which returns only a scalar.
     let millis = unsafe { mp_file_duration(runtime.as_ptr(), path.as_ptr()) };
     (millis != 0).then_some(millis)
 }
 
+/// # Safety
+/// For a non-null, aligned span with a representable nonzero length the
+/// bridge must provide one live, immutable allocation of that many WCHARs.
+/// The allocation's actual bounds cannot be inferred from a raw address.
+unsafe fn copy_record(value: *const u16, length: usize) -> Option<OsString> {
+    let bytes = length.checked_mul(size_of::<u16>())?;
+    if value.is_null() || !value.is_aligned() || length == 0 || bytes > isize::MAX as usize {
+        return None;
+    }
+    value.addr().checked_add(bytes)?;
+    // SAFETY: the visitor supplies a contiguous std::wstring for this call.
+    // Alignment, byte size and address wrap were checked above. No borrow escapes.
+    let units = unsafe { std::slice::from_raw_parts(value, length) };
+    (!units.contains(&0)).then(|| OsString::from_wide(units))
+}
+
+/// # Safety
+/// The bridge must return the exact context from records, exclusively and
+/// synchronously, and pass a string meeting copy_record's span contract.
 unsafe extern "C" fn collect(output: *mut c_void, value: *const u16, length: usize) {
-    if !output.is_null() && !value.is_null() && length != 0 && length <= isize::MAX as usize / 2 {
-        let output = unsafe { &mut *output.cast::<Vec<OsString>>() };
-        let bytes = unsafe { std::slice::from_raw_parts(value, length) };
-        output.push(OsString::from_wide(bytes));
+    let output = output.cast::<Option<Vec<OsString>>>();
+    if output.is_null() || !output.is_aligned() {
+        return;
+    }
+    // SAFETY: records owns this live Option and does not access it during
+    // the bridge's serial visitor calls. The string is a separate allocation.
+    let output = unsafe { &mut *output };
+    if let Some(entries) = output {
+        // SAFETY: the bridge borrows the unmodified WCHAR span until we return.
+        if let Some(row) = unsafe { copy_record(value, length) } {
+            entries.push(row);
+        } else {
+            // Never treat a malformed record as a successful shorter queue.
+            *output = None;
+        }
     }
 }
 
 fn records(call: impl FnOnce(Visitor, *mut c_void) -> bool) -> (bool, Vec<OsString>) {
-    let mut output = Vec::new();
+    let mut output = Some(Vec::<OsString>::new());
     let success = call(collect, (&raw mut output).cast());
-    (success, output)
+    // A native failure may still carry a valid playlist error message.
+    (success && output.is_some(), output.unwrap_or_default())
 }
 
 pub fn list(root: &Path, source: Source) -> Option<Vec<PathBuf>> {
     let root = wide(root).ok()?;
-    let (success, output) =
-        records(|visit, context| unsafe { mp_library_list(root.as_ptr(), source, visit, context) });
+    let (success, output) = records(|visit, context| {
+        // SAFETY: root owns a terminated path, Source matches LibraryList,
+        // and the list visitor receives each borrowed path synchronously.
+        unsafe { mp_library_list(root.as_ptr(), source, visit, context) }
+    });
     success.then(|| output.into_iter().map(PathBuf::from).collect())
 }
 
@@ -132,6 +168,8 @@ pub fn set_folder(root: &Path, audio: bool, add: bool, path: &Path) -> bool {
     let (Ok(root), Ok(path)) = (wide(root), wide(path)) else {
         return false;
     };
+    // SAFETY: both terminated paths remain live while the native folder
+    // update checks and copies them. It does not retain either pointer.
     unsafe { mp_library_folder(root.as_ptr(), audio, add, path.as_ptr()) }
 }
 
@@ -144,7 +182,9 @@ fn with_entries<T>(
     }
     let entries: Vec<_> = entries.iter().map(wide).collect::<Result<_, _>>()?;
     let pointers: Vec<_> = entries.iter().map(|path| path.as_ptr()).collect();
-    Ok(call(pointers.as_ptr(), pointers.len()))
+    // Own both levels until call returns. The bridge indexes only 0..count.
+    let base = if pointers.is_empty() { std::ptr::null() } else { pointers.as_ptr() };
+    Ok(call(base, pointers.len()))
 }
 
 pub struct LibrarySnapshot<T = PathBuf> {
@@ -187,17 +227,31 @@ fn snapshot_with<T>(root: &Path, make: fn(PathBuf, u64) -> T) -> Option<LibraryS
         media: [Vec<T>; 2],
         playlists: Vec<PathBuf>,
         make: fn(PathBuf, u64) -> T,
+        invalid: bool,
     }
+    /// # Safety
+    /// ctx must be this snapshot's exclusively borrowed Groups<T>, returned
+    /// synchronously. ptr and len must meet copy_record's span contract.
     unsafe extern "C" fn collect_group<T>(
         ctx: *mut c_void, kind: u32, ptr: *const u16, len: usize, ticks: u64,
     ) {
-        if ctx.is_null() || ptr.is_null() || len == 0 || len > isize::MAX as usize / 2 {
+        let ctx = ctx.cast::<Groups<T>>();
+        if ctx.is_null() || !ctx.is_aligned() {
             return;
         }
-        // The synchronous visitor borrows this call's output only.
-        let groups = unsafe { &mut *ctx.cast::<Groups<T>>() };
-        let wide = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let path = PathBuf::from(OsString::from_wide(wide));
+        // SAFETY: snapshot_with pairs this exact monomorphization with a
+        // live Groups<T>. No other access occurs during the serial callback.
+        let groups = unsafe { &mut *ctx };
+        if groups.invalid || !matches!(kind, 0..=3 | 5) {
+            groups.invalid = true;
+            return;
+        }
+        // SAFETY: readLibrarySnapshot keeps each path alive throughout visitV2.
+        let Some(row) = (unsafe { copy_record(ptr, len) }) else {
+            groups.invalid = true;
+            return;
+        };
+        let path = PathBuf::from(row);
         match kind {
             0 | 1 => groups.folders[kind as usize].push(path),
             2 | 3 => groups.media[kind as usize - 2].push((groups.make)(path, ticks)),
@@ -211,8 +265,11 @@ fn snapshot_with<T>(root: &Path, make: fn(PathBuf, u64) -> T) -> Option<LibraryS
         media: Default::default(),
         playlists: Vec::new(),
         make,
+        invalid: false,
     };
     let (mut unavailable, mut truncated) = (0, false);
+    // SAFETY: root is terminated, and the separate counters and Groups<T>
+    // remain writable until the last synchronous collect_group<T> returns.
     let success = unsafe {
         mp_library_snapshot_v2(
             root.as_ptr(),
@@ -223,7 +280,7 @@ fn snapshot_with<T>(root: &Path, make: fn(PathBuf, u64) -> T) -> Option<LibraryS
         )
     };
     let [music, videos] = groups.media;
-    success.then_some(LibrarySnapshot {
+    (success && !groups.invalid).then_some(LibrarySnapshot {
         locations: groups.folders,
         music,
         videos,
@@ -243,6 +300,9 @@ pub fn commit_playback(
     let root = wide(root).ok()?;
     let file = opened.map(wide).transpose().ok()?;
     let mut remembered = false;
+    // SAFETY: root and optional file own terminated strings. with_entries
+    // owns count pointers and their strings until the commit finishes, and
+    // remembered is an exclusive bool output. A missing file is null.
     let ok = with_entries(queue.unwrap_or_default(), |paths, count| unsafe {
         mp_commit_playback(
             root.as_ptr(),
@@ -261,6 +321,8 @@ pub fn save_queue(root: &Path, entries: &[PathBuf]) -> bool {
     let Ok(root) = wide(root) else {
         return false;
     };
+    // SAFETY: root and the counted array of terminated queue paths live
+    // through publication. A zero count permits null and clears the queue.
     with_entries(entries, |paths, count| unsafe {
         mp_write_queue(root.as_ptr(), paths, count)
     })
@@ -269,14 +331,23 @@ pub fn save_queue(root: &Path, entries: &[PathBuf]) -> bool {
 
 pub fn remember_recent(root: &Path, enabled: Option<bool>) -> Option<bool> {
     let root = wide(root).ok()?;
+    // SAFETY: root stays terminated and live for this synchronous call.
+    // The bridge accepts -1 for a read and 0 or 1 for a preference update.
     let value = unsafe { mp_remember_recent(root.as_ptr(), enabled.map_or(-1, i32::from)) };
-    (value != -1).then_some(value == 1)
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 pub fn playlist_entries(path: &Path) -> Option<Vec<PathBuf>> {
     let path = wide(path).ok()?;
-    let (success, output) =
-        records(|visit, context| unsafe { mp_read_playlist(path.as_ptr(), visit, context) });
+    let (success, output) = records(|visit, context| {
+        // SAFETY: path remains terminated for the entire parse. The native
+        // reader visits its completed paths serially before releasing them.
+        unsafe { mp_read_playlist(path.as_ptr(), visit, context) }
+    });
     success.then(|| output.into_iter().map(PathBuf::from).collect())
 }
 
@@ -315,6 +386,8 @@ pub fn owned_playlist_entries(path: &Path) -> Result<Vec<PathBuf>, &'static str>
 pub fn create_playlist(root: &Path, title: &str) -> Result<PathBuf, String> {
     let root = wide(root)?;
     let title = wide(title).map_err(|_| "Enter a valid playlist name.")?;
+    // SAFETY: the terminated root and title stay live until creation returns.
+    // The path or diagnostic is copied during its synchronous visit.
     let (success, output) = records(|visit, context| unsafe {
         mp_create_playlist(root.as_ptr(), title.as_ptr(), visit, context)
     });
@@ -332,6 +405,9 @@ pub fn extend_playlist(root: &Path, path: &Path, entries: &[PathBuf]) -> Result<
     let root = wide(root)?;
     let path = wide(path)?;
     let (success, output) = with_entries(entries, |paths, count| {
+        // SAFETY: root, playlist and the counted path array remain valid
+        // for the edit. Zero entries are rejected before indexing. Any
+        // diagnostic is borrowed only during the synchronous records visit.
         records(|visit, context| unsafe {
             mp_edit_playlist(root.as_ptr(), path.as_ptr(), paths, count, visit, context)
         })
@@ -356,6 +432,41 @@ mod tests {
         let path = PathBuf::from(dir).join(format!("{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn invalid_visitor_row_rejects_all_slots_but_native_diagnostics_survive() {
+        let good = [65_u16, 66];
+        let embedded_nul = [65_u16, 0, 66];
+        for bad in [&embedded_nul[..], &[][..]] {
+            let (ok, rows) = records(|visit, context| {
+                for row in [&good[..], bad, &good[..]] {
+                    // SAFETY: use the paired, exclusively borrowed context
+                    // and live slices, including an empty but aligned span.
+                    unsafe { visit(context, row.as_ptr(), row.len()) };
+                }
+                true
+            });
+            assert!(!ok && rows.is_empty());
+        }
+        let (ok, rows) = records(|visit, context| {
+            // SAFETY: the array and records context outlive this one visit.
+            unsafe { visit(context, good.as_ptr(), good.len()) };
+            false
+        });
+        assert!(!ok);
+        assert_eq!(rows, [OsString::from("AB")]);
+    }
+
+    #[test]
+    fn queue_omission_and_explicit_empty_publication_remain_distinct() {
+        let root = profile("empty-queue");
+        let slots = [PathBuf::from("a.wav"), PathBuf::from("a.wav")];
+        assert!(save_queue(&root, &slots));
+        assert_eq!(commit_playback(&root, None, None), Some(false));
+        assert_eq!(list(&root, Source::Queue).unwrap(), slots);
+        assert_eq!(commit_playback(&root, None, Some(&[])), Some(false));
+        assert!(list(&root, Source::Queue).unwrap().is_empty());
     }
 
     #[test]

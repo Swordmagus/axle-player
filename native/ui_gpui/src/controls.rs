@@ -183,6 +183,25 @@ pub(crate) fn system_glyph(icon: &'static str, size: f32) -> Div {
         .child(icon)
 }
 
+// The app's subset font has no U+E8BB. Draw both strokes with the same
+// foreground used for the alert, including system contrast themes.
+fn dismiss_mark(ink: u32) -> impl IntoElement {
+    gpui::canvas(|_, _, _| (), move |bounds, (), window, _| {
+        let center = bounds.center();
+        let r = px(4.75);
+        let mut cross = gpui::PathBuilder::stroke(px(1.45));
+        for dy in [r, -r] {
+            cross.move_to(gpui::point(center.x - r, center.y - dy));
+            cross.line_to(gpui::point(center.x + r, center.y + dy));
+        }
+        if let Ok(path) = cross.build() {
+            window.paint_path(path, rgb(ink));
+        } else {
+            eprintln!("Could not create the error dismissal mark");
+        }
+    }).size(px(14.0))
+}
+
 pub(crate) fn ui_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -246,7 +265,8 @@ pub(crate) fn button(
         .cursor_pointer()
         .focus_visible(|style| style.border_1().border_color(rgb(INK)))
         .on_click(cx.listener(move |view, _, window, cx| {
-            if !view.now_playing || view.chrome.interactive() || matches!(command, Command::MenuItem(..)) {
+            if !view.now_playing || view.chrome.interactive()
+                || matches!(command, Command::MenuItem(..) | Command::DismissError | Command::Media(..)) {
                 view.command(command, window, cx);
             }
         }))
@@ -465,10 +485,7 @@ fn slider_fraction(width: f32, x: f32) -> f32 {
 }
 
 pub(super) fn owns_mouse_capture(hwnd: usize) -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" { fn GetCapture() -> isize; }
-    // Win32 owns pointer capture on the GPUI thread for a pressed slider.
-    unsafe { GetCapture() == hwnd as isize }
+    media_player_client::windows_input::owns_mouse_capture(hwnd)
 }
 
 #[derive(Clone, Copy)]
@@ -725,8 +742,8 @@ fn reference_ring(palette: &RingPalette, compact: bool) -> Arc<RenderImage> {
 }
 
 fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<Div> {
-    static RINGS: OnceLock<[(RingPalette, Arc<RenderImage>, Arc<RenderImage>); 3]> =
-        OnceLock::new();
+    type RingImages = (RingPalette, Arc<RenderImage>, Arc<RenderImage>);
+    static RINGS: OnceLock<[RingImages; 3]> = OnceLock::new();
     let rings = RINGS.get_or_init(|| {
         std::array::from_fn(|state| {
             let palette = RingPalette::reference(state);
@@ -758,7 +775,7 @@ fn play_button(view: &MediaApp, size: f32, cx: &Context<MediaApp>) -> Stateful<D
     } else {
         0x0bffffff
     };
-    let background = (argb << 8) | (argb >> 24);
+    let background = argb.rotate_left(8);
     let linear = dark_linear_transport(view, palette);
     let background = if !linear {
         background
@@ -975,6 +992,12 @@ fn transport(
             row.child(menu_bar::compact_button(view, cx))
                 .child(div().h_full().flex_1().window_control_area(WindowControlArea::Drag))
         })
+        .when(view.now_playing && !view.mini_player(full) && view.is_bluray(), |row| {
+            row.child(ui_button("bluray-home", "Blu-ray top menu", Command::Navigate(
+                NavigationKind::DiscMenu, DiscAction::Open as i32),
+                view.navigation.as_ref().is_some_and(Navigation::has_menu), cx)
+                .flex_none().w(px(36.0)).child(system_glyph("\u{e80f}", 16.0)))
+        })
         .when(
             !view.now_playing && layout.shows(TransportLayout::ARTWORK) && view.state.extent != 0,
             |row| {
@@ -1043,7 +1066,22 @@ fn transport(
             let volume_visible = columns >= 2 && layout.shows(TransportLayout::VOLUME);
             let languages_visible =
                 columns >= 2 + (if windows { 2 } else { 0 }) + usize::from(volume_visible);
-            row.when(languages_visible, |row| {
+            let rtx = view.engine == Engine::MpcNative && view.state.ready()
+                && view.state.supports(Capability::RtxAvailable);
+            let configured = view.state.supports(Capability::RtxConfigured);
+            let requested = view.state.supports(Capability::RtxRequested);
+            let rtx_columns = 3 + (if windows { 2 } else { 0 }) + usize::from(volume_visible);
+            row.when(rtx && columns >= rtx_columns, |row| {
+                let label = if configured { "Disable NVIDIA RTX Video Super Resolution" }
+                    else { "Enable NVIDIA RTX Video Super Resolution" };
+                let p = view.palette();
+                row.child(ui_button("rtx-vsr", label,
+                    Command::Rtx(view.state.generation, !configured), true, cx)
+                    .w(px(40.0)).mx(px(2.0)).flex_none()
+                    .when(configured && requested, |b| b.bg(rgba(p.surface)).text_color(rgb(p.accent)))
+                    .text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).child("VSR"))
+            })
+            .when(languages_visible, |row| {
                 row.child(track_menu_anchor(
                     icon_button(
                         "languages",
@@ -1754,10 +1792,7 @@ fn build_menu(
     };
     let dvd = |action: DiscAction| C::Navigate(NavigationKind::DiscMenu, action as i32);
     let has_disc_menu = view.navigation.as_ref().is_some_and(Navigation::has_menu);
-    let interactive_disc = view
-        .navigation
-        .as_ref()
-        .is_some_and(Navigation::interactive);
+    let interactive_disc = view.disc_keys_enabled();
     match menu {
         Menu::Media | Menu::Open => {
             let split = menu == Menu::Open;
@@ -1778,7 +1813,7 @@ fn build_menu(
                     "Open network stream…",
                     if split { "U" } else { "Ctrl+U" },
                     C::OpenNetwork,
-                    view.route_for(crate::SourceKind::Address).is_some(),
+                    view.options.engines.contains(&Engine::Vlc),
                 ),
                 row(
                     "Open DVD folder…",
@@ -1786,6 +1821,14 @@ fn build_menu(
                     C::OpenDvd,
                     view.route_for(crate::SourceKind::Dvd).is_some(),
                 ),
+                row("Open multiple files…", if split { "" } else { "Ctrl+Shift+O" },
+                    C::Media(crate::open_media::Action::Show(crate::open_media::Tab::Files)), true),
+                row("Open disc…", if split { "" } else { "Ctrl+D" },
+                    C::Media(crate::open_media::Action::Show(crate::open_media::Tab::Disc)),
+                    view.route_for(crate::SourceKind::Dvd).is_some()),
+                row("Open capture device…", if split { "" } else { "Ctrl+Shift+C" },
+                    C::Media(crate::open_media::Action::Show(crate::open_media::Tab::Capture)),
+                    view.route_for(crate::SourceKind::Capture).is_some()),
             ];
             if menu == Menu::Media {
                 rows.extend([
@@ -1976,7 +2019,8 @@ fn build_menu(
             row("Decrease volume", "↓", C::VolumeDelta(-5), true),
             row(mute_label, "M", mute, true),
         ],
-        Menu::Video => vec![
+        Menu::Video => {
+            let mut rows = vec![
             row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
             row(full_label, "F11", C::Fullscreen, true),
             row(
@@ -1991,7 +2035,14 @@ fn build_menu(
                 C::Native(Action::RendererSettings, 0.0),
                 supports(Capability::RendererSettings),
             ),
-        ],
+            ];
+            if view.engine == Engine::MpcNative && supports(Capability::RtxAvailable) {
+                let on = view.state.supports(Capability::RtxConfigured);
+                rows.push(row("NVIDIA RTX Video Super Resolution", if on { "✓" } else { "" },
+                    C::Rtx(view.state.generation, !on), true));
+            }
+            rows
+        }
         Menu::Subtitle => vec![
             row(
                 "Add subtitle file…",
@@ -2257,8 +2308,9 @@ fn build_menu(
         Menu::VideoTracks => tracks(NavigationKind::VideoTrack),
         Menu::DiscTitles => tracks(NavigationKind::Title),
         Menu::Chapters => tracks(NavigationKind::Chapter),
-        Menu::Disc => vec![
-            row("Open menu", "", dvd(DiscAction::Open), has_disc_menu),
+        Menu::Disc => {
+            let mut rows = vec![
+            row("Open menu", "Home", dvd(DiscAction::Open), has_disc_menu),
             row("Move up", "↑", dvd(DiscAction::Up), interactive_disc),
             row("Move down", "↓", dvd(DiscAction::Down), interactive_disc),
             row("Move left", "←", dvd(DiscAction::Left), interactive_disc),
@@ -2269,7 +2321,12 @@ fn build_menu(
                 dvd(DiscAction::Activate),
                 interactive_disc,
             ),
-        ],
+            ];
+            if view.is_bluray() {
+                rows.push(row("Pop-up menu", "P", dvd(DiscAction::Popup), has_disc_menu));
+            }
+            rows
+        }
     }
 }
 
@@ -2323,6 +2380,9 @@ fn open_menu_help(command: Command) -> &'static str {
         Command::OpenFolder => "Play media in a folder",
         Command::OpenNetwork => "Play a stream from an address",
         Command::OpenDvd => "Browse for a DVD video folder",
+        Command::Media(crate::open_media::Action::Show(crate::open_media::Tab::Disc)) => "Blu-ray, DVD, audio CD or video CD",
+        Command::Media(crate::open_media::Action::Show(crate::open_media::Tab::Files)) => "Arrange files and add subtitles",
+        Command::Media(crate::open_media::Action::Show(crate::open_media::Tab::Capture)) => "Preview a camera or your desktop",
         _ => "",
     }
 }
@@ -3556,7 +3616,7 @@ pub(crate) fn player(
         )
         .on_modifiers_changed(cx.listener(|view, event: &gpui::ModifiersChangedEvent, window, cx| {
             let mods = event.modifiers;
-            if !view.now_playing || view.entry.is_some() || view.equalizer.is_some() || view.properties.is_some() || view.picker_open || !window.is_window_active() {
+            if !view.now_playing || view.entry.is_some() || view.open_media.is_some() || view.equalizer.is_some() || view.properties.is_some() || view.picker_open || !window.is_window_active() {
                 view.menu_bar.alt_pending = false;
             } else if mods.alt {
                 view.menu_bar.alt_pending = !mods.control && !mods.shift && !mods.platform;
@@ -3676,7 +3736,7 @@ pub(crate) fn player(
                     .rounded(px(5.0))
                     .child(div().flex_1().min_w(px(0.0)).overflow_hidden().child(error))
                     .child(ui_button("dismiss-error", "Dismiss error", Command::DismissError, true, cx)
-                        .flex_none().w(px(32.0)).text_color(rgb(text)).child(glyph("\u{e8bb}",12.0))),
+                        .flex_none().w(px(32.0)).text_color(rgb(text)).child(dismiss_mark(text))),
             )
         })
         .when(view.menu.is_some(), |root| {
@@ -3700,7 +3760,10 @@ pub(crate) fn player(
             )
         })
         .children(popups)
-        .when_some(view.entry.as_ref(), |root, entry| {
+        .when_some(view.open_media.as_ref(), |root, panel| {
+            root.child(fade_in(crate::open_media::render(view, panel, height, width, cx), "open-media-animation", cx))
+        })
+        .when_some(view.entry.as_ref().filter(|_| view.open_media.is_none()), |root, entry| {
             root.child(fade_in(
                 entry_dialog(view, entry, height, cx),
                 ("entry-animation", entry.generation),

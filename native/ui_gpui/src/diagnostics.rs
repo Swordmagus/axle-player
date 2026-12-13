@@ -67,6 +67,7 @@ pub struct Entry {
     pub native_sequence: Option<u64>,
     pub native_age_ms: Option<u64>,
     pub code_domain: Option<String>,
+    pub incident_id: Option<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct JournalStatus {
@@ -139,7 +140,8 @@ impl Entry {
             "engine":self.engine, "route":self.route, "generation":self.generation, "window_mode":self.window_mode,
             "related_session":self.related_session, "origin":self.origin, "column":self.column, "compiler_code":self.compiler_code,
             "received_unix_ms":self.received_unix_ms, "native_sequence":self.native_sequence,
-            "native_age_ms":self.native_age_ms, "code_domain":self.code_domain
+            "native_age_ms":self.native_age_ms, "code_domain":self.code_domain,
+            "incident_id":self.incident_id
         });
         let mut data = serde_json::to_vec(&value)?;
         data.push(b'\n');
@@ -167,6 +169,7 @@ impl Entry {
             origin:string("origin").and_then(id_field), column:v.get("column").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
             compiler_code:string("compiler_code").and_then(id_field), received_unix_ms:v.get("received_unix_ms").and_then(Value::as_u64).unwrap_or(unix_ms),
             native_sequence:v.get("native_sequence").and_then(Value::as_u64),
+            incident_id:string("incident_id").and_then(id_field),
             native_age_ms:v.get("native_age_ms").and_then(Value::as_u64), code_domain:string("code_domain").and_then(id_field) })
     }
 }
@@ -180,7 +183,7 @@ fn remember(list: &mut Vec<Entry>, entry: Entry) {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Observation {
+pub struct Observation {
     severity: Severity,
     category: &'static str,
     event: &'static str,
@@ -190,13 +193,60 @@ struct Observation {
     evidence: Option<i64>,
     source: Option<String>,
     line: Option<u32>,
+    opening: Option<Opening>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Opening {
+    generation: Option<u64>,
+    native: Option<(u64, &'static str)>,
+}
+
+fn native_incident(session: &str, generation: u64, sequence: u64) -> String {
+    format!("{session}-g{generation}-n{sequence}")
+}
+
+// The journal stays in receipt order. The view groups only explicitly linked
+// records, at their earliest occurrence, with all supporting rows preserved.
+pub fn incidents(entries: &[Entry]) -> Vec<Vec<&Entry>> {
+    let mut groups: Vec<Vec<&Entry>> = Vec::new();
+    for entry in entries {
+        if let Some(id) = &entry.incident_id
+            && let Some(group) = groups.iter_mut().find(|g| {
+                g[0].session == entry.session && g[0].generation == entry.generation
+                    && g[0].incident_id.as_ref() == Some(id)
+            })
+        {
+            group.push(entry);
+        } else {
+            groups.push(vec![entry]);
+        }
+    }
+    groups
+}
+
 impl Observation {
+    #[track_caller]
+    pub fn new(severity: Severity, category: &'static str, event: &'static str, function: &str,
+               detail: &'static str, cause: Option<&'static str>, evidence: Option<i64>) -> Self {
+        let site = std::panic::Location::caller();
+        Self { severity, category, event, function:function_field(function), detail, cause, evidence,
+            source:source_field(site.file()), line:Some(site.line()), opening:None }
+    }
+    pub fn at(mut self, file: &str, line: u32) -> Self {
+        self.source = source_field(file);
+        self.line = (line != 0).then_some(line);
+        self
+    }
+    pub fn opening(mut self, generation: Option<u64>, native: Option<(u64, &'static str)>) -> Self {
+        self.opening = Some(Opening { generation, native });
+        self
+    }
     #[track_caller]
     fn journal(severity: Severity, event: &'static str, detail: &'static str, evidence: Option<i64>) -> Self {
         let site = std::panic::Location::caller();
         Self { severity, category:"journal", event, function:Some("diagnostics::writer".into()), detail,
-            cause:None, evidence, source:source_field(site.file()), line:Some(site.line()) }
+            cause:None, evidence, source:source_field(site.file()), line:Some(site.line()), opening:None }
     }
 }
 struct Notice { observation: Observation, at: u64, context: ContextInfo, ack: Option<mpsc::SyncSender<()>>, native: Option<NativeStamp> }
@@ -226,7 +276,16 @@ impl Shared {
             return false;
         };
         if self.stopping.load(Ordering::Acquire) { return false; }
-        let context = native.map_or(inbox.context, |stamp| stamp.context);
+        let mut context = native.map_or(inbox.context, |stamp| stamp.context);
+        if let Some(open) = obs.opening {
+            // A fast rejection can predate the next periodic UI pulse.
+            if context.generation != open.generation || open.generation.is_none() {
+                context.route = None;
+                context.engine = None;
+            }
+            context.generation = open.generation;
+            if let Some((_, engine)) = open.native { context.engine = Some(engine); }
+        }
         let native_key = native.map(|s| (s.sequence, context.generation, obs.event));
         // The source ring has already collapsed unchanged consecutive native
         // faults. A later sequence is a real observation, even at the same site.
@@ -234,11 +293,8 @@ impl Shared {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        if native.is_none() && obs.severity != Severity::Info && ack.is_none() && inbox.conditions.iter().any(|(old, ctx)| {
-            old.category == obs.category && old.event == obs.event && old.function == obs.function &&
-            old.source == obs.source && old.line == obs.line && old.severity == obs.severity &&
-            old.detail == obs.detail && old.cause == obs.cause && old.evidence == obs.evidence && *ctx == context
-        }) {
+        let condition = native.is_none() && obs.opening.is_none() && obs.severity != Severity::Info && ack.is_none();
+        if condition && inbox.conditions.iter().any(|(old, ctx)| *old == obs && *ctx == context) {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -249,7 +305,7 @@ impl Shared {
         if let Some(key) = native_key {
             if inbox.native_seen.len() == CAPACITY { inbox.native_seen.pop_front(); }
             inbox.native_seen.push_back(key);
-        } else if obs.severity != Severity::Info && ack.is_none() {
+        } else if condition {
             // Keep the current observation for this fault site. Changing the
             // code or generation records it immediately, including A -> B -> A.
             inbox.conditions.retain(|(old, _)| !(old.category == obs.category && old.event == obs.event &&
@@ -271,7 +327,11 @@ impl Shared {
             evidence:o.evidence, source_build:self.build.clone(), engine:c.engine.and_then(id_field),
             route:c.route.and_then(id_field), generation:c.generation, window_mode:c.window_mode.and_then(id_field),
             related_session:None, origin:Some("runtime".to_owned()), column:None, compiler_code:None,
-            received_unix_ms:ms, native_sequence:None, native_age_ms:None, code_domain:None }
+            received_unix_ms:ms, native_sequence:None, native_age_ms:None, code_domain:None,
+            incident_id:o.opening.map(|open| match (open.generation, open.native) {
+                (Some(generation), Some((sequence, _))) => native_incident(&self.session, generation, sequence),
+                _ => format!("{}-ui{seq}", self.session),
+            }) }
     }
 }
 
@@ -354,6 +414,10 @@ impl Writer {
             entry.native_sequence = Some(stamp.sequence);
             entry.native_age_ms = stamp.age_ms;
             if stamp.age_ms.is_some() { entry.origin = Some("native".to_owned()); }
+            if stamp.age_ms.is_some() && entry.severity == Severity::Error
+                && let Some(generation) = entry.generation {
+                entry.incident_id = Some(native_incident(&entry.session, generation, stamp.sequence));
+            }
             entry.code_domain = stamp.code_domain.and_then(id_field);
         }
         remember(&mut lock(&self.shared.status).recent, entry.clone());
@@ -500,20 +564,11 @@ impl Journal {
     }
     #[track_caller]
     pub fn report(&self, severity: Severity, category: &'static str, event: &'static str, function: &'static str,
-                  detail: &'static str, cause: Option<&'static str>, evidence: Option<i64>) -> bool {
-        let site = std::panic::Location::caller();
-        self.report_at(severity, category, event, function, detail, cause, evidence, site.file(), site.line())
+                  detail: &'static str, evidence: Option<i64>) -> bool {
+        self.record(Observation::new(severity, category, event, function, detail, None, evidence), None)
     }
-    pub fn report_at(&self, severity: Severity, category: &'static str, event: &'static str, function: &str,
-                     detail: &'static str, cause: Option<&'static str>, evidence: Option<i64>, file: &'static str, line: u32) -> bool {
-        self.shared.send(Observation { severity, category, event, function:function_field(function), detail, cause, evidence,
-            source:source_field(file), line:(line != 0).then_some(line) }, None)
-    }
-    pub fn report_at_age(&self, severity: Severity, category: &'static str, event: &'static str, function: &str,
-                         detail: &'static str, cause: Option<&'static str>, evidence: Option<i64>, file: &'static str,
-                         line: u32, stamp: NativeStamp) -> bool {
-        self.shared.send_observed(Observation { severity, category, event, function:function_field(function), detail, cause, evidence,
-            source:source_field(file), line:(line != 0).then_some(line) }, None, Some(stamp))
+    pub fn record(&self, observation: Observation, native: Option<NativeStamp>) -> bool {
+        self.shared.send_observed(observation, None, native)
     }
     pub fn clear(&self, category: &'static str, event: &'static str) {
         // A recovery must rearm this site even if it coincides with a drain.
@@ -536,7 +591,7 @@ impl Journal {
                     let location = panic.location();
                     let observation = Observation { severity:Severity::Error, category:"runtime", event:"panic",
                         function:None, detail:"A Rust panic was observed at this source location.", cause:None, evidence:None,
-                        source:location.and_then(|l| source_field(l.file())), line:location.map(|l| l.line()) };
+                        source:location.and_then(|l| source_field(l.file())), line:location.map(|l| l.line()), opening:None };
                     let (done, ack) = mpsc::sync_channel(1);
                     if shared.send(observation, Some(done)) { let _ = ack.recv_timeout(Duration::from_millis(200)); }
                 }
@@ -580,42 +635,7 @@ fn read_owned(path: &Path, limit: u64) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(windows)]
-mod process {
-    use std::ffi::c_void;
-    type Handle = *mut c_void;
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime { low: u32, high: u32 }
-    #[link(name="kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> Handle;
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-        fn CloseHandle(h: Handle) -> i32;
-        fn GetProcessTimes(h: Handle, created:*mut FileTime, exit:*mut FileTime, kernel:*mut FileTime, user:*mut FileTime) -> i32;
-        fn WaitForSingleObject(h: Handle, milliseconds: u32) -> u32;
-    }
-    fn creation(h: Handle) -> Option<u64> {
-        let (mut created, mut exit, mut kernel, mut user) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
-        (unsafe { GetProcessTimes(h, &mut created, &mut exit, &mut kernel, &mut user) } != 0)
-            .then_some((u64::from(created.high) << 32) | u64::from(created.low))
-    }
-    pub(super) fn current() -> Option<u64> { creation(unsafe { GetCurrentProcess() }) }
-    pub(super) fn gone(pid: u32, birth: u64) -> bool {
-        // Only the PID and creation time recorded by this journal are checked.
-        // Access denied or an unreadable creation time is not evidence of exit.
-        let h = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-        if h.is_null() { return std::io::Error::last_os_error().raw_os_error() == Some(87); }
-        let exited = unsafe { WaitForSingleObject(h, 0) } == 0 || creation(h).is_some_and(|t| t != birth);
-        unsafe { CloseHandle(h); }
-        exited
-    }
-}
-#[cfg(not(windows))]
-mod process {
-    pub(super) fn current() -> Option<u64> { None }
-    pub(super) fn gone(_: u32, _: u64) -> bool { false }
-}
+use media_player_client::process_identity as process;
 struct Previous { session: String, pid: u32, birth: u64 }
 impl Previous {
     fn parse(data: &[u8]) -> Option<Self> {
@@ -941,13 +961,59 @@ mod tests {
         assert_eq!((gap.unix_ms, gap.received_unix_ms, gap.origin.as_deref()), (110_000, 110_000, Some("runtime")));
     }
     #[test]
+    fn opening_incidents_pair_exact_native_origins_and_preserve_retries() {
+        let shared = Arc::new(shared());
+        lock(&shared.inbox).context = ContextInfo {
+            generation: Some(9), route: Some("stale"), engine: Some("vlc"), ..Default::default()
+        };
+        let mut writer = Writer { shared:shared.clone(), store:None, pending:VecDeque::new(), sequence:0,
+            last_at:0, retry_after:0, captured_drops:0, clock:CheckClock::new(), developer_stamps:[None;4] };
+        let opening = |generation, native| Observation::new(Severity::Error, "routing", "operation_failed",
+            "MediaApp::observe_opening_route", "The opening failed.", None, None).opening(generation, native);
+        for (generation, sequence) in [(10, 2), (11, 3), (11, 4)] {
+            let context = ContextInfo { engine:Some("directshow"), generation:Some(generation), ..Default::default() };
+            let stamp = NativeStamp { sequence, context, age_ms:Some(1), code_domain:Some("hresult") };
+            let native = Observation::new(Severity::Error, "native playback", "source-rejected",
+                "open", "The engine rejected the source.", None, Some(0x80004005))
+                .at("native/src/directshow_backend.cpp", 362);
+            let ui = opening(Some(generation), Some((sequence, "directshow")));
+            // The helper can receive the native record before or after the UI.
+            if sequence == 3 { assert!(shared.send(ui.clone(), None)); }
+            assert!(shared.send_observed(native, None, Some(stamp)));
+            if sequence != 3 { assert!(shared.send(ui, None)); }
+        }
+        // Two pre-admission rejections have no native sequence. Neither may
+        // acquire the previous generation or disappear as a duplicate.
+        for _ in 0..2 { assert!(shared.send(opening(None, None), None)); }
+        let notices = std::mem::take(&mut lock(&shared.inbox).notices);
+        assert_eq!(notices.len(), 8);
+        for (i, n) in notices.into_iter().enumerate() {
+            writer.add_observation(100 + 2*i as u64, n.context, n.observation, None, n.native);
+        }
+        let entries: Vec<_> = lock(&shared.status).recent.iter()
+            .map(|row| Entry::parse(&row.bytes().unwrap()).unwrap()).collect();
+        assert_eq!(entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), (1..=8).collect::<Vec<_>>());
+        let groups = incidents(&entries);
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [2,2,2,1,1]);
+        for pair in &groups[..3] {
+            assert!(pair.iter().all(|e| e.engine.as_deref() == Some("directshow") && e.route.is_none()));
+            let native = pair.iter().find(|e| e.native_sequence.is_some()).unwrap();
+            assert_eq!((native.evidence, native.line), (Some(0x80004005), Some(362)));
+        }
+        assert!(entries[6..].iter().all(|e| e.generation.is_none()));
+        assert_eq!(shared.suppressed.load(Ordering::Relaxed), 0);
+        let mut legacy: Value = serde_json::from_slice(&entries[0].bytes().unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("incident_id");
+        assert!(Entry::parse(&serde_json::to_vec(&legacy).unwrap()).unwrap().incident_id.is_none());
+    }
+    #[test]
     fn chronological_context_source_clear_and_disk_history() {
         let tmp = Temp::new();
         let mut j = Journal::start(Some(&tmp.0), Some("abc123"));
         wait(|| j.status().records > 0);
         j.pulse(ContextInfo { engine:Some("vlc"), route:Some("automatic"), generation:Some(51), window_mode:Some("fullscreen") });
-        let report = || j.report_at(Severity::Error, "playback", "seek_failure", "media::Controller::seek",
-            "Backend rejected the seek.", None, Some(-42), "C:\\private\\work\\native\\src\\playback.cpp", 44);
+        let report = || j.record(Observation::new(Severity::Error, "playback", "seek_failure", "media::Controller::seek",
+            "Backend rejected the seek.", None, Some(-42)).at("C:\\private\\work\\native\\src\\playback.cpp", 44), None);
         assert!(report());
         wait(|| j.status().records == 2);
         assert!(report());
@@ -996,7 +1062,7 @@ mod tests {
         let tmp = Temp::new();
         fs::write(tmp.0.join("userdata"),b"not a directory").unwrap();
         let mut j = Journal::start(Some(&tmp.0),None);
-        assert!(j.report(Severity::Error,"playback","decoder_error","test","Decoder returned a failure.",None,Some(9)));
+        assert!(j.report(Severity::Error,"playback","decoder_error","test","Decoder returned a failure.",Some(9)));
         wait(|| j.status().write_error.is_some() && j.status().recent.iter().any(|e| e.event=="decoder_error"));
         assert_eq!(j.status().records,0);
         assert!(!j.status().write_error.unwrap().contains(&tmp.0.to_string_lossy().to_string()));

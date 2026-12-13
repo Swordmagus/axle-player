@@ -3,7 +3,7 @@ use std::{panic::Location, rc::Rc, time::{Duration, Instant}};
 use gpui::{Context, Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 use gpui_windows::PresentationProbe;
 
-use crate::{Action, Command, MediaApp, controls::ui_button, diagnostics::{ContextInfo, Journal, Severity}, dialogs};
+use crate::{Action, Command, MediaApp, controls::ui_button, diagnostics::{ContextInfo, Journal, Observation, Severity, incidents}, dialogs};
 use media_player_client::Player;
 mod evidence;
 
@@ -24,12 +24,13 @@ pub(super) struct Reporter {
     next_health: Instant,
     last_native: u64,
     dialog_revision: (Option<u64>, u64),
+    expanded_incident: Option<String>,
 }
 
 impl Reporter {
     pub fn new(hwnd: usize, journal: Rc<Journal>) -> Self {
         Self { journal, probe: PresentationProbe::new(hwnd), waiting: None, last_failures: 0,
-               next_health: Instant::now(), last_native: 0, dialog_revision: (None, 0) }
+               next_health: Instant::now(), last_native: 0, dialog_revision: (None, 0), expanded_incident: None }
     }
 
     #[track_caller]
@@ -62,16 +63,16 @@ impl Reporter {
             };
             if n.missed > 0 {
                 let gap = crate::diagnostics::NativeStamp { age_ms: None, code_domain: None, context: ContextInfo::default(), ..stamp };
-                if !self.journal.report_at_age(Severity::Warning, "native playback", "records_overwritten", "Reporter::record_native",
+                if !self.journal.record(Observation::new(Severity::Warning, "native playback", "records_overwritten", "Reporter::record_native",
                     "The native ring overwrote earlier observations. Evidence counts missing records before the associated native sequence.",
-                    None, Some(n.missed.min(i64::MAX as u64) as i64), file!(), line!(), gap) { break; }
+                    None, Some(n.missed.min(i64::MAX as u64) as i64)), Some(gap)) { break; }
                 // Commit the identified gap independently so a retry cannot count it twice.
                 self.last_native = n.sequence - 1;
             }
             let severity = if n.severity == "warning" { Severity::Warning } else { Severity::Error };
-            if !self.journal.report_at_age(severity, "native playback", n.cause, &n.function,
+            if !self.journal.record(Observation::new(severity, "native playback", n.cause, &n.function,
                 "The native playback controller or engine reported this condition.", None,
-                n.code.map(i64::from), n.file, n.line, stamp) { break; }
+                n.code.map(i64::from)).at(n.file, n.line), Some(stamp)) { break; }
             self.last_native = n.sequence;
         }
     }
@@ -83,16 +84,37 @@ impl Reporter {
 
     #[track_caller]
     pub fn ui_error(&self, category: &'static str, function: &'static str, detail: &'static str, visible: SharedString) -> SharedString {
+        self.journal.record(Self::error_observation(category, function, detail, &visible), None);
+        visible
+    }
+
+    #[track_caller]
+    pub fn opening_error(&mut self, player: Option<&Player>, generation: Option<u64>, function: &'static str,
+                         detail: &'static str, visible: SharedString) -> SharedString {
+        // Query the actual terminal origin. A generation alone cannot
+        // distinguish separate errors, warnings or a replacement attempt.
+        let native = player.and_then(Player::native_diagnostic)
+            .filter(|n| Some(n.generation) == generation && n.severity == "error")
+            .map(|n| (n.sequence, n.engine.id()));
+        if let Some(player) = player {
+            self.record_native(player, ContextInfo { generation, ..Default::default() });
+        }
+        let observation = Self::error_observation("routing", function, detail, &visible).opening(generation, native);
+        self.journal.record(observation, None);
+        visible
+    }
+
+    #[track_caller]
+    fn error_observation(category: &'static str, function: &'static str, detail: &'static str, visible: &str) -> Observation {
         // Keep the normal in-app explanation. Journal only program-authored
         // descriptions and recognized codes, since error strings can contain URLs or file names.
-        let description = visible.as_ref();
+        let description = visible;
         let cause = if description.contains("Access is denied") || description.contains("Permission denied") {
             Some("access denied")
         } else if description.contains("not found") || description.contains("is missing") {
             Some("a required input or component was reported missing")
         } else { None };
-        self.journal.report(Severity::Error, category, "operation_failed", function, detail, cause, None);
-        visible
+        Observation::new(Severity::Error, category, "operation_failed", function, detail, cause, None)
     }
 }
 
@@ -103,7 +125,8 @@ pub(super) fn visual_action(command: Command) -> Option<&'static str> {
         Command::Page(_) | Command::TogglePlaying | Command::ShowPlaying => "page navigation",
         Command::ToggleMenu(_) | Command::Submenu(_) | Command::BackMenu => "open or close menu",
         Command::VolumeDelta(_) | Command::Native(Action::Mute, _) => "volume",
-        Command::BugReports | Command::CloseProperties => "dialog",
+        Command::BugReports | Command::CloseProperties | Command::Media(_) => "dialog",
+        Command::Rtx(..) => "RTX Video Super Resolution",
         _ => return None,
     })
 }
@@ -123,23 +146,22 @@ impl MediaApp {
         if stats.failed != self.reports.last_failures {
             self.reports.last_failures = stats.failed;
             if let Some(site) = stats.last_site {
-                self.reports.journal.report_at(Severity::Error, "renderer", "submission_failed",
+                self.reports.journal.record(Observation::new(Severity::Error, "renderer", "submission_failed",
                     "WindowsWindow::draw", "The Windows renderer rejected the UI frame.",
-                    stats.last_code.map(|_| "HRESULT"), stats.last_code.map(|n| i64::from(n as u32)), site.file(), site.line());
+                    stats.last_code.map(|_| "HRESULT"), stats.last_code.map(|n| i64::from(n as u32))).at(site.file(), site.line()), None);
             }
         }
         if !window.is_window_active() || self.closing || self.reports.waiting.as_ref().is_some_and(|w| {
             w.built && stats.accepted != w.submissions
         }) {
             self.reports.clear_wait();
-        } else if let Some(w) = &mut self.reports.waiting {
-            if !w.reported && w.start.elapsed() >= Duration::from_secs(10) {
+        } else if let Some(w) = &mut self.reports.waiting
+            && !w.reported && w.start.elapsed() >= Duration::from_secs(10) {
                 w.reported = true;
                 let detail = if w.built { "The view rebuilt after input, but no subsequent renderer submission was observed." }
                     else { "An active control handled input, but its view did not rebuild." };
-                self.reports.journal.report_at(Severity::Warning, "presentation", "input_without_paint",
-                    w.action, detail, None, Some(w.start.elapsed().as_millis() as i64), w.site.file(), w.site.line());
-            }
+                self.reports.journal.record(Observation::new(Severity::Warning, "presentation", "input_without_paint",
+                    w.action, detail, None, Some(w.start.elapsed().as_millis() as i64)).at(w.site.file(), w.site.line()), None);
         }
         if self.reports_open() {
             let status = self.reports.journal.status();
@@ -161,7 +183,9 @@ pub(super) fn dialog(view: &MediaApp, height: f32, cx: &Context<MediaApp>) -> St
             let seconds = ms / 1000;
             format!("Checks run every 10 seconds. Last checked {:02}:{:02}:{:02} UTC.", seconds/3600%24, seconds/60%60, seconds%60)
         } else { "Checks run every 10 seconds.".to_owned() };
-    let items = status.recent.iter().enumerate().map(|(index, entry)| {
+    let status_text = format!("{status_text} Session {}", status.session);
+    let items = incidents(&status.recent).into_iter().enumerate().map(|(index, group)| {
+        let entry = group[0];
         let source = entry.source.as_deref().unwrap_or("Source unavailable");
         let position = entry.line.map_or_else(|| source.to_owned(), |n| format!("{source}:{n}"));
         let label = format!("{} · {} · {}", entry.utc, entry.severity.as_str(), entry.event.replace('_', " "));
@@ -171,11 +195,30 @@ pub(super) fn dialog(view: &MediaApp, height: f32, cx: &Context<MediaApp>) -> St
         }
         let observed = evidence::format_evidence(entry.code_domain.as_deref().or(entry.cause.as_deref()), entry.evidence);
         if !observed.is_empty() { explanation.push_str(&format!(" ({observed})")); }
-        div().id(("bug-report-entry",index)).role(Role::Group).aria_label(label.clone())
+        let mut row = div().id(("bug-report-entry",index)).role(Role::Group).aria_label(label.clone())
             .flex().flex_col().gap(px(3.)).py(px(6.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
             .child(div().child(explanation))
-            .child(div().text_color(rgb(p.muted)).child(format!("{} · {} · {position}", entry.category, entry.function.as_deref().unwrap_or("Unknown function"))))
+            .child(div().text_color(rgb(p.muted)).child(format!("{} · {} · {position}", entry.category, entry.function.as_deref().unwrap_or("Unknown function"))));
+        if group.len() > 1 && let Some(id) = entry.incident_id.clone() {
+            let expanded = view.reports.expanded_incident.as_ref() == Some(&id);
+            let title = if expanded { "Hide related reports" } else { "Show related reports" };
+            row = row.child(div().id(("report-details", index)).role(Role::Button).aria_label(title)
+                .focusable().tab_stop(true).cursor_pointer().text_color(rgb(p.accent)).child(title)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.reports.expanded_incident = (!expanded).then(|| id.clone());
+                    cx.notify();
+                })));
+            if expanded {
+                for item in group.iter().skip(1) {
+                    let code = evidence::format_evidence(item.code_domain.as_deref().or(item.cause.as_deref()), item.evidence);
+                    row = row.child(div().pl(px(12.)).child(format!("{} · {} · {} · {}:{} · {} {code}",
+                        item.utc, item.event.replace('_', " "), item.function.as_deref().unwrap_or("Unknown function"),
+                        item.source.as_deref().unwrap_or("Source unavailable"), item.line.unwrap_or_default(), item.detail)));
+                }
+            }
+        }
+        row
     });
     let open = status.latest.is_some() || status.directory.is_some();
     dialogs::layer("bug-reports-modal").child(dialogs::surface("bug-reports", "Bug reports", 600., height, p)

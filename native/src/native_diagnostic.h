@@ -55,6 +55,10 @@ struct Event {
     std::uint32_t engine{};
     std::chrono::steady_clock::time_point observed{};
 };
+// A persistent state may be sampled on every poll. An individual completed
+// command has exactly one publishing worker, even when the next command fails
+// at the very same call site in the same generation.
+enum class Publication { state, command };
 class History {
     mutable std::mutex mutex_;
     std::array<Event,16> entries_{};
@@ -63,10 +67,11 @@ public:
     static std::uint32_t engineId(std::wstring_view name) noexcept {
         return name==L"vlc" ? 1 : name==L"directshow" ? 2 : name==L"mpc" ? 3 : 0;
     }
-    void push(Origin origin, std::uint64_t generation, std::uint32_t id) noexcept {
+    void push(Origin origin, std::uint64_t generation, std::uint32_t id,
+              Publication publication = Publication::state) noexcept {
         if (!origin || origin.published || !id) return;
         const std::lock_guard lock(mutex_);
-        if (last_) {
+        if (last_ && publication == Publication::state) {
             const auto& prior=entries_[(last_-1)%entries_.size()];
             if (prior.generation==generation && prior.engine==id && prior.origin==origin) return;
         }
@@ -102,10 +107,10 @@ struct Sink {
     std::weak_ptr<History> history;
     std::uint64_t generation{};
     std::uint32_t engine{};
-    void publish(Origin& origin) const noexcept {
+    void publish(Origin& origin, Publication publication = Publication::state) const noexcept {
         if (!origin || origin.published) return;
         if (auto journal=history.lock()) {
-            journal->push(origin,generation,engine);
+            journal->push(origin,generation,engine,publication);
             origin.published=true;
         }
     }

@@ -3,6 +3,7 @@
 #include "audio_endpoint.h"
 #include "local_read_policy.h"
 #include "backend_runtime.h"
+#include "disc_input.h"
 #include "utf_conversion.h"
 #include <vlc/vlc.h>
 #include <algorithm>
@@ -39,7 +40,7 @@ std::wstring wide(const char* text) {
     return result;
 }
 bool isLocation(const std::wstring& path) {
-    return path.find(L"://") != std::wstring::npos || path.starts_with(L"dvd:") ||
+    return disc::isPreview(path) || path.find(L"://") != std::wstring::npos || path.starts_with(L"dvd:") ||
         path.starts_with(L"bluray:") || path.starts_with(L"screen:") || path.starts_with(L"dshow:");
 }
 
@@ -66,6 +67,7 @@ void retainProcessCore(HMODULE core) {
 // No copied ABI structures, import libraries, codec wrappers or managed runtime.
 struct VlcApi {
     HMODULE core = nullptr, library = nullptr;
+    decltype(&::libvlc_dialog_set_callbacks) dialogs = nullptr;
 #define VLC_FUNCTIONS(X) \
     X(libvlc_new) X(libvlc_release) X(libvlc_get_version) X(libvlc_errmsg) \
     X(libvlc_media_new_path) X(libvlc_media_new_location) X(libvlc_media_add_option) X(libvlc_media_release) \
@@ -116,6 +118,7 @@ struct VlcApi {
     }
     void unload() noexcept {
         compatibleEqualizer=false;
+        dialogs=nullptr;
 #define CLEAR_EXPORT(symbol) symbol = nullptr;
         VLC_FUNCTIONS(CLEAR_EXPORT)
         VLC_EQUALIZER_FUNCTIONS(CLEAR_EXPORT)
@@ -140,6 +143,7 @@ struct VlcApi {
             symbol = reinterpret_cast<decltype(symbol)>(GetProcAddress(library, #symbol));
             VLC_EQUALIZER_FUNCTIONS(LOAD_OPTIONAL_EXPORT)
 #undef LOAD_OPTIONAL_EXPORT
+            dialogs = reinterpret_cast<decltype(dialogs)>(GetProcAddress(library, "libvlc_dialog_set_callbacks"));
             compatibleEqualizer=hasCompatibleEqualizer();
         } catch (...) {
             // A later Open must retry from a clean state, never call a partially resolved API.
@@ -172,6 +176,21 @@ struct VlcBackend::Impl {
     libvlc_instance_t* instance = nullptr;
     libvlc_media_player_t* player = nullptr;
     int interactiveMenu = -1;
+    bool bluray = false;
+    std::mutex discErrorMutex;
+    std::wstring discError;
+    // Keep libbluray's first specific failure (including a Java fallback
+    // warning). Do not let the subsequent generic input error overwrite it.
+    static void discDialog(void* context, const char*, const char* detail) noexcept {
+        auto& self = *static_cast<Impl*>(context);
+        try {
+            auto message = navigationLabel(detail, navigation::maxLabelUnits);
+            if (message.empty()) return;
+            std::replace_if(message.begin(), message.end(), [](wchar_t c) { return c < L' '; }, L' ');
+            std::lock_guard lock(self.discErrorMutex);
+            if (self.discError.empty()) self.discError = std::move(message);
+        } catch (...) {}
+    }
     std::jthread worker;
     Snapshot cached;
     std::atomic<int> desiredVolume{70};
@@ -197,9 +216,13 @@ struct VlcBackend::Impl {
     }
     void releaseAll() {
         releasePlayer();
+        if (bluray && instance && api.dialogs) api.dialogs(instance, nullptr, nullptr);
         if (instance) api.libvlc_release(std::exchange(instance, nullptr));
+        bluray = false;
+        std::lock_guard lock(discErrorMutex);
+        discError.clear();
     }
-    void ensureInstance() {
+    void ensureInstance(bool camera) {
         if (instance) return;
         // VLC reads additional plugin roots from its process environment.
         // The normal isolated worker receives a clean copy. Do not mutate a
@@ -216,15 +239,15 @@ struct VlcBackend::Impl {
             // File modification times may differ after materializing its private cache.
             , "--no-plugins-scan"
 #endif
-            // VLC 3 otherwise inserts its own binaural effect when mmdevice
-            // detects headphones. Use the ordinary matrix on verified stereo
-            // headsets only. Other endpoints keep normal format negotiation.
-            , "--stereo-mode=1"
+            , nullptr, nullptr
         };
         // VLC 3 set_hwnd() later clears per-player hw/vout overrides (lib/media_player.c:1222).
         // These are instance defaults; actual embedded output is selected by VLC's module loader.
-        const int argc = static_cast<int>(std::size(arguments)) -
-            (audio_endpoint::stereoHeadphones() ? 0 : 1);
+        int argc = static_cast<int>(std::size(arguments)) - 2;
+        // VLC 3 otherwise inserts its own binaural effect when mmdevice
+        // detects headphones. Use the ordinary matrix on stereo headsets.
+        if (audio_endpoint::stereoHeadphones()) arguments[argc++] = "--stereo-mode=1";
+        if (camera) arguments[argc++] = "--dshow-adev=none";
         instance = api.libvlc_new(argc, arguments);
         if (!instance) throw std::runtime_error(utf8(api.error(L"VLC initialization failed.")));
         version = wide(api.libvlc_get_version());
@@ -266,14 +289,35 @@ struct VlcBackend::Impl {
                std::stop_token cancellation) {
         std::lock_guard lock(nativeMutex);
         try {
-            ensureInstance();
+            const bool camera = path == disc::previewLocation(1);
+            const bool desktop = path == disc::previewLocation(2);
+            const auto optical = disc::opticalAddress(path);
+            bluray = path.starts_with(L"bluray:///");
+            ensureInstance(camera);
+            if (bluray && api.dialogs) {
+                libvlc_dialog_cbs callbacks{};
+                callbacks.pf_display_error = discDialog;
+                api.dialogs(instance, &callbacks, this);
+            }
             if (cancellation.stop_requested() || stopRequested.load()) { releaseAll(); return; }
-            std::string mediaName = utf8(path);
+            std::string mediaName = camera ? "dshow://" : desktop ? "screen://" : utf8(path);
+            std::string trackOption;
+            if (optical && optical->audioTrack) {
+                // VLC's whole-disc CDDA access is a directory. Its player
+                // demuxer requires a track rather than a playlist MRL.
+                if (const auto query = mediaName.find('?'); query != std::string::npos)
+                    mediaName.resize(query);
+                trackOption = ":cdda-track=" + std::to_string(optical->audioTrack);
+            }
             if (mediaName.empty()) throw std::runtime_error("Invalid Unicode media path.");
             auto media = isLocation(path) ? api.libvlc_media_new_location(instance, mediaName.c_str())
                 : api.libvlc_media_new_path(instance, mediaName.c_str());
             if (!media) throw std::runtime_error(utf8(api.error(L"VLC could not open this media.")));
             // Per-item options cannot leak into a later disc or network open.
+            if (bluray) api.libvlc_media_add_option(media, ":bluray-menu");
+            if (!trackOption.empty()) api.libvlc_media_add_option(media, trackOption.c_str());
+            if (camera) api.libvlc_media_add_option(media, ":dshow-adev=none");
+            if (desktop) api.libvlc_media_add_option(media, ":screen-fps=15");
             if (local_read::boundedPrefetch(path)) {
                 api.libvlc_media_add_option(media, local_read::bufferOption);
                 api.libvlc_media_add_option(media, local_read::readOption);
@@ -436,7 +480,16 @@ Snapshot VlcBackend::poll() {
     if (currentVolume >= 0) state.volume = audio_reference::fromVlc(currentVolume, impl_->desiredVolume.load());
     if (currentMute >= 0) state.muted = currentMute != 0;
     if (currentRate > 0) state.rate = currentRate;
-    if (state.status == Status::error && state.error.empty()) state.error = L"VLC could not decode or present this media.";
+    if (impl_->bluray) {
+        std::lock_guard detail(impl_->discErrorMutex);
+        if (!impl_->discError.empty()) state.error = impl_->discError;
+    }
+    if (state.status == Status::error && state.error.empty()) {
+        if (impl_->bluray) state.error = L"VLC could not start this Blu-ray. Check its disc structure, protection and menu runtime.";
+        else if (disc::isPreview(state.path)) state.error = L"VLC could not open the preview. Check device availability and permissions.";
+        else if (disc::opticalAddress(state.path)) state.error = L"VLC could not read the selected CD or track.";
+        else state.error = L"VLC could not decode or present this media.";
+    }
     impl_->cache(state); return state;
 }
 void VlcBackend::play() {
@@ -566,17 +619,24 @@ bool VlcBackend::selectNavigation(NavigationKind kind, int id, int title) {
     case NavigationKind::discMenu: {
         static constexpr unsigned actions[] = {libvlc_navigate_activate, libvlc_navigate_up,
             libvlc_navigate_down, libvlc_navigate_left, libvlc_navigate_right};
-        if (impl_->interactiveMenu < 0) return false;
+        if (!navigation::discActionAllowed(id, title, impl_->interactiveMenu, impl_->bluray)) return false;
+        const auto state = api.libvlc_media_player_get_state(player);
+        if (state != libvlc_Playing && state != libvlc_Paused) return false;
         if (id == static_cast<int>(DiscAction::open)) {
-            // DVDnav implements its root menu as a flagged title. The public
-            // navigate_popup operation maps to the separate Blu-ray popup.
+            // DVDnav and libbluray implement the root / top menu as a
+            // flagged title. The BD popup is a separate navigation action.
+            if (impl_->interactiveMenu >= api.libvlc_media_player_get_title_count(player)) return false;
             api.libvlc_media_player_set_title(player, impl_->interactiveMenu);
             return true;
         }
-        if (id < 0 || size_t(id) >= std::size(actions) || title != impl_->interactiveMenu ||
-            api.libvlc_media_player_get_title(player) != title)
-            return false;
-        api.libvlc_media_player_navigate(player, actions[id]);
+        if (api.libvlc_media_player_get_title(player) != title) return false;
+        // These LibVLC setters are void. This confirms dispatch only.
+        if (id == static_cast<int>(DiscAction::popup))
+            api.libvlc_media_player_navigate(player, libvlc_navigate_popup);
+        else {
+            if (static_cast<size_t>(id) >= std::size(actions)) return false;
+            api.libvlc_media_player_navigate(player, actions[id]);
+        }
         return true;
     }
     }

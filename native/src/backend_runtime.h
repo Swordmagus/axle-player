@@ -39,7 +39,15 @@ inline std::vector<wchar_t> vlcChildEnvironment(const wchar_t* block) {
                 CompareStringOrdinal(name.data(), int(name.size()), key.data(), int(key.size()), TRUE) == CSTR_EQUAL;
         };
         const auto next = current + entry.size() + 1;
-        if (!matches(L"VLC_PLUGIN_PATH") && !matches(L"VLC_DATA_PATH"))
+        // BD-J may load a JVM. Do not inherit classpath, helper JAR, cache
+        // overrides or JVM switches from the launching shell. Leave the host's
+        // environment intact. A configured Java home must be a local path.
+        const bool javaOverride = matches(L"LIBBLURAY_CP") || matches(L"CLASSPATH") ||
+            matches(L"LIBBLURAY_CACHE_ROOT") || matches(L"LIBBLURAY_PERSISTENT_ROOT") ||
+            matches(L"_JAVA_OPTIONS") || matches(L"JAVA_TOOL_OPTIONS") || matches(L"JDK_JAVA_OPTIONS") ||
+            (matches(L"JAVA_HOME") && (entry.size() <= name.size() + 1 ||
+                !localPath(std::filesystem::path(entry.substr(name.size() + 1)))));
+        if (!matches(L"VLC_PLUGIN_PATH") && !matches(L"VLC_DATA_PATH") && !javaOverride)
             result.insert(result.end(), current, next);
         current = next;
     }

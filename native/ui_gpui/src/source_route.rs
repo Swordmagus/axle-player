@@ -4,11 +4,9 @@ use routing::{OutputEvidence, ProbeStatus, SourceEvidence};
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::{AtomicBool, Ordering}},
-    os::windows::{
-        fs::{MetadataExt as _, OpenOptionsExt as _},
-        io::AsRawHandle as _,
-    },
+    os::windows::fs::MetadataExt as _,
 };
+use media_player_client::windows_input::{self, FileStamp, drive_type};
 
 mod pending;
 use pending::{BUDGET, Pending, observation_in_time};
@@ -16,6 +14,9 @@ use pending::{BUDGET, Pending, observation_in_time};
 const CACHE_SIZE: usize = 16;
 
 pub(super) enum OpenQueue {
+    Stream,
+    Preview(media_player_client::CaptureSource),
+    WithSubtitle(PathBuf),
     Keep,
     Replace(Vec<PathBuf>),
     Select(usize),
@@ -43,83 +44,6 @@ impl Request {
         self.pin.is_none()
             && self.source() == SourceKind::Local
             && !matches!(self.change, Change::Preference(None))
-    }
-}
-
-#[derive(Eq, PartialEq)]
-struct FileStamp {
-    volume_id: u64,
-    file_id: [u8; 16],
-    change_time: i64,
-    created: u64,
-    modified: u64,
-    length: u64,
-}
-
-impl FileStamp {
-    fn read(path: &Path) -> Option<Self> {
-        let file = fs::OpenOptions::new()
-            .access_mode(0x80)
-            .share_mode(7)
-            .open(path)
-            .ok()?;
-        Self::from_file(&file)
-    }
-
-    fn from_file(file: &fs::File) -> Option<Self> {
-        // File ID protects against a replacement with copied timestamps.
-        // ChangeTime catches same-length edits with restored LastWriteTime.
-        #[repr(C)]
-        struct FileId {
-            volume: u64,
-            id: [u8; 16],
-        }
-        #[repr(C)]
-        struct Basic {
-            times: [i64; 4],
-            attributes: u32,
-        }
-        unsafe extern "system" {
-            fn GetFileInformationByHandleEx(
-                file: *mut std::ffi::c_void,
-                kind: i32,
-                buffer: *mut std::ffi::c_void,
-                bytes: u32,
-            ) -> i32;
-        }
-        let m = file.metadata().ok()?;
-        let mut id = FileId {
-            volume: 0,
-            id: [0; 16],
-        };
-        let mut basic = Basic {
-            times: [0; 4],
-            attributes: 0,
-        };
-        let info = |kind, pointer, size| unsafe {
-            GetFileInformationByHandleEx(file.as_raw_handle(), kind, pointer, size) != 0
-        };
-        if !info(
-            18,
-            (&raw mut id).cast(),
-            std::mem::size_of::<FileId>() as u32,
-        ) || !info(
-            0,
-            (&raw mut basic).cast(),
-            std::mem::size_of::<Basic>() as u32,
-        ) || id.id == [0; 16]
-            || basic.times[3] == 0
-        {
-            return None;
-        }
-        m.is_file().then(|| Self {
-            volume_id: id.volume,
-            file_id: id.id,
-            change_time: basic.times[3],
-            created: m.creation_time(),
-            modified: m.last_write_time(),
-            length: m.file_size(),
-        })
     }
 }
 
@@ -181,11 +105,11 @@ fn local_drive(path: &Path) -> bool {
     let Ok(path) = std::path::absolute(path) else { return false };
     let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return false };
-    unsafe extern "system" {
-        fn GetDriveTypeW(root: *const u16) -> u32;
-    }
-    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
-    matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
+    matches!(drive_type(drive), 2 | 3 | 5 | 6)
+}
+
+pub(super) fn optical_drives() -> Vec<u8> {
+    (b'A'..=b'Z').filter(|&letter| drive_type(letter) == 5).collect()
 }
 
 // Never cancel a thread from the GPUI executor. Its next operation might be
@@ -199,13 +123,12 @@ struct Reader {
 
 impl Reader {
     fn cancel(&self) {
-        unsafe extern "system" {
-            fn CancelSynchronousIo(thread: *mut std::ffi::c_void) -> i32;
-        }
         self.cancelled.store(true, Ordering::Release);
         // Best effort. A device can delay cancellation. Keep the slot claimed
         // until completion and let the UI's independent deadline decide.
-        unsafe { CancelSynchronousIo(self.thread.as_raw_handle()); }
+        if let Err(error) = windows_input::cancel_reader(&self.thread) {
+            eprintln!("Could not cancel metadata read {} ({error})", self.id);
+        }
     }
 }
 
@@ -255,7 +178,7 @@ impl RouteWork {
         if self.pending.get().is_some_and(|(_, r)| {
             matches!(
                 r.change,
-                Change::Open(OpenQueue::Select(_) | OpenQueue::Replace(_))
+                Change::Open(OpenQueue::Select(_) | OpenQueue::Replace(_) | OpenQueue::WithSubtitle(_))
             )
         }) {
             self.cancel();
@@ -264,28 +187,7 @@ impl RouteWork {
 
     pub(super) fn explanation(&self, engine: Engine) -> Option<String> {
         let active = self.current.as_ref()?;
-        let why = if engine != active.route.engine {
-            "the first playback host could not start"
-        } else {
-            match active.route.reason {
-                "explicit" => "selected in Settings",
-                "source-hdr10" => "the source declares an HDR10 base",
-                "source-hdr-on-sdr" => "HDR source on a Windows SDR output",
-                "source-pq" => "the source declares PQ transfer",
-                "source-hlg" => "the source declares HLG transfer",
-                "source-dolby-vision" => "the source declares Dolby Vision",
-                "source-dolby-vision-sdr-base" => "Dolby Vision with an SDR-compatible base",
-                "source-dolby-vision-no-declared-fallback" => {
-                    "Dolby Vision without a declared compatible base"
-                }
-                "media-address" => "network address",
-                "network-share" => "network share",
-                "authored-dvd" => "local DVD folder",
-                "authored-dvd-share" => "shared DVD folder",
-                "available-package-engine" => "available in this package",
-                _ => "default for this source",
-            }
-        };
+        let why = active.route.explanation(engine);
         Some(format!("{} · {why}", engine.label()))
     }
 }
@@ -382,6 +284,25 @@ impl MediaApp {
             self.picker_open = false;
         }
         let kind = SourceKind::of(&path, disc);
+        if kind == SourceKind::Capture && matches!(change, Change::Open(_))
+            && !matches!(change, Change::Open(OpenQueue::Preview(_)))
+        {
+            self.error = Some(self.reports.issue("routing", "MediaApp::begin_route",
+                "Start a live preview from the Capture device tab in Open media."));
+            cx.notify();
+            return;
+        }
+        let pin = match &change {
+            // Only the explicit Network panel may opt into this handoff.
+            // File opens, CLI requests and engine changes keep the usual gates.
+            Change::Open(OpenQueue::Stream) if kind == SourceKind::Address => None,
+            Change::Open(OpenQueue::Stream) => {
+                self.show_ineligible(&path, disc, cx);
+                return;
+            }
+            Change::Open(_) => kind.open_pin(pin),
+            Change::Preference(_) => pin,
+        };
         if routing::select(kind, pin, &self.options.engines).is_none() {
             self.show_ineligible(&path, disc, cx);
             return;
@@ -600,18 +521,22 @@ impl MediaApp {
             via = "active-source";
         }
         let output = self.window_output();
-        let Some(route) = routing::select_for_output(
+        let assessment = routing::assess(
             source,
             request.pin,
             &self.options.engines,
             &evidence,
             output,
-        ) else {
+        );
+        if self.options.trace.is_some() {
+            self.options.record(&format!("route evaluation id={id} {}", assessment.trace()));
+        }
+        let Some(route) = assessment.route else {
             if request.pin.is_none()
-                && let Some(reason) = evidence.automatic_block_reason()
+                && let Some(reason) = assessment.block_reason()
             {
                 if self.options.trace.is_some() {
-                    self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine=none reason=protected-source {} {}", elapsed.as_micros(), evidence.trace(), output.trace()));
+                    self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine=none reason={} {} {}", elapsed.as_micros(), assessment.block_code().unwrap_or("unavailable"), evidence.trace(), output.trace()));
                 }
                 self.error = Some(self.reports.ui_error(
                     "routing",
@@ -631,6 +556,8 @@ impl MediaApp {
             self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine={} reason={} {} {} candidates={candidates} audio_endpoint=unverified presentation={}",
                 request.started.elapsed().as_micros(), route.engine.id(), route.reason, evidence.trace(), output.trace(), evidence.presentation(route.engine, output)));
         }
+        let preference = matches!(request.change, Change::Preference(_));
+        let stream = matches!(request.change, Change::Open(OpenQueue::Stream));
         match request.change {
             Change::Open(queue) => {
                 if let OpenQueue::Select(slot) = &queue
@@ -685,7 +612,11 @@ impl MediaApp {
                 }
             }
         }
-        self.pinned_engine = request.pin;
+        // A disc or live preview may require a one-source override. A later
+        // file must still use the user's saved engine preference.
+        if preference || (!stream && source.open_pin(self.pinned_engine) == self.pinned_engine) {
+            self.pinned_engine = request.pin;
+        }
         self.route_work.current = Some(Accepted { route, evidence });
         cx.notify();
     }
@@ -717,24 +648,5 @@ mod identity_tests {
         assert!(cache.0[0].0 != FileStamp::read(&alias).unwrap());
         cancelled.store(true, Ordering::Release);
         assert_eq!(cache.read(&root, &alias, &cancelled).0.status, ProbeStatus::Unavailable);
-    }
-
-    #[test]
-    fn replacement_with_same_name_length_and_timestamp_invalidates_cached_probe() {
-        let root = PathBuf::from(std::env::var_os("MEDIA_PLAYER_TEST_ROOT").unwrap());
-        let old = root.join("same-name.mp4");
-        let other = root.join("replacement.mp4");
-        fs::write(&old, b"aaaa").unwrap();
-        fs::write(&other, b"bbbb").unwrap();
-        let stamp = fs::metadata(&old).unwrap().modified().unwrap();
-        let replacement = fs::File::options().write(true).open(&other).unwrap();
-        replacement.set_modified(stamp).unwrap();
-        drop(replacement);
-        let before = FileStamp::read(&old).unwrap();
-        fs::rename(&other, &old).unwrap();
-        let after = FileStamp::read(&old).unwrap();
-        assert_eq!(before.length, after.length);
-        assert_eq!(before.modified, after.modified);
-        assert!(before.file_id != after.file_id && before != after);
     }
 }

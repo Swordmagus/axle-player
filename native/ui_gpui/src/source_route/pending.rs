@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use std::time::Duration;
 
 pub(super) const BUDGET: Duration = Duration::from_millis(100);

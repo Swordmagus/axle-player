@@ -10,15 +10,27 @@
         "tests/pending_seek_acknowledgement_test.cpp", "tests/playback_time_tests.cpp",
         "tests/timing_commands_tests.cpp", "tests/transport_visibility_tests.cpp",
         "tests/video_geometry_tests.cpp", "tests/vlc_worker_request_queue_tests.cpp",
-        "tests/scrub_preview_test.cpp", "tests/library_tests.cpp", "tests/backend_runtime_tests.cpp"
+        "tests/scrub_preview_test.cpp", "tests/library_tests.cpp", "tests/backend_runtime_tests.cpp",
+        "tests/disc_input_tests.cpp"
       ]
+    },
+    {
+      "name": "bdj-runtime", "category": "integration", "runner": "bdj", "editions": ["full"],
+      "requires": "Private pinned Java and libbluray helpers beside the full runtime. Loads the JVM library without creating a VM.",
+      "files": ["tests/bdj_worker_tests.cpp"]
+    },
+    {
+      "name": "delayed-routing", "category": "unit", "runner": "rust-standalone", "editions": ["full", "mpc-components"],
+      "requires": "Windows rustc with a real blocking pipe. No engine starts.",
+      "files": ["ui_gpui/tests/delayed_route.rs"]
     },
     {
       "name": "native-retirement", "category": "controller", "runner": "cpp", "editions": ["full", "mpc-components"],
       "requires": "LLVM-MinGW C++20. Fake controller engines and test hooks on a DirectShow worker with no media.",
       "files": [
         "tests/controller_restore_audit.cpp", "tests/controller_admission_tests.cpp", "tests/directshow_admission_tests.cpp",
-        "tests/directshow_shutdown_tests.cpp", "tests/directshow_retirement_boundary_tests.cpp"
+        "tests/directshow_shutdown_tests.cpp", "tests/directshow_retirement_boundary_tests.cpp",
+        "tests/directshow_command_warning_tests.cpp"
       ]
     },
     {
@@ -37,6 +49,7 @@
       "files": [
         "playback_client/Test-Client.ps1", "playback_client/src/contract_tests.rs", "playback_client/src/library.rs",
         "playback_client/src/queue.rs", "playback_client/src/routing.rs", "playback_client/src/session.rs",
+        "playback_client/src/popup_windows.rs", "playback_client/src/windows_input.rs",
         "playback_client/tests/bridge.rs", "playback_client/tests/native_diagnostic.rs"
       ]
     },
@@ -49,7 +62,8 @@
         "ui_gpui/src/main.rs", "ui_gpui/src/overlay.rs", "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/timeline_scrub.rs",
         "ui_gpui/src/browser/durations.rs", "ui_gpui/src/browser/projection.rs", "ui_gpui/src/browser/folders.rs",
         "ui_gpui/src/search/edit.rs", "ui_gpui/src/thumbnail_cache.rs",
-        "ui_gpui/src/appearance.rs", "ui_gpui/src/source_route.rs", "ui_gpui/src/import.rs"
+        "ui_gpui/src/appearance.rs", "ui_gpui/src/source_route.rs", "ui_gpui/src/import.rs",
+        "ui_gpui/src/open_media.rs", "ui_gpui/src/transport_flyout.rs"
       ]
     },
     {

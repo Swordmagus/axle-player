@@ -81,6 +81,7 @@ pub enum Action {
     RendererSettings = 16,
     AudioDelay = 17,
     SubtitleDelay = 18,
+    RtxSuperResolution = 19,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +133,9 @@ pub enum Capability {
     TimingDelays = 16,
     RendererSettings = 32,
     Equalizer = 64,
+    RtxAvailable = 128,
+    RtxRequested = 256,
+    RtxConfigured = 512,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +252,15 @@ pub enum DiscAction {
     Left = 3,
     Right = 4,
     Open = 5,
+    Popup = 6,
+}
+
+/// The only live inputs accepted by the native preview boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CaptureSource {
+    Camera = 1,
+    Screen = 2,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -412,6 +425,8 @@ impl TransportLayout {
         height: f64,
     ) -> Self {
         let mut layout = Self::default();
+        // SAFETY: the destination is a live, exclusive repr(C) layout for the
+        // duration of this synchronous native calculation. No pointer escapes.
         unsafe {
             mp_layout(
                 playback,
@@ -446,7 +461,9 @@ pub struct RingPalette {
 impl RingPalette {
     pub fn reference(state: usize) -> Self {
         let mut palette = Self::default();
-        unsafe { mp_ring_palette(state as u32, &mut palette) };
+        // SAFETY: the native routine writes a single initialized repr(C)
+        // palette. State is a bounded palette index, never an address.
+        unsafe { mp_ring_palette(state.min(2) as u32, &mut palette) };
         palette
     }
 }
