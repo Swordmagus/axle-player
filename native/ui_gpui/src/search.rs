@@ -115,7 +115,7 @@ impl MediaApp {
             return false;
         }
         let key = event.keystroke.key.as_str();
-        if self.active_editor().marked.is_some() {
+        if self.active_editor().composing() {
             return self.composition_key(key, window, cx);
         }
         match key {
@@ -142,7 +142,7 @@ impl MediaApp {
         if self.now_playing || !self.search_focus.is_focused(window) || matches!(key, "tab" | "f11") {
             return false;
         }
-        if self.search_edit.marked.is_some() {
+        if self.search_edit.composing() {
             return self.composition_key(key, window, cx);
         }
         match key {
@@ -175,13 +175,14 @@ impl MediaApp {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let edit = self.active_editor_mut();
-        let range = edit.selection();
         match (modifiers.control, key) {
             (true, "a" | "f") => {
                 edit.anchor = 0;
                 edit.cursor = edit.text.len();
             }
-            (true, "c" | "x") if !range.is_empty() => {
+            (true, "c" | "x") if !edit.selection().is_empty() => {
+                // Cut must copy exactly the same clusters that Delete removes.
+                let range = if key == "x" { edit.selected_clusters() } else { edit.selection() };
                 cx.write_to_clipboard(ClipboardItem::new_string(edit.text[range].into()));
                 if key == "x" {
                     edit.delete(false);

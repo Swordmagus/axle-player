@@ -2,7 +2,6 @@
 #include "directshow_backend.h"
 #include "audio_reference.h"
 #include "audio_endpoint.h"
-#include "local_read_policy.h"
 #include "directshow_command_queue.h"
 #include "backend_debug.h"
 #include "backend_runtime.h"
@@ -375,6 +374,9 @@ struct NativeGraph {
   }
 
   ~NativeGraph() {
+    // Stop accepting new cues and drop buffered pixels before any blocking
+    // COM call. Graph, filter modules and the window remain worker-owned.
+    if (textTimeline) textTimeline->retire();
     if (videoWindow) {
       videoWindow->put_Visible(OAFALSE);
       videoWindow->put_Owner(0);
@@ -521,8 +523,7 @@ struct NativeGraph {
       source = load(runtime / L"LAVFilters64" / L"LAVSplitter.ax", sourceClass);
       auto sourceSettings = query<ILAVFSettings>(source.get(), IID_ILAVFSettings);
       require(sourceSettings->SetRuntimeConfig(TRUE), L"Set splitter runtime configuration");
-      if (local_read::boundedPrefetch(path) && sourceSettings->GetMaxQueueSize() > local_read::queuePackets)
-        sourceSettings->SetMaxQueueSize(local_read::queuePackets); // optional hint, retain defaults on refusal
+      directshow_detail::configureLocalPrefetch(*sourceSettings, local_read::boundedPrefetch(path));
       require(sourceSettings->SetSubtitleMode(LAVSubtitleMode_Default), L"Enable local subtitle tracks");
       require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
       auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
@@ -1370,6 +1371,13 @@ class DirectShowBackend final : public Backend {
     state_->stopping = true;
     ++state_->generation;
     SetEvent(state_->wake);
+    // Drop pending path buffers and finish their tokens even if a filter is
+    // blocked. A batch already owned by the worker keeps its own BatchGuard.
+    // Never wait on the graph thread here. finish() handles any contention.
+    {
+      std::unique_lock lock(state_->mutex, std::try_to_lock);
+      if (lock) state_->cancelPendingLocked();
+    }
     CancelSynchronousIo(thread_);
     if (const DWORD id = state_->workerId.load())
       CoCancelCall(id, 0);
@@ -1420,7 +1428,7 @@ public:
       // Final destruction also owns the host lifetime. A timed-out graph
       // cannot safely be detached from its in-process COM apartment.
       shuttingDown_ = true;
-      waitForWorker(INFINITE);
+      directshow_detail::joinWorker(thread_, [this] { return waitForWorker(INFINITE); });
       CloseHandle(thread_);
     }
   }
@@ -1734,9 +1742,10 @@ std::optional<std::wstring> directShowSubtitleUpdate(const Backend& backend, dou
   serial = 0;
   return std::wstring{};
 }
-std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend& backend, double seconds) {
+std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(
+    const Backend& backend, double seconds, std::uint64_t current) {
   if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
-    if (const auto timeline = player->subtitles()) return timeline->bitmapAt(seconds);
+    if (const auto timeline = player->subtitles()) return timeline->bitmapAt(seconds, current);
   return {};
 }
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS

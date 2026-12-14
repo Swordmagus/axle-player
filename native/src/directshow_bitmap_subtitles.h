@@ -2,6 +2,7 @@
 
 #include <dshow.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -33,10 +34,65 @@ struct Picture {
     std::vector<Region> regions;
 };
 
+// Keep the decoder's one-byte palette indices in the timeline. Only a newly
+// visible picture needs BGRA. The bridge consumes the expanded copy immediately.
+class IndexedPicture {
+    struct IndexedRegion {
+        std::uint32_t x, y, width, height;
+        std::array<std::uint32_t, 256> palette{};
+        std::vector<std::uint8_t> indices;
+    };
+    std::vector<IndexedRegion> regions_;
+    std::size_t pixels_{};
+
+public:
+    Picture header;
+    static constexpr std::size_t maxPixels = 4096u * 2304u;
+    static constexpr std::size_t maxRegions = 32;
+
+    IndexedPicture(std::uint32_t width, std::uint32_t height)
+        : header{0, width, height, {}} {}
+
+    std::size_t pixels() const noexcept { return pixels_; }
+    bool append(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
+                const std::uint8_t* indices, std::size_t stride,
+                const std::uint8_t* palette, unsigned colors) {
+        if (!indices || !palette || !colors || colors > 256 || stride < width ||
+            !width || !height || header.width > 4096 || header.height > 2304 ||
+            x >= header.width || y >= header.height ||
+            width > header.width - x || height > header.height - y ||
+            regions_.size() >= maxRegions ||
+            stride > static_cast<std::size_t>(PTRDIFF_MAX) / height) return false;
+        const auto count = static_cast<std::size_t>(width) * height;
+        if (count > maxPixels - pixels_) return false;
+        IndexedRegion region{x, y, width, height, {}, std::vector<std::uint8_t>(count)};
+        // Palette bytes include alpha. Unused slots stay transparent, matching
+        // the old zero-initialized BGRA destination for invalid indices.
+        std::memcpy(region.palette.data(), palette, colors * sizeof(std::uint32_t));
+        for (std::size_t row = 0; row < height; ++row)
+            std::memcpy(region.indices.data() + row * width, indices + row * stride, width);
+        regions_.push_back(std::move(region));
+        pixels_ += count;
+        return true;
+    }
+
+    std::shared_ptr<const Picture> expand() const {
+        auto result = std::make_shared<Picture>(header);
+        result->regions.reserve(regions_.size());
+        for (const auto& src : regions_) {
+            Region region{src.x, src.y, src.width, src.height, {}};
+            region.bgra.reserve(src.indices.size());
+            for (auto index : src.indices) region.bgra.push_back(src.palette[index]);
+            result->regions.push_back(std::move(region));
+        }
+        return result;
+    }
+};
+
 struct Display {
     // The source's next display set can clear a bitmap with no explicit end.
     double begin{}, end{};
-    std::shared_ptr<Picture> picture;
+    std::unique_ptr<IndexedPicture> picture;
 };
 
 inline bool supports(const GUID& subtype) {
@@ -158,7 +214,9 @@ public:
         packet.size = length;
         packet.pts = begin;
         packet.dts = AV_NOPTS_VALUE;
-        packet.duration = std::max<REFERENCE_TIME>(0, end - begin);
+        // A malformed sample may span both extremes of signed REFERENCE_TIME.
+        if (begin < 0 && end > (std::numeric_limits<REFERENCE_TIME>::max)() + begin) return {};
+        packet.duration = end > begin ? end - begin : 0;
         AVSubtitle decoded{};
         struct Release {
             decltype(&avsubtitle_free) release;
@@ -173,15 +231,12 @@ public:
         const auto stop = decoded.end_display_time != std::numeric_limits<std::uint32_t>::max() &&
             decoded.end_display_time > decoded.start_display_time
             ? position + decoded.end_display_time / 1000.0
-            : end > begin + 10000 ? end / 1e7 : std::numeric_limits<double>::infinity();
+            : packet.duration > 10000 ? end / 1e7 : std::numeric_limits<double>::infinity();
         if (!decoded.num_rects) return Display{start, stop, {}};
         const auto canvasW = context_->width > 0 ? context_->width : 720;
         const auto canvasH = context_->height > 0 ? context_->height : 480;
         if (canvasW > 4096 || canvasH > 2304 || !decoded.rects || decoded.num_rects > 32) return {};
-        auto picture = std::make_shared<Picture>();
-        picture->width = canvasW;
-        picture->height = canvasH;
-        std::size_t budget = 4096 * 2304;
+        auto picture = std::make_unique<IndexedPicture>(canvasW, canvasH);
         for (unsigned i = 0; i < decoded.num_rects; ++i) {
             const auto* rect = decoded.rects[i];
             if (!rect || rect->type != SUBTITLE_BITMAP || rect->x < 0 || rect->y < 0 ||
@@ -190,22 +245,10 @@ public:
                 rect->nb_colors <= 0 || rect->nb_colors > 256) continue;
             const auto width = static_cast<std::uint32_t>(std::min(rect->w, canvasW - rect->x));
             const auto height = static_cast<std::uint32_t>(std::min(rect->h, canvasH - rect->y));
-            const auto pixels = static_cast<std::size_t>(width) * height;
-            if (pixels > budget) break;
-            budget -= pixels;
-            Region region{static_cast<std::uint32_t>(rect->x), static_cast<std::uint32_t>(rect->y),
-                          width, height, std::vector<std::uint32_t>(pixels)};
-            for (std::uint32_t y = 0; y < height; ++y) {
-                const auto* row = rect->data[0] + static_cast<std::size_t>(y) * rect->linesize[0];
-                for (std::uint32_t x = 0; x < width; ++x) {
-                    const auto index = row[x];
-                    if (index < rect->nb_colors)
-                        std::memcpy(&region.bgra[y * width + x], rect->data[1] + index * 4, 4);
-                }
-            }
-            picture->regions.push_back(std::move(region));
+            if (!picture->append(rect->x, rect->y, width, height, rect->data[0],
+                                 rect->linesize[0], rect->data[1], rect->nb_colors)) break;
         }
-        if (picture->regions.empty()) picture.reset();
+        if (!picture->pixels()) picture.reset();
         return Display{start, stop, std::move(picture)};
     }
 };

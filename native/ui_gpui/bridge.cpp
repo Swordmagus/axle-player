@@ -473,6 +473,12 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
             return backend->submitChapter(action == PlaybackAction::previousChapter ? -1 : 1);
         case PlaybackAction::rtxSuperResolution:
             if ((value != 0 && value != 1) || !(backend->rtxStatus() & 1u)) return false;
+            if (std::wstring_view(backend->id()) == L"vlc") {
+                if (!controller.switchVlcScaler(value == 1, player->error)) return false;
+                player->scrubTargets = {};
+                player->scrubCues.select(controller.generation(), player->state.path);
+                return true;
+            }
             return backend->submitRtx(value == 1);
         case PlaybackAction::rendererSettings:
             if (!capabilities.nativeSettings) return false;
@@ -721,7 +727,7 @@ void mp_subtitle_picture(Playback* player, std::uint64_t current, SubtitlePictur
     try {
         const auto* backend = player->controller.backend();
         if (!backend) return;
-        const auto picture = media::directShowBitmapAt(*backend, player->state.position);
+        const auto picture = media::directShowBitmapAt(*backend, player->state.position, current);
         if (!picture) return;
         *out = {picture->serial, picture->width, picture->height};
         if (current == picture->serial) return;

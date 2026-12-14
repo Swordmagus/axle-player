@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_BYTES: usize = 24 * 1024 * 1024;
+// Preserve the whole viewport, plus about twenty full-size covers for
+// scrolling back. The hard budget also applies while a frame is being built.
+const MAX_OFFSCREEN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NEGATIVE: usize = 32;
 const RETRY: Duration = Duration::from_secs(20);
 
@@ -36,6 +39,39 @@ impl Policy {
         let (key, entry) = self.entries.remove_entry(path).expect("known thumbnail");
         self.bytes -= entry.cost;
         key
+    }
+
+    pub fn may_need_trim(&self) -> bool {
+        self.bytes > MAX_OFFSCREEN_BYTES
+    }
+
+    // Run after prepaint. The last touch marks the actual viewport, replacing
+    // the arbitrary row measured first by uniform_list. Pages with no artwork
+    // clear the request list without a touch, so nothing stays pinned there.
+    pub fn trim_offscreen(&mut self, has_viewport: bool) -> Vec<PathBuf> {
+        if !self.may_need_trim() {
+            return Vec::new();
+        }
+        let offscreen = |e: &Entry| e.cost > 0 && (!has_viewport || e.last != self.serial);
+        let mut bytes: usize = self.entries.values().filter(|e| offscreen(e)).map(|e| e.cost).sum();
+        if bytes <= MAX_OFFSCREEN_BYTES {
+            return Vec::new();
+        }
+        let mut candidates = self.entries.iter().filter(|(_, e)| offscreen(e)).collect::<Vec<_>>();
+        candidates.sort_unstable_by_key(|(_, e)| e.last);
+        let mut expired = Vec::new();
+        for (path, e) in candidates {
+            expired.push(path.clone());
+            bytes -= e.cost;
+            if bytes <= MAX_OFFSCREEN_BYTES {
+                break;
+            }
+        }
+        for path in &expired {
+            self.discard(path);
+        }
+        self.evictions = self.evictions.saturating_add(expired.len() as u64);
+        expired
     }
 
     pub fn refresh<'a>(
@@ -95,7 +131,11 @@ impl Policy {
         if let Some(old) = self.entries.remove(path) {
             self.bytes -= old.cost;
         }
-        let mut negatives = self.entries.values().filter(|e| e.retry.is_some()).count();
+        let mut negatives = if cost == 0 {
+            self.entries.values().filter(|e| e.retry.is_some()).count()
+        } else {
+            0
+        };
         while self.bytes.saturating_add(cost) > MAX_BYTES
             || self.entries.len() >= limit
             || (cost == 0 && negatives >= MAX_NEGATIVE)
@@ -112,7 +152,7 @@ impl Policy {
                 .min_by_key(|(_, e)| (negative_limit && e.retry.is_none(), e.last))
                 .map(|(p, e)| (p.clone(), e.retry.is_some()));
             let Some((old, negative)) = victim else { break };
-            if negative {
+            if negative && cost == 0 {
                 negatives -= 1;
             }
             drop_list.push(self.discard(&old));
@@ -137,6 +177,32 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_viewport_stays_pinned_then_releases_on_an_empty_page() {
+        let mut policy = Policy::default();
+        let now = Instant::now();
+        let bytes = 224 * 224 * 4;
+        let paths = (0..125).map(|n| PathBuf::from(format!("{n}.mka"))).collect::<Vec<_>>();
+        for path in &paths {
+            policy.touch(std::slice::from_ref(path), now);
+            policy.insert(path, bytes, None, std::slice::from_ref(path), now, 128);
+        }
+        // The measurement pass can name a different row from prepaint.
+        policy.touch(&paths[0..1], now);
+        let visible = &paths[29..];
+        policy.touch(visible, now);
+        let retained = MAX_OFFSCREEN_BYTES / bytes;
+        let evicted = policy.trim_offscreen(true);
+        assert_eq!(evicted.len(), 29 - retained);
+        assert!(visible.iter().all(|path| policy.entries.contains_key(path)));
+        assert!(policy.entries.contains_key(&paths[28]));
+        assert_eq!(policy.bytes, (retained + 96) * bytes);
+        assert!(policy.trim_offscreen(true).is_empty());
+        assert_eq!(policy.trim_offscreen(false).len(), 96);
+        assert_eq!(policy.bytes, retained * bytes);
+        assert!(!policy.may_need_trim());
+    }
+
     #[test]
     fn empty_refresh_and_replacements_do_not_scan_or_double_charge() {
         let mut p = Policy::default();

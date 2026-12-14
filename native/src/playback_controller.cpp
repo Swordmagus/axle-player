@@ -137,7 +137,7 @@ void PlaybackController::fail(const std::wstring& error, diagnostic::Origin orig
 }
 bool PlaybackController::begin(const std::wstring& path, HWND video, HWND controller,
     const std::wstring& choice, const Snapshot& desired, bool restorePosition,
-    bool restorePaused, std::wstring& error) {
+    bool restorePaused, std::wstring& error, bool vlcScaler) {
     error.clear();
     startupFailure_ = StartupFailure::none;
     if (changing_) { error = L"The playback engine is changing. Try again after it finishes."; return false; }
@@ -165,6 +165,7 @@ bool PlaybackController::begin(const std::wstring& path, HWND video, HWND contro
     restore_.reset();
     pendingSeek_.reset();
     lastPausedIntent_ = restorePaused;
+    openWithVlcScaler_ = vlcScaler;
     path_ = path; choice_ = selected; video_ = video; controller_ = controller;
     state_ = {};
     state_.path = path;
@@ -208,6 +209,11 @@ bool PlaybackController::openSelected(std::wstring& error) {
         }
         else active_ = makeDirectShow(root_ / L"runtimes" / L"mpc-hc-x64");
         active_->setDiagnosticSink({diagnostics_,generation_,diagnostic::History::engineId(active_->id())});
+        if (openWithVlcScaler_ && !active_->prepareRtx(true)) {
+            error = L"The VLC renderer could not prepare Super Resolution.";
+            fail(error,MEDIA_ORIGIN(initialization));
+            return false;
+        }
         // Seed audio controls before opening to avoid inheriting an unrelated player's state.
         if (!active_->submitVolume(state_.volume) || !active_->submitMute(state_.muted) ||
             !active_->submitRate(state_.rate)) {
@@ -330,6 +336,10 @@ Snapshot PlaybackController::pollBackend() {
                 auto controlsAccepted = bool(checked(active_->submitVolume(restore.desired.volume)));
                 controlsAccepted &= bool(checked(active_->submitMute(restore.desired.muted)));
                 controlsAccepted &= bool(checked(active_->submitRate(restore.desired.rate)));
+                if (restore.vlcAudio)
+                    controlsAccepted &= bool(checked(active_->submitAudioTrack(*restore.vlcAudio)));
+                if (restore.vlcSubtitle)
+                    controlsAccepted &= bool(checked(active_->submitSubtitleTrack(*restore.vlcSubtitle)));
                 const bool issued = restore.seek && checked(active_->submitSeek(restore.desired.position));
                 if (issued) {
                     // A deferred intent becomes an acknowledgement only on
@@ -377,6 +387,30 @@ Snapshot PlaybackController::pollBackend() {
         ChangingGuard guard(changing_); fail(L"The playback engine reported an unexpected error.",MEDIA_ORIGIN(backendError));
         return state_;
     }
+}
+bool PlaybackController::switchVlcScaler(bool enable, std::wstring& error) {
+    // VLC 3 reads d3d11-upscale-mode when constructing the output. Reuse
+    // the serialized handoff so no two workers can present at the same time.
+    if (changing_ || retiring_ || restore_ || !active_ || choice_ != L"vlc" ||
+        isolatedVlcWorker_.empty() || path_.empty() || disc::requiresWorker(path_)) return false;
+    auto desired = poll();
+    if (!active_ || retiring_ || !(active_->rtxStatus() & 1u) ||
+        (desired.status != Status::playing && desired.status != Status::paused)) return false;
+    if (const auto target = pendingSeek_.intent(seekContext(GetTickCount64()))) desired.position = *target;
+    const auto source = path_;
+    const auto selected = [](const std::vector<Track>& tracks) -> std::optional<int> {
+        for (const auto& track : tracks) if (track.selected) return track.id;
+        return std::nullopt;
+    };
+    const auto audio = selected(active_->audioTracks());
+    const auto subtitle = selected(active_->subtitleTracks());
+    if (!begin(source, video_, controller_, L"vlc", desired, true,
+               desired.status == Status::paused, error, enable)) return false;
+    if (restore_ && restore_->generation == generation_) {
+        restore_->vlcAudio = audio;
+        restore_->vlcSubtitle = subtitle;
+    }
+    return true;
 }
 bool PlaybackController::switchBackend(const std::wstring& choice, std::wstring& error) {
     error.clear();

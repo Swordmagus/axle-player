@@ -1,7 +1,36 @@
 #pragma once
 #include "directshow_command_queue.h"
+#include "local_read_policy.h"
 namespace media {
 namespace directshow_detail {
+// LAV's packet threshold is soft while another output pin runs dry. Its
+// separate byte limit is per pin, in MiB, and is checked before enqueue so
+// one large packet can overshoot it. Neither option changes decoded samples.
+inline constexpr DWORD localQueueMiB = 32;
+template<class Settings>
+void configureLocalPrefetch(Settings& settings, bool fixedFile) {
+    if (!fixedFile) return;
+    // Runtime configuration only. Both settings are optional. Do not raise
+    // stricter defaults or fail an otherwise usable source on refusal.
+    if (settings.GetMaxQueueSize() > local_read::queuePackets)
+        settings.SetMaxQueueSize(local_read::queuePackets);
+    if (settings.GetMaxQueueMemSize() > localQueueMiB)
+        settings.SetMaxQueueMemSize(localQueueMiB);
+}
+
+// A failed message wait does not prove that the foreign thread has completed
+// TLS detach. Keep the real handle and service sent messages until it signals.
+template<class PumpedWait>
+void joinWorker(HANDLE worker, PumpedWait wait) noexcept {
+    while (!wait()) {
+        const auto result = WaitForSingleObject(worker, 10);
+        if (result == WAIT_OBJECT_0) return;
+        if (result == WAIT_FAILED) Sleep(10);
+        MSG message{};
+        PeekMessageW(&message, nullptr, WM_NULL, WM_NULL, PM_NOREMOVE);
+    }
+}
+
 // Only LAV library identifiers and numeric format information cross the graph thread.
 struct ActiveFormats {
     char decoder[40]{}, codec[32]{};
@@ -42,7 +71,9 @@ std::wstring directShowSubtitleAt(const Backend& backend, double seconds);
 // an explicit clear, including an immediate transition to a silent timeline.
 std::optional<std::wstring> directShowSubtitleUpdate(const Backend&, double seconds, std::uint64_t& serial);
 namespace bitmap_subtitles { struct Picture; }
-std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(const Backend&, double seconds);
+// An unchanged serial returns just the original metadata, without expanding pixels.
+std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(
+    const Backend&, double seconds, std::uint64_t current = 0);
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
 // Fault injection exists only in explicitly instrumented test builds.
 void directShowTestHold(Backend &backend, DWORD milliseconds);

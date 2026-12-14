@@ -154,6 +154,9 @@ public:
     // The graph owner publishes availability, requested and read-back flags.
     // No driver query or settings mutation is performed on the UI thread.
     virtual std::uint32_t rtxStatus() const { return 0; }
+    // Startup intent for renderers that sample their upscaler only at creation.
+    // A successful return does not certify that the renderer enabled the filter.
+    virtual bool prepareRtx(bool enable) { return !enable; }
     virtual CommandAdmission submitRtx(bool) { return {Admission::unsupported}; }
     virtual CommandAdmission submitSeek(double seconds) {
         if (!std::isfinite(seconds)) return {};

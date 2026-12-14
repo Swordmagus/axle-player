@@ -31,7 +31,7 @@ public static class LibraryMenuPlacement {
 }
 '@
 $checks=[ordered]@{theme=$LibraryTheme;shell=$build.shellSha256;worker=$build.workerSha256;bridge=$build.bridgeSha256;
-    pid=$player.Id;hwnd=$handle.ToInt64();input='Owned WM_MOUSEMOVE, keyboard messages and UI Automation';
+    pid=$player.Id;hwnd=$handle.ToInt64();input='Physical owned hover, keyboard messages and UI Automation';
     samplerSha256=(Get-FileHash -LiteralPath $DialogSampler).Hash;states=[ordered]@{};placement=[ordered]@{}}
 $proof.libraryMenuScriptSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash
 function Read-Box([string]$Name,[System.Windows.Automation.ControlType]$Type) {
@@ -45,7 +45,7 @@ function Point-At([string]$Name,[System.Windows.Automation.ControlType]$Type) {
     $x=[int](($r[0]+$r[2])/2);$y=[int](($r[1]+$r[3])/2)
     $cl=[GpuiWindowKeys]::ClientBox($handle)
     if($x -lt $cl[0] -or $x -ge $cl[2] -or $y -lt $cl[1] -or $y -ge $cl[3] -or
-        ![GpuiWindowKeys]::OwnedMouse($handle,$handle,$player.Id,0x200,$false,$x,$y)){throw "Owned pointer could not reach $Name."}
+        ![GpuiWindowKeys]::HoverPhysical($handle,$player.Id,$x,$y)){throw "Owned pointer could not reach $Name."}
 }
 function Snapshot([string]$Name,[Collections.IDictionary]$Targets){
     Start-Sleep -Milliseconds 275
@@ -103,9 +103,9 @@ function Snapshot([string]$Name,[Collections.IDictionary]$Targets){
     $checks.states[$Name]=@{client=@($w,$h);regions=$regions;raw=$raw;tileRight=$tileRight}
     $checks|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $folder 'library-menu-states.json')
 }
-function Close-Menu([string]$Row){
+function Close-Menu([string]$Row,[System.Windows.Automation.ControlType]$Role=$item){
     Send-OwnedKey 0x1b
-    $null=Wait-For {!(Find-Control $Row -Type $item)} "dismissal of $Row"
+    $null=Wait-For {!(Find-Control $Row -Type $Role)} "dismissal of $Row"
 }
 function Check-Placement([string]$Name,[string]$Trigger,[string]$Row,[bool]$Below){
     $ar=Read-Box $Trigger $button
@@ -145,12 +145,13 @@ Snapshot sortRest $sortOnly
 Point-At $sort $button
 Snapshot sortHover $sortOnly
 $null=Invoke-Control $sort $button
-$rows=@{sort=@($sort,$button);ascending=@('A–Z',$item);descending=@('Z–A',$item);idle=@('Newest first',$item)}
-Point-At 'Z–A' $item
+$sortChoice=[System.Windows.Automation.ControlType]::RadioButton
+$rows=@{sort=@($sort,$button);ascending=@('A–Z',$sortChoice);descending=@('Z–A',$sortChoice);idle=@('Newest first',$sortChoice)}
+Point-At 'Z–A' $sortChoice
 Snapshot sortPointer $rows
 Send-OwnedKey 0x24
 Snapshot sortKeyboard $rows
-$null=Invoke-Control 'Z–A' $item
+$null=Invoke-Control 'Z–A' $sortChoice
 $null=Wait-For {Find-Control 'Sort by Z–A' -Enabled} 'selected descending sort'
 $proof.checks.Add('Sort opens, responds to owned pointer and Home, and applies descending order.')
 
@@ -204,8 +205,8 @@ $root=Wait-AccessiblePlayer 'Navigation'
 if(!(Find-Control 'Video library' -Type $button)){$null=Invoke-Control 'Navigation' $button}
 $null=Invoke-Control 'Video library'
 $null=Invoke-Control 'Sort by Z–A' $button
-Snapshot compactSort @{first=@('A–Z',$item);last=@('Oldest first',$item)}
-Close-Menu 'A–Z'
+Snapshot compactSort @{first=@('A–Z',$sortChoice);last=@('Oldest first',$sortChoice)}
+Close-Menu 'A–Z' $sortChoice
 $proof.checks.Add('At 460 by 360 DIPs both ends of Sort stay inside the owned client.')
 $checks|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $folder 'library-menu-states.json')
 $scoreLog=@(& python -B (Join-Path $PSScriptRoot 'tests/Score-LibraryMenus.py') $folder 2>&1)

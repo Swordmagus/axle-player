@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use gpui::Task;
 use routing::{OutputEvidence, ProbeStatus, SourceEvidence};
@@ -50,6 +52,10 @@ impl Request {
 #[derive(Default)]
 struct ProbeCache(VecDeque<(FileStamp, SourceEvidence)>);
 
+fn reusable_header(evidence: &SourceEvidence) -> bool {
+    evidence.status == ProbeStatus::Observed || evidence.qualified_video()
+}
+
 impl ProbeCache {
     fn read(&mut self, runtime: &Path, path: &Path, cancelled: &AtomicBool) -> (SourceEvidence, &'static str) {
         fn unavailable() -> SourceEvidence {
@@ -67,6 +73,9 @@ impl ProbeCache {
             return (unavailable(), "unavailable-file");
         };
         let stamp = FileStamp::from_file(&file);
+        if cancelled.load(Ordering::Acquire) {
+            return (unavailable(), "cancelled");
+        }
         if let Some(index) = self
             .0
             .iter()
@@ -77,9 +86,6 @@ impl ProbeCache {
             self.0.push_back(entry);
             return (answer, "file-cache");
         }
-        if cancelled.load(Ordering::Acquire) {
-            return (unavailable(), "cancelled");
-        }
         let answer = routing::probe_open_local(runtime, path, &mut file);
         if let Some(stamp) = stamp {
             if cancelled.load(Ordering::Acquire)
@@ -88,7 +94,7 @@ impl ProbeCache {
             {
                 return (unavailable(), "source-changed");
             }
-            if answer.status != ProbeStatus::Observed && !answer.qualified_video() {
+            if !reusable_header(&answer) {
                 return (answer, "worker");
             }
             if self.0.len() == CACHE_SIZE {
@@ -135,6 +141,15 @@ impl Reader {
 struct Accepted {
     route: Route,
     evidence: SourceEvidence,
+    cache_revision: u64,
+}
+
+impl Accepted {
+    // The current graph can still describe what it opened after a refresh.
+    // Reopening its path requires fresh evidence once file identities expire.
+    fn for_routing(&self, revision: u64) -> Option<&SourceEvidence> {
+        (self.cache_revision == revision && reusable_header(&self.evidence)).then_some(&self.evidence)
+    }
 }
 
 #[derive(Default)]
@@ -150,6 +165,10 @@ pub(super) struct RouteWork {
 }
 
 impl RouteWork {
+    fn reusable_evidence(&self) -> Option<&SourceEvidence> {
+        self.current.as_ref()?.for_routing(self.cache_revision)
+    }
+
     pub(super) fn invalidate_files(&mut self) {
         self.cache_revision = self.cache_revision.wrapping_add(1);
         self.cache.0.clear();
@@ -201,12 +220,12 @@ impl MediaApp {
 
     pub(super) fn automatic_for_current(&self) -> Option<Route> {
         let source = self.current_source();
-        if let Some(active) = &self.route_work.current {
+        if let Some(evidence) = self.route_work.reusable_evidence() {
             routing::select_for_output(
                 source,
                 None,
                 &self.options.engines,
-                &active.evidence,
+                evidence,
                 self.window_output(),
             )
         } else {
@@ -317,11 +336,7 @@ impl MediaApp {
         let needs_probe = request.needs_probe();
         let active_evidence =
             if needs_probe && matches!(request.change, Change::Preference(Some(_))) {
-                self.route_work
-                    .current
-                    .as_ref()
-                    .filter(|a| a.evidence.status == ProbeStatus::Observed)
-                    .map(|a| a.evidence.clone())
+                self.route_work.reusable_evidence().cloned()
             } else {
                 None
             };
@@ -506,6 +521,15 @@ impl MediaApp {
         if via == "deadline" && let Some(reader) = &self.route_work.reader {
             reader.cancel();
         }
+        // Retire obsolete work before either a success or a blocked decision
+        // can update the current UI, including error reports and route traces.
+        match &request.change {
+            Change::Preference(generation)
+                if *generation != self.current.as_ref().map(|_| self.state.generation) => return,
+            Change::Open(OpenQueue::Select(slot))
+                if self.queue.get(*slot) != Some(&request.path) => return,
+            _ => {}
+        }
         if via == "deadline" && self.options.trace.is_some() {
             let waiting = self.route_work.reader.as_ref().is_some_and(|reader| reader.id != id);
             self.options.record(&format!(
@@ -515,9 +539,9 @@ impl MediaApp {
         let source = request.source();
         if matches!(request.change, Change::Preference(Some(_)))
             && request.pin.is_some()
-            && let Some(active) = &self.route_work.current
+            && let Some(active) = self.route_work.reusable_evidence()
         {
-            evidence = active.evidence.clone();
+            evidence = active.clone();
             via = "active-source";
         }
         let output = self.window_output();
@@ -528,6 +552,7 @@ impl MediaApp {
             &evidence,
             output,
         );
+        let decision_us = request.started.elapsed().as_micros();
         if self.options.trace.is_some() {
             self.options.record(&format!("route evaluation id={id} {}", assessment.trace()));
         }
@@ -536,12 +561,12 @@ impl MediaApp {
                 && let Some(reason) = assessment.block_reason()
             {
                 if self.options.trace.is_some() {
-                    self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine=none reason={} {} {}", elapsed.as_micros(), assessment.block_code().unwrap_or("unavailable"), evidence.trace(), output.trace()));
+                    self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={decision_us} engine=none reason={} {} {}", assessment.block_code().unwrap_or("unavailable"), evidence.trace(), output.trace()));
                 }
                 self.error = Some(self.reports.ui_error(
                     "routing",
                     "MediaApp::finish_route",
-                    "No authorized playback route was available for the source.",
+                    "No automatic playback route was available for this source.",
                     reason.into(),
                 ));
                 self.dismiss_menu();
@@ -553,26 +578,18 @@ impl MediaApp {
         };
         if self.options.trace.is_some() {
             let candidates = route.order().map(|e| e.id()).collect::<Vec<_>>().join(",");
-            self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={} engine={} reason={} {} {} candidates={candidates} audio_endpoint=unverified presentation={}",
-                request.started.elapsed().as_micros(), route.engine.id(), route.reason, evidence.trace(), output.trace(), evidence.presentation(route.engine, output)));
+            self.options.record(&format!("route decision id={id} source={source:?} via={via} decision_us={decision_us} engine={} reason={} {} {} candidates={candidates} audio_endpoint=unverified presentation={}",
+                route.engine.id(), route.reason, evidence.trace(), output.trace(), evidence.presentation(route.engine, output)));
         }
         let preference = matches!(request.change, Change::Preference(_));
         let stream = matches!(request.change, Change::Open(OpenQueue::Stream));
         match request.change {
             Change::Open(queue) => {
-                if let OpenQueue::Select(slot) = &queue
-                    && self.queue.get(*slot) != Some(&request.path)
-                {
-                    return;
-                }
                 if !self.accept_source(request.path, request.disc, route, queue, cx) {
                     return;
                 }
             }
             Change::Preference(generation) => {
-                if generation != self.current.as_ref().map(|_| self.state.generation) {
-                    return;
-                }
                 if generation.is_some()
                     && self.engine != route.engine
                     && !self
@@ -597,7 +614,7 @@ impl MediaApp {
                 self.scrub = None;
                 self.error = None;
                 self.rendered_subtitle = "".into();
-                self.bitmap_subtitle = None;
+                self.bitmap_subtitle.set(None, cx);
                 self.subtitle_delay = None;
                 self.audio_delay = None;
                 self.loop_markers = LoopMarkers::default();
@@ -617,8 +634,48 @@ impl MediaApp {
         if preference || (!stream && source.open_pin(self.pinned_engine) == self.pinned_engine) {
             self.pinned_engine = request.pin;
         }
-        self.route_work.current = Some(Accepted { route, evidence });
+        self.route_work.current = Some(Accepted {
+            route,
+            evidence,
+            cache_revision: self.route_work.cache_revision,
+        });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    #[test]
+    fn switching_to_auto_reuses_only_qualified_headers_before_refresh() {
+        let mut accepted = Accepted {
+            route: routing::select(SourceKind::Local, None, &Engine::ALL).unwrap(),
+            cache_revision: 7,
+            evidence: SourceEvidence {
+                status: ProbeStatus::Limited,
+                bytes: 65_536,
+                reads: 1,
+                selected_video: Some(0),
+                videos: 1,
+                codec: "HEVC".into(),
+                width: 1920,
+                height: 1080,
+                depth: 10,
+                hlg: true,
+                primaries: "BT.2020".into(),
+                ..Default::default()
+            },
+        };
+        assert!(accepted.for_routing(7).unwrap().hlg);
+        assert!(accepted.for_routing(8).is_none());
+        accepted.evidence.height = 0;
+        assert!(accepted.for_routing(7).is_none());
+        accepted.evidence.status = ProbeStatus::Observed;
+        assert!(accepted.for_routing(7).is_some());
+        assert!(accepted.for_routing(8).is_none());
+        accepted.evidence = SourceEvidence::timed_out(100_000);
+        assert!(accepted.for_routing(7).is_none());
     }
 }
 

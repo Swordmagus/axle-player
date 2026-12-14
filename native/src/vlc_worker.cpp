@@ -30,9 +30,9 @@ namespace wire = media::vlc_worker;
 constexpr UINT drainMessage = WM_APP + 0x3a1;
 constexpr UINT_PTR heartbeatTimer = 1;
 constexpr std::size_t queueLimit = 64;
-// A heartbeat can publish two startup offers, status, an equalizer offer,
-// and two track lists. Reserve enough space for a whole dispatch before it starts.
-constexpr std::size_t replyAdmitLimit = queueLimit - 6;
+// Two startup offers, playback and renderer status, an equalizer offer and
+// two track lists can share a heartbeat. Reserve space for the entire dispatch.
+constexpr std::size_t replyAdmitLimit = queueLimit - 7;
 constexpr DWORD replySendMs = 350;
 constexpr unsigned maxReplyTimeouts = 5;
 #endif
@@ -293,6 +293,9 @@ class Worker {
     bool posted_{}, busy_{}, heartbeat_{}, closing_{}, helloSent_{};
     std::optional<media::Snapshot> rejectedOpen_;
     bool equalizerOffered_{}, equalizerSupported_{};
+    bool rendererRequested_{};
+    std::uint32_t lastRendererStatus_{};
+    std::atomic<bool> repeatRendererStatus_{false};
 
     bool liveParent() const noexcept {
         return parent_ && WaitForSingleObject(parent_, 0) == WAIT_TIMEOUT &&
@@ -305,9 +308,9 @@ class Worker {
             if (replyShutdownAt_ || replyDeliveryFailed_.load()) return false;
             // Only unsolicited observations can replace an older undelivered
             // sample. Command responses, ACKs and capability offers stay ordered.
-            if (!request && (op==wire::Op::status || op==wire::Op::tracks)) {
+            if (!request && (op==wire::Op::status || op==wire::Op::tracks || op==wire::Op::rendererStatus)) {
                 const auto old=std::find_if(replies_.begin(),replies_.end(),[&](const auto& p) {
-                    return !p.request && p.op==op && (op==wire::Op::status ||
+                    return !p.request && p.op==op && (op!=wire::Op::tracks ||
                         (!p.payload.empty() && !payload.empty() && p.payload.front()==payload.front()));
                 });
                 if (old!=replies_.end()) replies_.erase(old);
@@ -363,6 +366,12 @@ class Worker {
                     // Once teardown begins, one unresponsive receiver must
                     // not hold the process for a full budget per queued reply.
                     if (replyShutdownAt_) break;
+                    if (packet.op==wire::Op::rendererStatus) {
+                        // Retry the latest observation on the next heartbeat, not
+                        // a potentially stale sample ahead of pending commands.
+                        repeatRendererStatus_.store(true);
+                        break;
+                    }
                     if (!packet.request && (packet.op==wire::Op::status || packet.op==wire::Op::tracks)) break;
                     if (++timeouts==maxReplyTimeouts) {
                         // A caller losing a reliable reply cannot safely retry
@@ -436,10 +445,32 @@ class Worker {
         }
         return wire::ackBooleanFalse;
     }
+    template<class Client>
+    static bool prepareRenderer(Client& client, bool requested) {
+        if (!requested) return true;
+        if constexpr (requires { client.prepareRtx(true); }) return client.prepareRtx(true);
+        return false;
+    }
+    template<class Client>
+    void publishRenderer(Client const& client, media::Status status) {
+        if constexpr (requires { client.rtxStatus(); }) {
+            std::uint32_t flags = 0;
+            if (status == media::Status::playing || status == media::Status::paused) {
+                try { flags = client.rtxStatus(); } catch (...) { flags = 0; }
+            }
+            if (!wire::validRendererStatus(flags, rendererRequested_)) flags = 0;
+            if (!repeatRendererStatus_.exchange(false) && flags == lastRendererStatus_) return;
+            if (send(wire::Op::rendererStatus, 0, wire::rendererStatusPayload(flags, rendererRequested_)))
+                lastRendererStatus_ = flags;
+            else
+                repeatRendererStatus_.store(true);
+        }
+    }
     void publish(std::uint64_t request = 0, bool includeTracks = true) {
         if (!backend_ || !liveParent()) return;
         auto observed = rejectedOpen_.value_or(backend_->poll());
         send(wire::Op::status, request, wire::statusPayload(observed));
+        publishRenderer(*backend_, observed.status);
         // An accepted open starts a background thread. Advertise the extension
         // only after the native player has actually produced a playback state.
         if (!equalizerOffered_ && (observed.status==media::Status::playing || observed.status==media::Status::paused))
@@ -455,19 +486,15 @@ class Worker {
         switch (packet.op) {
         case wire::Op::open: {
             const auto raw = in.u64(); const auto pid = in.u32(); auto source = in.string();
+            const auto options = wire::readOpenOptions(in);
             Handle incomingSurface, incomingReady, incomingExtent;
-            if (in.remaining()) {
-                if (in.u32()!=1) throw std::runtime_error("Unknown video surface protocol.");
-                const auto surface=in.u64(), ready=in.u64(), extent=in.u64();
-                in.done();
-                if (!surface || !ready || !extent || surface==ready || surface==extent || ready==extent ||
-                    surface>UINTPTR_MAX || ready>UINTPTR_MAX || extent>UINTPTR_MAX || surface_)
-                    throw std::runtime_error("Invalid video surface handles.");
+            if (options.surface) {
+                if (surface_) throw std::runtime_error("The worker already owns a video surface.");
                 // The single verified parent transferred these distinct handles
                 // before Open. Hold them locally until the open parameters pass.
-                incomingSurface.reset(reinterpret_cast<HANDLE>(UINT_PTR(surface)));
-                incomingReady.reset(reinterpret_cast<HANDLE>(UINT_PTR(ready)));
-                incomingExtent.reset(reinterpret_cast<HANDLE>(UINT_PTR(extent)));
+                incomingSurface.reset(reinterpret_cast<HANDLE>(UINT_PTR(options.surface)));
+                incomingReady.reset(reinterpret_cast<HANDLE>(UINT_PTR(options.ready)));
+                incomingExtent.reset(reinterpret_cast<HANDLE>(UINT_PTR(options.extent)));
             }
             if (!raw || raw > std::numeric_limits<UINT_PTR>::max() ||
                 pid != options_.parentPid || !liveParent() || source.empty() || !noEmbeddedNull(source))
@@ -487,8 +514,11 @@ class Worker {
                 surfaceExtent_=std::move(incomingExtent);
             }
             std::wstring message;
-            const bool opened = (!source.starts_with(L"bluray:///") || bdj_.prepare(message)) &&
+            const bool prepared = prepareRenderer(*backend_, options.requestRtx);
+            if (!prepared) message = L"This VLC renderer cannot prepare Super Resolution.";
+            const bool opened = prepared && (!source.starts_with(L"bluray:///") || bdj_.prepare(message)) &&
                                 backend_->open(source, video, window_, message);
+            rendererRequested_ = opened && options.requestRtx;
             result = opened ? wire::ackBooleanTrue : wire::ackBooleanFalse;
             rejectedOpen_.reset();
             if (!opened) {

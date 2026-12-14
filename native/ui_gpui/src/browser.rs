@@ -103,6 +103,7 @@ pub struct VideoFolder {
     pub path: PathBuf,
     parent: Option<usize>,
     pub title: String,
+    direct_count: usize,
     pub count: usize,
 }
 
@@ -124,7 +125,8 @@ pub struct Browser {
     caches_parked: bool,
     gallery_cache: RefCell<projection::GalleryCache>,
     queue_cache: projection::QueueCache,
-    pub(crate) gallery_trace: Option<(u64, usize, usize)>,
+    published_viewport: Option<(u64, usize, usize)>,
+    deferred_probe: bool,
     pub(crate) render_sequence: u64,
     pub selected: HashSet<PathBuf>,
     pub sort: Sort,
@@ -151,7 +153,8 @@ impl Default for Browser {
             caches_parked: false,
             gallery_cache: RefCell::default(),
             queue_cache: projection::QueueCache::default(),
-            gallery_trace: None,
+            published_viewport: None,
+            deferred_probe: false,
             render_sequence: 0,
             selected: HashSet::new(),
             sort: Sort::Ascending,
@@ -284,7 +287,19 @@ impl Browser {
         self.durations.viewport(Vec::new());
         self.duration_retry = None;
         self.pending_viewport = None;
-        self.gallery_trace = None;
+        self.published_viewport = None;
+        self.deferred_probe = false;
+    }
+
+    fn schedule_viewport(&mut self, revision: u64, range: Range<usize>) -> bool {
+        // A changed measurement may already be pending. Even when the final
+        // request matches the last publication it must replace that measurement.
+        if self.pending_viewport.is_none()
+            && self.published_viewport == Some((revision, range.start, range.end))
+        {
+            return false;
+        }
+        self.pending_viewport.replace((revision, range)).is_none()
     }
 }
 
@@ -298,7 +313,7 @@ impl MediaApp {
         // GPUI first measures an arbitrary row, then requests the visible
         // range. Keep only the last range from each render pass.
         if self.closing || self.now_playing ||
-            self.browser.pending_viewport.replace((revision, range)).is_some()
+            !self.browser.schedule_viewport(revision, range)
         {
             return;
         }
@@ -314,8 +329,15 @@ impl MediaApp {
                 let cards = browser.visible_cards(view.page, &view.library_query);
                 if revision != cards.revision || range.end > cards.len() { return; }
                 let key = (revision, range.start, range.end);
-                if view.options.trace.is_some() && browser.gallery_trace != Some(key) {
-                    browser.gallery_trace = Some(key);
+                let deferred = std::mem::take(&mut browser.deferred_probe);
+                if browser.published_viewport.replace(key) == Some(key) {
+                    // A timer or native completion can arrive during prepaint.
+                    if deferred {
+                        view.probe_durations(cx);
+                    }
+                    return;
+                }
+                if view.options.trace.is_some() {
                     browser.render_sequence = browser.render_sequence.wrapping_add(1);
                     let root = if !browser.folders || view.page != Page::Videos {
                         "off".to_owned()
@@ -352,6 +374,7 @@ impl MediaApp {
             return;
         }
         if self.browser.pending_viewport.is_some() {
+            self.browser.deferred_probe = true;
             return;
         }
         while let Some((path, modified, cancelled)) = self.browser.durations.next(Instant::now()) {
@@ -398,6 +421,22 @@ impl MediaApp {
             || self.browser.visible_cards(self.page, &self.library_query).len() == 0
         {
             self.browser.clear_viewport();
+        }
+        if !self.now_playing && self.thumbnail_policy.may_need_trim() {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.closing || view.now_playing {
+                        return;
+                    }
+                    let visible = !view.thumbnail_requests.visible.is_empty();
+                    for path in view.thumbnail_policy.trim_offscreen(visible) {
+                        if let Some(Some(image)) = view.thumbnails.remove(&path) {
+                            cx.drop_image(image, None);
+                        }
+                    }
+                });
+            });
         }
         if self.browser.caches_parked == self.now_playing {
             return;

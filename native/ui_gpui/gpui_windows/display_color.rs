@@ -31,6 +31,8 @@ impl crate::platform::WindowsPlatform {
         if hwnd == 0 {
             return None;
         }
+        // SAFETY: the nonzero HWND is an opaque token checked by USER32.
+        // No window memory is dereferenced and no handle ownership transfers.
         let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
         let outputs = WINDOW_OUTPUTS
             .read()
@@ -81,6 +83,8 @@ pub(crate) struct OutputColor {
     high_contrast: i32,
 }
 
+// SAFETY: OutputColor is the seven consecutive signed 32-bit fields of
+// display_color.cpp. The query initializes all fields and retains no pointer.
 unsafe extern "C" {
     fn gpui_query_output_color(monitor: HMONITOR, output: *mut OutputColor);
 }
@@ -90,13 +94,11 @@ impl OutputColor {
         (self.hdr_active == 1
             && self.bits >= 10
             && self.dxgi_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0
-            && self.sdr_white >= 1000)
-            .then_some(if self.high_contrast != 0 {
-                self.sdr_white as f32 / 1000.0
-            } else {
-                // Original AV1 at 18 s: Y'CbCr10 limited [588,512,512] = 239.81 cd/mÂ².
-                240.0 / 80.0
-            })
+            && (1000..=125_000).contains(&self.sdr_white))
+            // In linear scRGB, 1.0 = 80 nits. Windows expresses SDR white
+            // in thousandths of this unit for the active monitor. The recorded
+            // 240-nit desktop is 3000, not a universal display calibration.
+            .then_some(self.sdr_white as f32 / 1000.0)
     }
 
     pub(crate) fn report(
@@ -157,6 +159,8 @@ impl ColorMonitor {
     }
 
     pub(crate) fn poll(&mut self, hwnd: HWND) -> Option<OutputColor> {
+        // SAFETY: the renderer supplies the live window token on its UI thread.
+        // The returned monitor is borrowed for this synchronous output query.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let id = monitor.0 as usize;
         let moved = self.monitor != id;
@@ -169,6 +173,8 @@ impl ColorMonitor {
             return None;
         }
         let mut profile = OutputColor::default();
+        // SAFETY: a null monitor is accepted. The sole mutable reference is
+        // valid throughout this call and the native function takes no ownership.
         unsafe { gpui_query_output_color(monitor, &mut profile) };
         let changed = moved || self.profile != Some(profile) || self.last_check.is_none();
         self.monitor = id;

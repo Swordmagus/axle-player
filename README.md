@@ -1,39 +1,50 @@
 # Axle Player
 
-Axle Player is a Windows desktop media player with a Rust and GPUI interface and a native C++ playback controller. This repository starts with the existing development history through `d859edab5b02e6eca857760db70e1471ec06ed41`.
+Axle Player is a Windows x64 desktop media player with a Rust GPUI interface and a native C++ playback controller.
 
-See the [repair review](docs/repairs/2026-12-13.md) for the preview hashes, measured results and all 63 release findings. The [verification guide](docs/repairs/README.md) covers the test suites and optional release metadata check.
+**Status:** active development. This source snapshot matches the AF66 Windows preview from 13 December 2026 (source ID `3043D0092A74`). It is a development build, not a stable release. The current verification and known limits are in [the AF66 review](docs/repairs/AF66.md).
 
-See [Disc and routing preview](docs/repairs/Disc-and-routing.md) for the four opening tabs, Windows routing rules, renderer limits and private BD-J dependencies.
+## Current state
 
-## Source layout
+- The AF66 preview passed 13 visible return checks on each of VLC and native MPC after roughly one hour in the background.
+- The reported run also passed release checks, Clippy, 50 playback-client tests, 83 UI-shell tests, and selected native, ABI, and live-session checks.
+- The latest ledger has 7 verified items, 9 partial items, and one unresolved issue. See the review for scope and evidence.
+- The video workload still exceeds the project's 100 MB working-set target. The reported P95 was 347.5 MB on VLC and 236.4 MB on native MPC.
+
+These are results from one Windows machine and the listed scenarios. They do not establish full feature parity, vendor certification, or support for other operating systems.
+
+## Architecture
 
 | Directory | Responsibility |
-|---|---|
-| [native/ui_gpui](native/ui_gpui) | Windows interface, Rust-to-C++ bridge, build and desktop tests |
-| [native/playback_client](native/playback_client) | Rust playback state, routing, queue and bridge tests |
-| [native/src](native/src) | C++ controller, media metadata and playback backends |
+| --- | --- |
+| [native/ui_gpui](native/ui_gpui) | Windows interface, Rust-to-C++ bridge, build scripts, and desktop checks |
+| [native/playback_client](native/playback_client) | Playback state, routing, queue, and bridge tests |
+| [native/src](native/src) | C++ controller, media metadata, and playback backends |
 | [native/tests](native/tests) | Native regression tests and probes |
-| [patches](patches) | Project modifications for external playback components |
+| [patches](patches) | Project changes for external playback components |
 
-## Run the standalone tests
+VLC and native MPC are the integrated backends. An optional MPC-HC compatibility route remains available for functions supplied by the original player. Backend availability and format support depend on the selected package and local runtime.
 
-Run this from the repository root with Python 3 on your path.
+## Build
+
+The full build targets Windows x64 and requires PowerShell 7, Git, Rust with the `x86_64-pc-windows-gnullvm` target, LLVM-MinGW, and the matching prepared playback dependencies and runtime receipt. See [GPUI build instructions](native/ui_gpui/README.md) and [playback-client build instructions](native/playback_client/README.md).
+
+Prepared runtime binaries, decoded reference assets, personal media, and local profiles are intentionally not part of this source snapshot. A full build needs authorized copies of its external inputs. The standalone Python check can run without those inputs:
 
 ```powershell
 python -B -m unittest discover -s native/ui_gpui/tests -p test_bug_report.py -v
 ```
 
-The receipt-bound client tests use PowerShell 7, Rust, LLVM-MinGW and a trusted local release with its matching build receipt. See the [client test instructions](native/playback_client/README.md) and [desktop test instructions](native/ui_gpui/README.md).
+## Contributing
 
-## Build on Windows
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a change. Keep reports reproducible, identify the exact build for playback claims, and use generated media. Do not commit credentials, personal media, runtime bundles, profiles, recordings, or machine-specific logs.
 
-Use Windows x64, PowerShell 7, Git, Rust with the `x86_64-pc-windows-gnullvm` target, and LLVM-MinGW. The [GPUI build script](native/ui_gpui/Build.ps1) stages the pinned GPUI revision in a dedicated output directory. `NativeSource` identifies this repository's `native` directory. `SharedProject` points to the prepared local dependency tree. `RuntimeReceipt` identifies the compatible local playback runtime, worker and renderer. The current full-shell builder also uses approved local reference assets from that runtime. Obtain the required inputs as a set and keep them separate from the tracked source. The standalone tests above run without the runtime.
+Public repositories allow anyone to read, fork, and propose changes. Direct write access should remain limited to the owner and collaborators the owner invites. Protect `main` with pull-request rules and prevent force-pushes and deletion; see [CODEOWNERS](.github/CODEOWNERS) for the review owner.
 
-## Contribute
+## Security and privacy
 
-Start from `main`, create a focused branch, and open a draft pull request when a change is ready for review. Include the problem, changed behavior, tests run and verified binary hashes for claims about playback or resource usage. Use a disposable profile and generated media for tests. Keep personal libraries, recordings, credentials, local runtime files and diagnostic logs outside Git.
+Do not put credentials or personal data in issues or pull requests. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-The first priorities are reliable profile saves, explicit playback command results, repeatable CPU and RAM measurements, and verification of the packaged dependencies. Track the work in the [Axle Player project board](https://github.com/users/Swordmagus/projects/2/views/1).
+## License
 
-The repository includes the existing [GPLv3 license](LICENSE). External dependencies have their own licenses and notices.
+The project is licensed under GPL-3.0-or-later; see [LICENSE](LICENSE). External dependencies and playback components retain their own licenses and notices. Review those terms before building or distributing a package.

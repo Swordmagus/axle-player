@@ -164,14 +164,15 @@ impl Route {
         match self.reason {
             "explicit" => "selected in Settings",
             "source-hdr10" => "the source declares an HDR10 base",
+            "source-hdr10-plus" => "the source signals HDR10+ dynamic metadata",
             "source-hdr-on-sdr" => "HDR source on a Windows SDR output",
             "source-pq" => "the source declares PQ transfer",
             "source-hlg" => "the source declares HLG transfer",
             "source-dolby-vision" => "the source declares Dolby Vision",
             "source-dolby-vision-sdr-base" => "Dolby Vision with an SDR-compatible base",
             "source-dolby-vision-no-declared-fallback" => "Dolby Vision without a confirmed compatible base",
-            "source-truehd" => "LAV reports decoding details for the single TrueHD stream",
-            "source-eac3" => "LAV reports decoding details for the single Dolby Digital Plus stream",
+            "source-truehd" => "the source signals a single Dolby TrueHD stream",
+            "source-eac3" => "the source signals a single Dolby Digital Plus stream",
             "media-address" => "network address",
             "network-share" => "network share",
             "authored-dvd" => "local DVD folder",
@@ -267,7 +268,7 @@ impl Assessment {
     }
 
     pub fn trace(self) -> String {
-        let mut text = String::from("policy=axle-windows/2 qualify=");
+        let mut text = String::from("policy=axle-windows/3 qualify=");
         for (i, (engine, gate)) in self.candidates.into_iter().enumerate() {
             if i != 0 {
                 text.push(',');
@@ -329,6 +330,7 @@ pub fn assess(
             }
             Some(_) if output.sdr_709() => (Vlc, "source-hdr-on-sdr"),
             Some(VideoSignal::DolbyVision(_)) => (MpcNative, "source-dolby-vision"),
+            Some(VideoSignal::Hdr10Plus) => (MpcNative, "source-hdr10-plus"),
             Some(VideoSignal::Hdr10) => (MpcNative, "source-hdr10"),
             Some(VideoSignal::Hlg) => (MpcNative, "source-hlg"),
             Some(VideoSignal::Pq) => (MpcNative, "source-pq"),
@@ -494,6 +496,134 @@ mod tests {
         assert!(disc.trace().contains("vlc:eligible,directshow:eligible,mpc:unsupported-source"));
         assert!(disc.trace().contains("attempt_limit=2"));
         assert!(disc.route.unwrap().explanation(Vlc).contains("could not start"));
+    }
+
+    #[test]
+    fn dynamic_metadata_needs_a_matching_profile_transfer_and_pixel_format() {
+        let hdr = OutputEvidence::from_windows(Some((12, 10, 1, 1)));
+        let sdr = OutputEvidence::from_windows(Some((0, 8, 1, 0)));
+        let video = SourceEvidence {
+            status: ProbeStatus::Limited,
+            bytes: 1_048_576,
+            reads: 16,
+            selected_video: Some(0),
+            videos: 1,
+            codec: "HEVC".into(),
+            width: 3840,
+            height: 2160,
+            depth: 10,
+            primaries: "BT.2020".into(),
+            pq: true,
+            hdr_format: "SMPTE ST 2094 App 4 / SMPTE ST 2086".into(),
+            hdr_compatibility: "HDR10+ Profile B / HDR10".into(),
+            ..Default::default()
+        };
+        let choose = |e: &SourceEvidence, output| {
+            select_for_output(SourceKind::Local, None, &Engine::ALL, e, output).unwrap()
+        };
+        for (depth, label) in [(10, "HDR10+ Profile A"), (12, "HDR10+ Profile B / HDR10")] {
+            let source = SourceEvidence { depth, hdr_compatibility: label.into(), ..video.clone() };
+            let route = choose(&source, hdr);
+            assert_eq!(route.order().collect::<Vec<_>>(), [MpcNative, Vlc]);
+            assert_eq!(route.reason, "source-hdr10-plus");
+            assert!(route.explanation(route.engine).contains("HDR10+"));
+            assert_eq!(choose(&source, sdr).engine, Vlc);
+            let single = select_for_output(SourceKind::Local, None, &[Vlc, Mpc], &source, hdr).unwrap();
+            assert_eq!((single.engine, single.alternative), (Vlc, None));
+            assert_eq!(single.reason, "available-package-engine");
+            assert!(source.trace().contains("hdr10_plus=signalled"));
+            for engine in Engine::ALL {
+                let note = source.presentation(engine, hdr);
+                assert!(note.contains("HDR10+") && note.contains("dynamic metadata delivery is unverified"));
+                assert_eq!(note.contains("more than 10 bits"), depth == 12);
+            }
+        }
+        for (depth, primaries, label) in [
+            (8, "BT.2020", "HDR10+ Profile A"),
+            (10, "BT.709", "HDR10+ Profile B"),
+            (10, "BT.2020", "HDR10+ Profile B2"),
+            (10, "BT.2020", "HDR10+ Profile B / HLG"),
+            (10, "BT.2020", "HDR10"),
+            (10, "BT.2020", ""),
+        ] {
+            let other = SourceEvidence {
+                depth,
+                primaries: primaries.into(),
+                hdr_compatibility: label.into(),
+                status: ProbeStatus::Observed,
+                ..video.clone()
+            };
+            assert_ne!(choose(&other, hdr).reason, "source-hdr10-plus");
+            assert!(!other.presentation(MpcNative, hdr).contains("HDR10+"));
+        }
+        let hlg = SourceEvidence { pq: false, hlg: true, hdr_compatibility: "HLG+".into(), ..video };
+        assert_eq!(choose(&hlg, hdr).reason, "source-hlg");
+        assert!(!hlg.presentation(MpcNative, hdr).contains("HDR10+"));
+        assert!(hlg.presentation(MpcNative, hdr).contains("HLG-to-PQ"));
+        assert!(hlg.presentation(Vlc, sdr).contains("10-bit source"));
+    }
+
+    #[test]
+    fn uncertain_dolby_headers_cannot_authorize_automatic_worker_fallback() {
+        let hdr = OutputEvidence::from_windows(Some((12, 10, 1, 1)));
+        let dv = SourceEvidence {
+            status: ProbeStatus::Observed,
+            bytes: 65_536,
+            reads: 1,
+            selected_video: Some(0),
+            videos: 1,
+            codec: "HEVC".into(),
+            depth: 10,
+            pq: true,
+            dolby_vision: true,
+            hdr_profile: "dvhe.08".into(),
+            hdr_compatibility: "HDR10".into(),
+            ..Default::default()
+        };
+        for other in [
+            SourceEvidence { hlg: true, ..dv.clone() },
+            SourceEvidence { hdr_profile: "dvhe.05 / ".into(), ..dv.clone() },
+            SourceEvidence { codec: String::new(), ..dv.clone() },
+            SourceEvidence { status: ProbeStatus::Limited, ..dv.clone() },
+        ] {
+            let decision = assess(SourceKind::Local, None, &Engine::ALL, &other, hdr);
+            assert_eq!(decision.route.unwrap().order().collect::<Vec<_>>(), [MpcNative]);
+            assert!(other.presentation(MpcNative, hdr).contains("No compatible"));
+            assert_eq!(
+                assess(SourceKind::Local, None, &[Vlc], &other, hdr).block_code(),
+                Some("no-compatible-base")
+            );
+            assert!(select_with(SourceKind::Local, Some(Vlc), &[Vlc], &other).is_some());
+        }
+        let dual = SourceEvidence {
+            hdr_compatibility: "HDR10 / HDR10+ Profile B".into(),
+            primaries: "BT.2020".into(),
+            ..dv
+        };
+        assert_eq!(
+            select_with(SourceKind::Local, None, &Engine::ALL, &dual).unwrap().reason,
+            "source-dolby-vision"
+        );
+        assert!(dual.presentation(MpcNative, hdr).contains("HDR10+"));
+    }
+
+    #[test]
+    fn encryption_is_independent_of_video_qualification_on_a_bounded_read() {
+        let audio = SourceEvidence {
+            status: ProbeStatus::Limited,
+            bytes: 4096,
+            reads: 1,
+            audios: 1,
+            encrypted: true,
+            ..Default::default()
+        };
+        assert!(!audio.qualified_video());
+        assert!(audio.trace().contains("encryption=signalled"));
+        assert!(select_with(SourceKind::Local, None, &Engine::ALL, &audio).is_none());
+        for (reads, bytes) in [(0, 0), (17, 4096), (1, 1_048_577)] {
+            let invalid = SourceEvidence { reads, bytes, ..audio.clone() };
+            assert!(invalid.automatic_block_reason().is_none());
+        }
     }
 
     #[test]
@@ -716,6 +846,7 @@ mod tests {
             None,
             Some((-1, -1, -1, -1)),
             Some((12, 8, 1, 1)),
+            Some((12, 127, 1, 1)),
             Some((0, 10, 1, 1)),
             Some((12, 10, 1, 0)),
             Some((12, 10, 0, 1)),
@@ -742,6 +873,10 @@ mod tests {
             for bits in [8, 10, 12] {
                 video.depth = bits;
                 assert_eq!(select(&video, output).reason, "ordinary-local");
+                assert_eq!(
+                    video.presentation(Vlc, output).contains("source is 8-bit"),
+                    bits == 8 && output == hdr
+                );
                 assert_eq!(video.presentation(Vlc, output).contains("more than 10 bits"), bits > 10);
             }
         }

@@ -12,9 +12,9 @@ use std::{
 
 use gpui::{Context, SharedString, Window, prelude::*};
 
-use crate::{Action, Capability, Command, MediaApp, Menu, Options, media_extension};
+use crate::{Action, Capability, Command, MediaApp, Menu, Options};
 
-type Row = (SharedString, &'static str, Command, bool);
+use crate::controls::MenuEntry;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Tool {
@@ -194,30 +194,27 @@ fn private_runtime(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<Row> {
-    let row = |label: &'static str, key, command, enabled| (label.into(), key, command, enabled);
-    let ready = view.state.ready() && view.menu_session == view.state.generation;
-    let has_media = view.current.is_some();
-    let supports = |capability| view.state.supports(capability);
+pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
+    let row = |label: &'static str, key, command, enabled| MenuEntry::new(menu, label, key, command, enabled);
     match menu {
         Menu::Languages => {
-            let has = |audio| ready && view.menu_tracks.iter().any(|(kind, _)| *kind == audio);
+            let has = |audio| view.menu_tracks.iter().any(|(kind, _)| *kind == audio);
             let mut rows = vec![
                 row(
                     "Audio track",
-                    "›",
+                    "",
                     Command::Submenu(Menu::AudioTracks),
                     has(true),
                 ),
                 row(
                     "Subtitles",
-                    "›",
+                    "",
                     Command::Submenu(Menu::SubtitleTracks),
                     has(false),
                 ),
             ];
-            if supports(Capability::ExternalSubtitles) {
-                rows.push(row("Open subtitle file…", "", Command::SubtitleFile, ready));
+            if view.state.supports(Capability::ExternalSubtitles) {
+                rows.push(row("Open subtitle file…", "", Command::SubtitleFile, true));
             }
             rows
         }
@@ -238,62 +235,26 @@ pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<Row> {
                     } else {
                         track.label.clone().into()
                     };
-                    (
-                        label,
-                        if track.selected { "✓" } else { "" },
-                        Command::SelectTrack(view.menu_session, action, track.id),
-                        ready,
-                    )
+                    MenuEntry::new(menu, label, "", Command::SelectTrack(view.menu_session, action, track.id), true)
+                        .checked(track.selected)
                 })
                 .collect()
         }
         Menu::Overflow => {
-            let video = view.state.extent != 0
-                || view.current.as_deref().and_then(media_extension) == Some(true);
             let mut rows = vec![
-                row("Properties", "", Command::Properties, has_media),
-                row(
-                    "Equalizer",
-                    "",
-                    Command::Equalizer,
-                    ready && supports(Capability::Equalizer),
-                ),
-                row(
-                    "Speed",
-                    "›",
-                    Command::Submenu(Menu::Speed),
-                    has_media && ready,
-                ),
+                row("Properties", "", Command::Properties, true),
+                row("Equalizer", "", Command::Equalizer, true),
+                row("Speed", "", Command::Submenu(Menu::Speed), true),
                 row("Cast to device", "", Command::CastUnavailable, false),
-                row(
-                    "Video settings",
-                    "",
-                    Command::Native(Action::RendererSettings, 0.0),
-                    video && ready && supports(Capability::RendererSettings),
-                ),
-                row(
-                    "Advanced controls",
-                    "›",
-                    Command::Submenu(Menu::TransportAdvanced),
-                    true,
-                ),
+                row("Video settings", "", Command::Native(Action::RendererSettings, 0.0), true),
+                row("Advanced controls", "", Command::Submenu(Menu::TransportAdvanced), true),
             ];
             if full && view.now_playing {
-                rows.push(row(
-                    "Menus",
-                    "›",
-                    Command::Submenu(Menu::TitleOverflow),
-                    true,
-                ));
+                rows.push(row("Menus", "", Command::Submenu(Menu::TitleOverflow), true));
             }
             rows
         }
-        Menu::TransportAdvanced => vec![row(
-            "Original player tools (separate window)",
-            "›",
-            Command::Submenu(Menu::OriginalTools),
-            true,
-        )],
+        Menu::TransportAdvanced => vec![row("Original player tools (separate window)", "", Command::Submenu(Menu::OriginalTools), true)],
         Menu::OriginalTools => vec![
             row(
                 "VLC tools",
@@ -694,6 +655,11 @@ impl Windows {
     pub(super) fn is_empty(&self) -> bool {
         // An in-client fallback still belongs to this activation session.
         self.panes.is_empty() && self.failed.is_none()
+    }
+    pub(super) fn command_source(&self, window: &Window) -> Option<(WindowHandle<MediaApp>, Menu, u64)> {
+        let handle = window.window_handle().downcast::<Pane>()?;
+        let pane = self.panes.iter().find(|pane| pane.handle == handle)?;
+        Some((self.owner?, pane.spec.group, pane.spec.generation))
     }
     pub(super) fn owner_for(&self, window: &Window) -> Option<WindowHandle<MediaApp>> {
         (window.window_handle().downcast::<Pane>().is_some())

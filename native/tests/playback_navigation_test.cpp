@@ -22,15 +22,28 @@ void exerciseMenuReadback() {
     namespace mpc = media::mpc_tracks;
     mpc::Reply packet{};
     packet.serial = 121;
-    check(mpc::validReply(mpc::unavailableReply, packet, 121, mpc::bytesFor(0)) &&
-          mpc::validReply(mpc::reply, packet, 121, mpc::bytesFor(0)),
+    mpc::ReplyHeader header{};
+    check(mpc::readReplyHeader(mpc::unavailableReply, &packet, mpc::bytesFor(0), 121, header) &&
+          header.serial == 121 && header.count == 0 &&
+          mpc::readReplyHeader(mpc::reply, &packet, mpc::bytesFor(0), 121, header) &&
+          header.serial == 121 && header.count == 0,
           "MPC unavailable and confirmed empty replies have distinct accepted message types");
     packet.count = 1;
-    check(!mpc::validReply(mpc::unavailableReply, packet, 121, mpc::bytesFor(1)) &&
-          !mpc::validReply(mpc::reply, packet, 122, mpc::bytesFor(1)) &&
-          !mpc::validReply(mpc::reply, packet, 121, mpc::bytesFor(0)) &&
-          mpc::validReply(mpc::reply, packet, 121, mpc::bytesFor(1)),
+    check(!mpc::readReplyHeader(mpc::unavailableReply, &packet, mpc::bytesFor(1), 121, header) &&
+          !mpc::readReplyHeader(mpc::reply, &packet, mpc::bytesFor(1), 122, header) &&
+          !mpc::readReplyHeader(mpc::reply, &packet, mpc::bytesFor(0), 121, header) &&
+          mpc::readReplyHeader(mpc::reply, &packet, mpc::bytesFor(1), 121, header) &&
+          header.serial == 121 && header.count == 1,
           "MPC rejects unavailable payloads with tracks, stale serials and incorrect sizes");
+    check(!mpc::readReplyHeader(mpc::reply, nullptr, mpc::bytesFor(1), 121, header) &&
+          !mpc::readReplyHeader(mpc::reply, &packet, sizeof(header) - 1, 121, header) &&
+          !mpc::readReplyHeader(mpc::reply, &packet, mpc::bytesFor(1) + 1, 121, header) &&
+          !mpc::readReplyHeader(0, &packet, mpc::bytesFor(1), 121, header),
+          "MPC rejects null, truncated, padded and unknown reply headers");
+    packet.count = mpc::capacity;
+    check(mpc::readReplyHeader(mpc::reply, &packet, sizeof(packet), 121, header) &&
+          header.serial == 121 && header.count == mpc::capacity,
+          "MPC accepts exactly the maximum number of track entries");
     media::ui::NavigationMenuRead menu;
     constexpr std::uint64_t first = 11, next = 12;
     std::promise<media::NavigationChoices> decoder;

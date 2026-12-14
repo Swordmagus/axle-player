@@ -22,7 +22,13 @@ impl Node {
 // for display. This works only on the paths returned by the bounded scanner,
 // and never resolves links, traverses the disk or follows a reparse point.
 fn key(path: &Path) -> String {
-    path.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+    let text = path.to_string_lossy();
+    let path = text.trim_end_matches(['\\', '/']);
+    if path.contains('/') {
+        path.replace('/', "\\").to_lowercase()
+    } else {
+        path.to_lowercase()
+    }
 }
 
 pub(super) fn same(a: &Path, b: &Path) -> bool {
@@ -96,13 +102,17 @@ pub(super) fn index(roots: &[PathBuf], videos: &[MediaItem]) -> Index {
 
     // A deep album with many items does one ancestor walk per distinct
     // parent. Files shared by overlapping roots were deduplicated upstream.
-    let mut direct = BTreeMap::<&Path, usize>::new();
+    let mut direct = HashMap::<&Path, usize>::new();
     for item in videos {
         if let Some(parent) = item.path.parent() {
             *direct.entry(parent).or_default() += 1;
         }
     }
-    for (&parent, &count) in &direct {
+    // Preserve the original deterministic spelling of case aliases. Sort the
+    // distinct parents once instead of tree-comparing every file's components.
+    let mut direct = direct.into_iter().collect::<Vec<_>>();
+    direct.sort_unstable_by_key(|&(parent, _)| parent);
+    for &(parent, count) in &direct {
         if connect(&mut nodes, parent)
             && let Some(node) = nodes.get_mut(&key(parent))
         {
@@ -119,7 +129,7 @@ pub(super) fn index(roots: &[PathBuf], videos: &[MediaItem]) -> Index {
         let title = node.path.file_name().unwrap_or(node.path.as_os_str())
             .to_string_lossy().into_owned();
         ids.insert(id, rows.len());
-        rows.push(VideoFolder { path: node.path, parent, title, count: node.count });
+        rows.push(VideoFolder { path: node.path, parent, title, direct_count: node.count, count: node.count });
     }
     for id in (0..rows.len()).rev() {
         if let Some(parent) = rows[id].parent {
@@ -127,8 +137,8 @@ pub(super) fn index(roots: &[PathBuf], videos: &[MediaItem]) -> Index {
             rows[parent].count += count;
         }
     }
-    let media_parents = direct.into_keys()
-        .filter_map(|path| Some((path.to_owned(), *ids.get(&key(path))?)))
+    let media_parents = direct.into_iter()
+        .filter_map(|(path, _)| Some((path.to_owned(), *ids.get(&key(path))?)))
         .collect();
     Index { rows, ids, media_parents }
 }
@@ -149,6 +159,9 @@ mod tests {
         assert_eq!(folders.len(), 4);
         let find = |path: &Path| folders.iter().find(|f| same(&f.path, path)).unwrap();
         assert_eq!(find(&root).count, 4);
+        assert_eq!(find(&root).direct_count, 1);
+        assert_eq!(find(&root.join("series")).direct_count, 0);
+        assert_eq!(find(&inner).direct_count, 2);
         assert_eq!(find(&inner).count, 2);
         assert_eq!(find(&inner).path, inner);
         assert_eq!(find(&inner).parent, folders.find(&root.join("series")));

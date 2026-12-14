@@ -233,13 +233,21 @@ impl Browser {
             let index = &self.data.video_folders;
             let current = self.folder.as_ref().and_then(|path| index.find(path));
             let folders = if folder_view { self.visible_folders(current, query) } else { Vec::new() };
+            // The top level and branches containing only folders never need
+            // to walk the media vector. Count before filtering by search so
+            // later matches in a partially filtered directory remain visible.
+            let limit = if folder_view {
+                current.map_or(0, |id| index[id].direct_count)
+            } else {
+                items.len()
+            };
             let rows: Rc<[LibraryCard]> = folders.into_iter()
                 .map(|index| LibraryCard::Folder(CardRow { index, revision }))
-                .chain(items.iter().enumerate().filter_map(|(slot, item)| {
-                    (item.matches(query) && (!folder_view ||
-                        current.is_some_and(|id| index.media_parent(&item.path) == Some(id))))
-                        .then_some(LibraryCard::Media(CardRow { index: slot, revision }))
-                }))
+                .chain(items.iter().enumerate()
+                    .filter(|(_, item)| !folder_view || index.media_parent(&item.path) == current)
+                    .take(limit)
+                    .filter(|(_, item)| item.matches(query))
+                    .map(|(slot, _)| LibraryCard::Media(CardRow { index: slot, revision })))
                 .collect();
             Cards { revision, count: rows.len(), rows: Some(rows) }
         };
@@ -254,27 +262,29 @@ impl Browser {
         let cards = self.visible_cards(page, query);
         let items = self.items(page);
         let folders = &self.data.video_folders;
+        let mut rows = cards.iter().peekable();
         let mut roots = Vec::new();
-        let mut direct = vec![false; items.len()];
-        for card in cards.iter() {
-            match card {
-                LibraryCard::Media(row) => {
-                    direct[row.index] = !only_selected || self.selected.contains(&items[row.index].path);
-                }
-                LibraryCard::Folder(row) => {
-                    if !only_selected || self.selected.contains(&folders[row.index].path) {
-                        roots.push(row.index);
-                    }
-                }
+        // Folder rows precede media, and media retain source order. For a
+        // filtered view with no selected folders, visit only matching rows.
+        while let Some(LibraryCard::Folder(row)) = rows.peek().copied() {
+            rows.next();
+            if !only_selected || self.selected.contains(&folders[row.index].path) {
+                roots.push(row.index);
             }
         }
-        let nested = (!roots.is_empty()).then(|| folders.descendants(roots));
+        let mut direct = rows.filter_map(|card| match card {
+            LibraryCard::Media(row) if !only_selected || self.selected.contains(&items[row.index].path) => Some(row.index),
+            _ => None,
+        }).peekable();
+        if roots.is_empty() {
+            return direct.map(|i| items[i].path.clone()).collect();
+        }
+        let nested = folders.descendants(roots);
         // Each sorted item contributes at most once, including overlapping roots.
         items.iter().enumerate()
             .filter(|&(i, item)| {
-                direct[i] || nested.as_ref().is_some_and(|selected| {
-                    folders.media_parent(&item.path).is_some_and(|id| selected[id])
-                })
+                direct.next_if_eq(&i).is_some()
+                    || folders.media_parent(&item.path).is_some_and(|id| nested[id])
             })
             .map(|(_, item)| item.path.clone())
             .collect()
@@ -285,6 +295,43 @@ impl Browser {
 mod tests {
     use super::*;
     use crate::library::MediaItem;
+
+    #[test]
+    fn unchanged_prepaint_reuses_publication_and_overrides_measurement() {
+        let mut browser = Browser { published_viewport: Some((2, 24, 48)), ..Browser::default() };
+        for _ in 0..1_000 {
+            assert!(!browser.schedule_viewport(2, 24..48));
+        }
+        assert!(browser.pending_viewport.is_none());
+        assert!(browser.schedule_viewport(2, 0..6));
+        assert!(!browser.schedule_viewport(2, 24..48));
+        assert_eq!(browser.pending_viewport.take(), Some((2, 24..48)));
+        assert!(browser.schedule_viewport(3, 24..48));
+        browser.clear_viewport();
+        assert!(browser.schedule_viewport(2, 24..48));
+    }
+
+    #[test]
+    fn mixed_folder_selection_merges_direct_and_nested_matches_in_source_order() {
+        let root = std::path::absolute("mixed-folder-test").unwrap();
+        let child = root.join("nested");
+        let mut browser = Browser { folders: true, folder: Some(root.clone()), ..Browser::default() };
+        let paths = [root.join("first.mp4"), child.join("child.mp4"), root.join("last.mp4")];
+        browser.data.videos = paths.iter().cloned().map(MediaItem::new).collect();
+        browser.data.video_folders = super::super::folders::index(
+            std::slice::from_ref(&root), &browser.data.videos,
+        );
+        let page = Page::Videos;
+        assert_eq!(browser.selection(page, "", false), paths);
+        assert_eq!(browser.selection(page, "last", false), paths[2..]);
+        browser.selected.extend([child, paths[2].clone()]);
+        assert_eq!(browser.selection(page, "", true), paths[1..]);
+        assert_eq!(browser.selection(page, "last", true), paths[2..]);
+        assert!(browser.selection(page, "first", true).is_empty());
+        browser.folder = None;
+        assert_eq!(browser.visible_cards(page, "").len(), 1);
+        assert_eq!(browser.selection(page, "", false), paths);
+    }
 
     #[test]
     fn five_thousand_videos_keep_folder_navigation_and_sorted_selection() {

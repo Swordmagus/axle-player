@@ -1,6 +1,6 @@
 # Reviewing the Windows player preview
 
-[Repair status, binary hashes and timings](2026-12-13.md) covers all 63 findings. Use a throwaway profile and copies of local fixtures for review. Keep the main and submission directories read-only.
+[The AF66 preview review](AF66.md) is the current status summary. [The earlier repair review](2026-12-13.md) documents a previous build and is retained as historical evidence. Use a throwaway profile and generated fixtures for review. Keep runtime inputs and test output outside the source tree.
 
 ## Verification on a prepared Windows builder
 

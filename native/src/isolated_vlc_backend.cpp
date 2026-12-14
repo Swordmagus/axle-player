@@ -169,6 +169,10 @@ class IsolatedVlcBackend final:public Backend {
         std::promise<SubmissionResult> completion;
     };
     bool equalizerSupported_{};
+    // The Open intent becomes immutable before the IPC thread starts.
+    // Only renderer evidence received from this worker can set flags.
+    bool rendererRequested_{};
+    std::uint32_t rendererFlags_{};
     std::optional<EqualizerRequest> equalizerRequest_;
     std::uint64_t retiredEqualizer_{};
     wire::RequestQueue queue_;
@@ -294,6 +298,18 @@ class IsolatedVlcBackend final:public Backend {
                 worker_=sender;std::lock_guard lock(mutex_);diagnostics_.connected=true;return TRUE;
             }
             if(sender!=worker_) {rejectProtocol();return FALSE;}
+            if (packet->op == wire::Op::rendererStatus) {
+                const auto flags = wire::readRendererStatus(*packet, session_, rendererRequested_);
+                std::lock_guard lock(mutex_);
+                if (!opened_ || closing_.load() || !diagnostics_.connected) return FALSE;
+                // Malformed evidence from this session invalidates any earlier
+                // confirmation. Foreign senders/sessions were rejected above.
+                const auto next = flags.value_or(0);
+                if (rendererFlags_ != next) notificationPending_ = true;
+                rendererFlags_ = next;
+                if (!flags) { ++diagnostics_.protocolRejected; return FALSE; }
+                return TRUE;
+            }
             if (packet->op == wire::Op::equalizerAvailable && !packet->request) {
                 wire::Reader in(packet->payload);
                 const auto version = in.u32();
@@ -492,13 +508,14 @@ class IsolatedVlcBackend final:public Backend {
     Delivery send(wire::Packet const& packet, bool retry=false) {
         if(!worker_ || !windowOwned(worker_,pid_)) return Delivery::refused;
         auto bytes = [&] {
-            if (packet.op != wire::Op::open || !childSurface_) return wire::encode(packet);
-            auto withSurface = packet;
-            wire::Writer target;
-            target.u32(1).u64(reinterpret_cast<UINT_PTR>(childSurface_)).u64(reinterpret_cast<UINT_PTR>(childReady_))
-                  .u64(reinterpret_cast<UINT_PTR>(childExtent_));
-            withSurface.payload.insert(withSurface.payload.end(), target.bytes().begin(), target.bytes().end());
-            return wire::encode(withSurface);
+            if (packet.op != wire::Op::open || (!childSurface_ && !rendererRequested_))
+                return wire::encode(packet);
+            auto extended = packet;
+            const auto options = wire::openOptionsPayload({
+                reinterpret_cast<UINT_PTR>(childSurface_), reinterpret_cast<UINT_PTR>(childReady_),
+                reinterpret_cast<UINT_PTR>(childExtent_), rendererRequested_});
+            extended.payload.insert(extended.payload.end(), options.begin(), options.end());
+            return wire::encode(extended);
         }();
         COPYDATASTRUCT data{wire::magic,static_cast<DWORD>(bytes.size()),bytes.data()};
         {
@@ -626,6 +643,7 @@ class IsolatedVlcBackend final:public Backend {
         diagnostics_.exitConfirmed=true;
         diagnostics_.processExitCode=exitCode;
         diagnostics_.connected=false;
+        rendererFlags_ = 0;
         optionalInFlight_={};
         for(auto& unknown:diagnostics_.outcomeUnknown) unknown.workerExited=true;
         if(!closing_.load()) {
@@ -678,6 +696,7 @@ class IsolatedVlcBackend final:public Backend {
             if(job_){CloseHandle(job_);job_=nullptr;}
             {std::lock_guard lock(mutex_);diagnostics_.connected=false;outstanding_.cancel(false);queue_.clear();dispatched_.clear();
                 expireEqualizerLocked(UINT64_MAX); equalizerSupported_ = false;
+                rendererFlags_ = 0;
                 expireNavigationLocked(UINT64_MAX); navigationSupported_ = false;
                 navigationVersion_ = 0; interactiveMenu_ = -1;
                 // No process was launched, or run() observed its actual exit.
@@ -814,6 +833,18 @@ public:
     const wchar_t* id()const override{return L"vlc";}
     const wchar_t* name()const override{return L"VLC · isolated native worker";}
     Capabilities capabilities()const override{return {true,true,true,true,true,false};}
+    bool prepareRtx(bool enable) override {
+        std::lock_guard lock(mutex_);
+        if (opened_ || closing_.load()) return false;
+        rendererRequested_ = enable;
+        return true;
+    }
+    std::uint32_t rtxStatus() const override {
+        std::lock_guard lock(mutex_);
+        if (!opened_ || closing_.load() || !diagnostics_.connected ||
+            (state_.status != Status::playing && state_.status != Status::paused)) return 0;
+        return rendererFlags_;
+    }
     bool open(const std::wstring& path,HWND video,HWND controller,std::wstring& error) override {
         error.clear();
         openingOrigin_={};
@@ -869,6 +900,11 @@ public:
             wire::Writer mute;mute.boolean(desiredMute_);
             wire::Writer rate;rate.f64(desiredRate_);
             wire::Writer init;init.u64(reinterpret_cast<UINT_PTR>(video_)).u32(GetCurrentProcessId()).string(path);
+            // Child handles are duplicated later, but reserve their exact wire
+            // footprint here so an oversized source fails before worker launch.
+            const auto extensionBytes = wire::openOptionsSize(surface_ != nullptr, rendererRequested_);
+            if (init.bytes().size() > wire::maxPayloadBytes - extensionBytes)
+                throw std::runtime_error("VLC open parameters exceed the worker payload bound.");
             if(!submitLocked(wire::Op::volume,volume.take(),false) ||
                !submitLocked(wire::Op::mute,mute.take(),false) ||
                !submitLocked(wire::Op::rate,rate.take(),false) ||
@@ -1082,6 +1118,7 @@ public:
         if (!shutdownRequested_.exchange(true)) {
             retireStarted_=now;
             closing_.store(true);
+            rendererFlags_ = 0;
             diagnostics_.closing=true;
             SetEvent(wake_);
         }

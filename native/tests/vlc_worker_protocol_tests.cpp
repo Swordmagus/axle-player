@@ -9,8 +9,82 @@ void require(bool condition,char const* message) {++checks;if(!condition)throw s
 template<class F> void rejects(F&& action,char const* message) {
     bool rejected=false;try{action();}catch(std::runtime_error const&){rejected=true;}require(rejected,message);
 }
+void rendererProtocol() {
+    static_assert(static_cast<unsigned>(w::Op::setEqualizer) == 31 &&
+                  static_cast<unsigned>(w::Op::rendererStatus) == 32);
+    auto parse = [](std::span<const std::uint8_t> bytes) {
+        w::Reader in(bytes);
+        auto options = w::readOpenOptions(in);
+        in.done();
+        return options;
+    };
+    w::Writer originalSurface;
+    originalSurface.u32(1).u64(11).u64(12).u64(13);
+    require(w::openOptionsPayload({}).empty(), "ordinary open appends nothing");
+    require(w::openOptionsPayload({11,12,13,false}) == originalSurface.bytes(), "legacy open surface byte identity");
+    for (auto options : {w::OpenOptions{}, w::OpenOptions{11,12,13,false},
+                         w::OpenOptions{0,0,0,true}, w::OpenOptions{11,12,13,true}}) {
+        const auto bytes = w::openOptionsPayload(options);
+        require(bytes.size() == w::openOptionsSize(options.surface != 0, options.requestRtx), "open suffix bound");
+        require(parse(bytes) == options, "surface and request independent");
+    }
+    auto both = w::openOptionsPayload({11,12,13,true});
+    require(std::equal(originalSurface.bytes().begin(), originalSurface.bytes().end(), both.begin()),
+            "VSR never shifts the surface record");
+    require(w::openOptionsPayload({0,0,0,true}) == std::vector<std::uint8_t>{'V','S','R','1',1},
+            "canonical opt-in bytes");
+    for (std::size_t cut=1; cut<both.size(); ++cut) {
+        if (cut == originalSurface.bytes().size()) continue; // exact legacy packet
+        rejects([&]{parse(std::span(both).first(cut));}, "truncated surface or VSR request");
+    }
+    for (auto invalid : {w::OpenOptions{0,2,3,true}, w::OpenOptions{1,1,3,true},
+                         w::OpenOptions{1,2,2,true}, w::OpenOptions{1,2,UINTPTR_MAX,true}}) {
+        rejects([&]{w::openOptionsPayload(invalid);}, "invalid outbound surface");
+        rejects([&]{
+            w::Writer bad;
+            bad.u32(1).u64(invalid.surface).u64(invalid.ready).u64(invalid.extent).u32(w::rtxOpenTag).boolean(true);
+            parse(bad.bytes());
+        }, "invalid inbound surface even with VSR");
+    }
+    rejects([&]{auto bad=both;bad.back()=0;parse(bad);}, "redundant disabled extension");
+    rejects([&]{auto bad=both;bad.back()=2;parse(bad);}, "noncanonical enabled extension");
+    rejects([&]{auto bad=both;bad[28]^=1;parse(bad);}, "unknown renderer tag");
+    rejects([&]{auto bad=both;bad.push_back(0);parse(bad);}, "trailing open data");
+    rejects([&]{w::Writer bad;bad.u32(w::rtxOpenTag).boolean(true).u32(w::rtxOpenTag).boolean(true);
+                parse(bad.bytes());}, "duplicate VSR request");
+    const w::Session session{20, 30};
+    for (auto value : {0u,1u,3u,7u}) {
+        auto packet = w::Packet{session,0,w::Op::rendererStatus,w::rendererStatusPayload(value,true)};
+        auto roundTrip = w::decode(w::encode(packet));
+        require(roundTrip && w::readRendererStatus(*roundTrip,session,true) == value,
+                "renderer status round trip");
+        require(w::readRendererStatus(packet,session,false).has_value() == (value <= 1),
+                "unrequested renderer cannot report enabled");
+        require(!w::readRendererStatus(packet,{20,31},true), "renderer stale session");
+        auto bad = packet;
+        bad.request=9;
+        require(!w::readRendererStatus(bad,session,true), "one-way renderer status has no request id");
+        bad=packet; bad.op=w::Op::status;
+        require(!w::readRendererStatus(bad,session,true), "wrong renderer opcode");
+        bad=packet; bad.payload.pop_back();
+        require(!w::readRendererStatus(bad,session,true), "truncated renderer fields");
+        bad=packet; bad.payload.push_back(0);
+        require(!w::readRendererStatus(bad,session,true), "trailing renderer data");
+    }
+    for (auto value : {2u,4u,5u,6u,8u,15u,UINT32_MAX}) {
+        rejects([&]{w::rendererStatusPayload(value,true);}, "invalid renderer bits");
+        w::Writer raw;
+        raw.u32(value);
+        require(!w::readRendererStatus({session,0,w::Op::rendererStatus,raw.take()},session,true),
+                "malformed inbound renderer flags");
+    }
+    rejects([]{w::rendererStatusPayload(7,false);}, "confirmation without request");
+    rejects([]{w::ackPayload({w::Op::rendererStatus,0});}, "no outgoing ACK for renderer observation");
+    rejects([]{w::Writer raw;raw.u32(32).i32(0);w::readAck(raw.bytes());}, "no incoming ACK for renderer observation");
+}
 int main() {
     try {
+        rendererProtocol();
         using media::vlc_detail::seekMilliseconds;
         constexpr auto maxTime = (std::numeric_limits<std::int64_t>::max)();
         require(seekMilliseconds(12.25, -1) == 12250, "unknown-duration seek retains milliseconds");

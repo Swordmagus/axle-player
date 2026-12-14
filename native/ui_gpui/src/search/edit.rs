@@ -1,17 +1,26 @@
 //! The platform addresses UTF-16 code units, storage and shaping use UTF-8
 //! byte offsets, and keyboard navigation operates on grapheme clusters.
+#![forbid(unsafe_code)]
+
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 const BYTE_LIMIT: usize = 8192;
+
+enum Composition {
+    Idle,
+    // The IME still owns Escape and Enter when its first cluster cannot fit.
+    // No text or selection has changed, so there is nothing to underline.
+    Pending,
+    Editing { original: String, anchor: usize, cursor: usize },
+}
 
 pub struct Editor<P> {
     pub text: String,
     pub(super) anchor: usize,
     pub(super) cursor: usize,
     pub(super) marked: Option<Range<usize>>,
-    // Composition can replace an existing selection. Cancellation restores it.
-    before_mark: Option<(String, usize, usize)>,
+    composition: Composition,
     pub(super) paint: Option<P>,
 }
 
@@ -22,7 +31,7 @@ impl<P> Default for Editor<P> {
             anchor: 0,
             cursor: 0,
             marked: None,
-            before_mark: None,
+            composition: Composition::Idle,
             paint: None,
         }
     }
@@ -31,13 +40,25 @@ impl<P> Default for Editor<P> {
 impl<P> Editor<P> {
     pub fn selected(text: String) -> Self {
         let mut editor = Self::default();
-        editor.replace(0..0, &text);
+        editor.commit(None, &text);
         editor.anchor = 0;
         editor
     }
 
     pub(super) fn selection(&self) -> Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        !matches!(self.composition, Composition::Idle)
+    }
+
+    // The platform may select a scalar inside a grapheme. Preserve that
+    // logical selection for queries, but edit whole user-visible characters.
+    pub(super) fn selected_clusters(&self) -> Range<usize> {
+        let range = self.selection();
+        let start = self.floor(range.start);
+        start..if range.is_empty() { start } else { self.ceil(range.end) }
     }
 
     fn offset(&self, utf16: usize) -> usize {
@@ -61,7 +82,14 @@ impl<P> Editor<P> {
         start..self.offset(range.end).max(start)
     }
 
-    fn replace(&mut self, range: Range<usize>, value: &str) -> Range<usize> {
+    // Filter and budget before touching text, the current mark or selection.
+    // Reject a nonempty input when even its first usable cluster cannot fit.
+    fn prepare(&self, range: Option<Range<usize>>, value: &str) -> Option<(Range<usize>, String)> {
+        // Explicit UTF-16 ranges and the IME's existing mark take precedence
+        // over the current selection. A mark can itself be a combining suffix.
+        let range = range.map(|range| self.bytes(range))
+            .or_else(|| self.marked.clone())
+            .unwrap_or_else(|| self.selected_clusters());
         let room = BYTE_LIMIT - (self.text.len() - range.len());
         let mut text = String::new();
         for cluster in value.graphemes(true) {
@@ -73,28 +101,31 @@ impl<P> Editor<P> {
             }
             text.push_str(cluster);
         }
+        (value.is_empty() || !text.is_empty()).then_some((range, text))
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
         let inserted = range.start..range.start + text.len();
-        self.text.replace_range(range, &text);
+        self.text.replace_range(range, text);
         self.cursor = inserted.end;
         self.anchor = self.cursor;
         inserted
     }
 
-    // An explicit platform range supersedes the old mark, even when it
-    // targets another part of the buffer. Both handlers consume that mark.
-    fn replace_active(&mut self, range: Option<Range<usize>>, value: &str) -> Range<usize> {
-        let previous = self.marked.take();
-        let bytes = range.map(|range| self.bytes(range))
-            .or(previous)
-            .unwrap_or_else(|| self.selection());
-        self.replace(bytes, value)
-    }
-
     pub(super) fn commit(&mut self, range: Option<Range<usize>>, value: &str) {
-        if value.is_empty() && range.is_none() && self.cancel_composition() {
+        // Windows can report an empty result after Escape already restored
+        // the selection. Only an explicit empty replacement means deletion.
+        if value.is_empty() && range.is_none() {
+            self.cancel_composition();
             return;
         }
-        self.replace_active(range, value);
+        let Some((range, text)) = self.prepare(range, value) else {
+            // A rejected final result ends the session without committing
+            // provisional text or losing the original selection.
+            self.cancel_composition();
+            return;
+        };
+        self.replace(range, &text);
         self.unmark();
     }
 
@@ -104,13 +135,28 @@ impl<P> Editor<P> {
         value: &str,
         pick: Option<Range<usize>>,
     ) {
-        if value.is_empty() && range.is_none() && self.cancel_composition() {
+        if value.is_empty() {
+            self.cancel_composition();
             return;
         }
-        if self.marked.is_none() || range.is_some() {
-            self.before_mark = Some((self.text.clone(), self.anchor, self.cursor));
+        let Some((range, text)) = self.prepare(range, value) else {
+            // An oversized intermediate update leaves the last valid mark
+            // intact for the next update, commit or cancellation.
+            if !self.composing() {
+                self.composition = Composition::Pending;
+            }
+            return;
+        };
+        // Explicit updates can replace all or part of an existing mark.
+        // Preserve the state from before the first preedit until it ends.
+        if self.marked.is_none() {
+            self.composition = Composition::Editing {
+                original: self.text.clone(),
+                anchor: self.anchor,
+                cursor: self.cursor,
+            };
         }
-        let inserted = self.replace_active(range, value);
+        let inserted = self.replace(range, &text);
         if let Some(pick) = pick {
             let units = self.utf16(inserted.clone());
             let start = units.start.saturating_add(pick.start).min(units.end);
@@ -119,36 +165,41 @@ impl<P> Editor<P> {
             self.anchor = selected.start;
             self.cursor = selected.end;
         }
-        if inserted.is_empty() {
-            self.unmark();
-        } else {
-            self.marked = Some(inserted);
-        }
+        self.marked = Some(inserted);
     }
 
     pub(super) fn unmark(&mut self) {
         self.marked = None;
-        self.before_mark = None;
+        self.composition = Composition::Idle;
     }
 
+    // Return whether a replacement was restored. Pending input leaves the
+    // original buffer and selection untouched.
     pub(super) fn cancel_composition(&mut self) -> bool {
-        if let Some((text, anchor, cursor)) = self.before_mark.take() {
-            self.text = text;
+        let previous = std::mem::replace(&mut self.composition, Composition::Idle);
+        self.marked = None;
+        if let Composition::Editing { original, anchor, cursor } = previous {
+            self.text = original;
             self.anchor = anchor;
             self.cursor = cursor;
-            self.marked = None;
             return true;
         }
         false
     }
 
     pub(super) fn floor(&self, offset: usize) -> usize {
+        if offset == 0 || offset >= self.text.len() {
+            return offset.min(self.text.len());
+        }
         self.text.grapheme_indices(true).map(|(i, _)| i)
             .chain(std::iter::once(self.text.len()))
             .take_while(|&i| i <= offset).last().unwrap_or(0)
     }
 
     fn ceil(&self, offset: usize) -> usize {
+        if offset == 0 || offset >= self.text.len() {
+            return offset.min(self.text.len());
+        }
         self.text.grapheme_indices(true).map(|(i, _)| i)
             .find(|&i| i >= offset).unwrap_or(self.text.len())
     }
@@ -172,7 +223,7 @@ impl<P> Editor<P> {
         let range = self.selection();
         let at = self.cursor;
         let bytes = if !range.is_empty() {
-            self.floor(range.start)..self.ceil(range.end)
+            self.selected_clusters()
         } else if backspace {
             self.floor(at.saturating_sub(1))..self.ceil(at)
         } else {
@@ -262,6 +313,110 @@ mod tests {
         edit.commit(None, "漢");
         assert_eq!(edit.text, "漢");
         assert!(!edit.cancel_composition());
+    }
+
+    #[test]
+    fn rejected_paste_or_preedit_keeps_text_and_reversed_selection() {
+        let full = "a".repeat(BYTE_LIMIT);
+        for input in ["𐐷", "👨‍👩‍👧‍👦", "\r\n\t", "e\u{301}"] {
+            let mut edit = Edit::selected(full.clone());
+            edit.anchor = BYTE_LIMIT;
+            edit.cursor = BYTE_LIMIT - 1;
+            edit.commit(None, input);
+            assert_eq!(edit.text.len(), BYTE_LIMIT);
+            assert_eq!((edit.anchor, edit.cursor), (BYTE_LIMIT, BYTE_LIMIT - 1));
+            edit.compose(None, input, Some(0..usize::MAX));
+            assert_eq!(edit.text.len(), BYTE_LIMIT);
+            assert_eq!(edit.text, full);
+            assert_eq!((edit.anchor, edit.cursor), (BYTE_LIMIT, BYTE_LIMIT - 1));
+            assert!(edit.marked.is_none());
+            assert!(!edit.cancel_composition());
+        }
+    }
+
+    #[test]
+    fn rejected_mark_update_still_allows_cancel_or_a_smaller_commit() {
+        for next in ["cancel", "commit", "reject"] {
+            let mut edit = Edit::selected("a".repeat(BYTE_LIMIT));
+            edit.anchor = BYTE_LIMIT - 1;
+            edit.compose(None, "b", None);
+            edit.compose(None, "𐐷", None);
+            assert!(edit.text.ends_with('b'));
+            assert_eq!(edit.marked, Some(BYTE_LIMIT - 1..BYTE_LIMIT));
+            match next {
+                "cancel" => assert!(edit.cancel_composition()),
+                "commit" => edit.commit(None, "c"),
+                _ => edit.commit(None, "𐐷"),
+            }
+            assert_eq!(edit.text.len(), BYTE_LIMIT);
+            assert!(edit.text.ends_with(if next == "commit" { 'c' } else { 'a' }));
+            assert!(edit.marked.is_none());
+            assert!(!edit.cancel_composition());
+        }
+    }
+
+    #[test]
+    fn duplicate_ime_cancel_keeps_selection_and_explicit_deletion_still_works() {
+        let mut edit = Edit::selected("a𐐷b".into());
+        edit.anchor = 5;
+        edit.cursor = 1;
+        edit.compose(None, "に", None);
+        assert!(edit.cancel_composition());
+        edit.commit(None, "");
+        edit.compose(None, "", None);
+        assert_eq!(edit.text, "a𐐷b");
+        assert_eq!((edit.anchor, edit.cursor), (5, 1));
+        edit.commit(Some(1..3), "");
+        assert_eq!(edit.text, "ab");
+    }
+
+    #[test]
+    fn explicit_mark_updates_share_the_original_cancel_snapshot() {
+        let mut edit = Edit::selected("a𐐷b".into());
+        edit.anchor = 5;
+        edit.cursor = 1;
+        edit.compose(Some(1..3), "に", None);
+        edit.compose(Some(1..2), "日本", Some(0..1));
+        edit.compose(Some(2..3), "本語", Some(0..2));
+        assert_eq!(edit.text, "a日本語b");
+        assert_eq!(edit.utf16(edit.marked.clone().unwrap()), 2..4);
+        assert!(edit.cancel_composition());
+        assert_eq!(edit.text, "a𐐷b");
+        assert_eq!((edit.anchor, edit.cursor), (5, 1));
+    }
+
+    #[test]
+    fn implicit_replacements_keep_graphemes_whole_without_rounding_platform_offsets() {
+        for sample in ["e\u{301}", "👨‍👩‍👧‍👦", "🇦🇺", "בּ"] {
+            let mut edit = Edit::selected(format!("a{sample}b"));
+            let first = sample.chars().next().unwrap();
+            edit.anchor = 1;
+            edit.cursor = 1 + first.len_utf8();
+            let exact = 1..1 + first.len_utf16();
+            assert_eq!(edit.utf16(edit.selection()), exact);
+            edit.compose(None, "X", None);
+            assert_eq!(edit.text, "aXb");
+            assert!(edit.cancel_composition());
+            assert_eq!(edit.bytes(exact), edit.selection());
+            edit.commit(None, "Y");
+            assert_eq!(edit.text, "aYb");
+        }
+    }
+
+    #[test]
+    fn pending_preedit_accepts_a_smaller_update_and_remains_cancellable() {
+        let mut edit = Edit::selected("x".repeat(BYTE_LIMIT));
+        edit.anchor = BYTE_LIMIT - 1;
+        edit.compose(None, "𐐷", None);
+        assert!(edit.composing());
+        assert!(edit.marked.is_none());
+        edit.compose(None, "y", None);
+        assert_eq!(edit.marked, Some(BYTE_LIMIT - 1..BYTE_LIMIT));
+        assert!(edit.text.ends_with('y'));
+        assert!(edit.cancel_composition());
+        assert!(edit.text.ends_with('x'));
+        assert_eq!(edit.selection(), BYTE_LIMIT - 1..BYTE_LIMIT);
+        assert!(!edit.composing());
     }
 }
 

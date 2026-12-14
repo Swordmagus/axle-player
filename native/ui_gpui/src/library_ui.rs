@@ -161,33 +161,31 @@ fn illustration_bgra(bytes: &mut [u8]) {
 }
 
 fn gradient_art(page: Page) -> Arc<RenderImage> {
-    static IMAGES: OnceLock<[Arc<RenderImage>; 3]> = OnceLock::new();
-    let images = IMAGES.get_or_init(|| {
+    static IMAGES: [OnceLock<Arc<RenderImage>>; 3] = [const { OnceLock::new() }; 3];
+    let index = match page {
+        Page::Music => 0,
+        Page::Videos => 1,
+        _ => 2,
+    };
+    IMAGES[index].get_or_init(|| {
         let shapes = [
             r#"<path d="M67 116V41l55-18v75M67 63l55-18"/><ellipse cx="50" cy="118" rx="17" ry="14"/><ellipse cx="105" cy="100" rx="17" ry="14"/>"#,
             r#"<rect x="23" y="31" width="114" height="96" rx="12"/><path d="M23 54h114m-86-23v23m30-23v23m30-23v23M71 73l25 15-25 15Z"/>"#,
             r#"<path d="M35 7h90"/><rect x="14" y="27" width="132" height="126" rx="14"/><circle cx="80" cy="90" r="45"/><circle cx="80" cy="90" r="8"/>"#,
         ];
-        shapes.map(|shape| {
-            let svg = format!(
+        let shape = shapes[index];
+        let svg = format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 160 160"><defs><linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ff892d"/><stop offset=".54" stop-color="#cf476f"/><stop offset="1" stop-color="#6b378c"/></linearGradient></defs><g fill="none" stroke="url(#accent)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">{shape}</g></svg>"##
-            );
-            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
-                .expect("built-in library illustration");
-            let mut pixels = resvg::tiny_skia::Pixmap::new(320, 320).expect("library illustration");
-            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
-            let mut bytes = pixels.take();
-            illustration_bgra(&mut bytes);
-            let image = image::RgbaImage::from_raw(320, 320, bytes).expect("320 pixel illustration");
-            Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
-        })
-    });
-    images[match page {
-        Page::Music => 0,
-        Page::Videos => 1,
-        _ => 2,
-    }]
-    .clone()
+        );
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+            .expect("built-in library illustration");
+        let mut pixels = resvg::tiny_skia::Pixmap::new(320, 320).expect("library illustration");
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+        let mut bytes = pixels.take();
+        illustration_bgra(&mut bytes);
+        let image = image::RgbaImage::from_raw(320, 320, bytes).expect("320 pixel illustration");
+        Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+    }).clone()
 }
 
 fn empty_library(view: &MediaApp, width: f32, cx: &Context<MediaApp>) -> Div {
@@ -914,7 +912,9 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
         .min_h(px(0.0))
         .gap(px(18.0))
         .pt(px(8.0))
-        .child(if selected > 0 && !cx.reduce_motion() {
+        // Keep the animation ID in the focus path. GPUI settles one-shot
+        // animations without requesting frames when motion is reduced.
+        .child(if selected > 0 {
             toolbar
                 .flex_none()
                 .with_animation(
@@ -974,6 +974,7 @@ fn gallery(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
                                     .map(|item| item.path.clone()),
                                 LibraryCard::Folder(_) => None,
                             })
+                            .take(crate::ThumbnailRequests::MAX_VISIBLE)
                             .collect::<Vec<_>>();
                         view.request_thumbnails(request, cx);
                         view.queue_durations(cards.revision, start..end, cx);
@@ -1226,6 +1227,7 @@ fn queue(view: &MediaApp, cx: &Context<MediaApp>) -> Div {
                 indices.len(),
                 cx.processor(move |view, range: Range<usize>, _, cx| {
                     let paths = range.clone()
+                        .take(crate::ThumbnailRequests::MAX_VISIBLE)
                         .map(|row| view.queue[indices.row(row).slot].clone())
                         .collect();
                     view.request_thumbnails(paths, cx);
@@ -1920,7 +1922,7 @@ pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
             Page::Music | Page::Videos => Some(gallery(view, available, cx).into_any_element()),
             Page::Queue => Some(queue(view, cx).into_any_element()),
             Page::Playlists => Some(playlists(view, available, cx).into_any_element()),
-            Page::Settings if cx.reduce_motion() => Some(settings(view, cx).into_any_element()),
+            // Keep settings-scroll and its focusable children under the same ID.
             Page::Settings => Some(
                 settings(view, cx)
                     .with_animation(
@@ -1938,6 +1940,18 @@ pub fn body(view: &MediaApp, available: f32, cx: &Context<MediaApp>) -> Div {
 #[cfg(test)]
 mod library_layout_tests {
     use super::*;
+
+    #[test]
+    fn library_art_reuses_one_image_per_design() {
+        let music = gradient_art(Page::Music);
+        let videos = gradient_art(Page::Videos);
+        let playlists = gradient_art(Page::Playlists);
+        assert!(Arc::ptr_eq(&music, &gradient_art(Page::Music)));
+        assert!(Arc::ptr_eq(&videos, &gradient_art(Page::Videos)));
+        assert!(Arc::ptr_eq(&playlists, &gradient_art(Page::Playlists)));
+        assert!(!Arc::ptr_eq(&music, &videos));
+        assert!(!Arc::ptr_eq(&videos, &playlists));
+    }
 
     #[test]
     fn illustration_channels_keep_alpha_rounding_and_saturation() {

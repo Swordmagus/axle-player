@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible Axle Player problem
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Build identifier
+      description: Include the shell/build ID and backend if known.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, display scale, and selected backend.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: Numbered steps using generated or non-sensitive media.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed passwords, API keys, personal media, and private logs.
+          required: true

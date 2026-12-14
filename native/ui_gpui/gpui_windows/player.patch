@@ -1765,7 +1765,7 @@ index d7511dc..fcefc50 100644
          lparam: LPARAM,
      ) -> Option<isize> {
          if wparam.0 != 0 {
-+            if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
++            if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize || wparam.0 == SPI_SETCLIENTAREAANIMATION.0 as usize {
 +                self.notify_color_changed();
 +            }
              self.state.click_state.system_update(wparam.0);

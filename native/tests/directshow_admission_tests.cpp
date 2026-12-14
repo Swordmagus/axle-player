@@ -164,6 +164,97 @@ void startupAudio() {
     std::puts("PASS injected initial audio fail, absent interface, ineffective level, silent graph and success");
 }
 
+void localPrefetch() {
+    struct Splitter {
+        DWORD packets = 350, mib = 256;
+        int calls = 0;
+        bool refuse = false;
+        DWORD GetMaxQueueSize() { return packets; }
+        DWORD GetMaxQueueMemSize() { return mib; }
+        HRESULT SetMaxQueueSize(DWORD value) {
+            ++calls;
+            if (refuse) return E_NOTIMPL;
+            packets = value;
+            return S_FALSE; // runtime-only LAV does not persist settings
+        }
+        HRESULT SetMaxQueueMemSize(DWORD value) {
+            ++calls;
+            if (refuse) return E_NOTIMPL;
+            mib = value;
+            return S_FALSE;
+        }
+    } settings;
+    configureLocalPrefetch(settings, false);
+    check(!settings.calls && settings.packets == 350 && settings.mib == 256, "no nonlocal prefetch change");
+    configureLocalPrefetch(settings, true);
+    check(settings.calls == 2 && settings.packets == 100 && settings.mib == 32, "fixed-drive runtime queue hints");
+    settings.packets = 80;
+    settings.mib = 8;
+    configureLocalPrefetch(settings, true);
+    check(settings.calls == 2 && settings.packets == 80 && settings.mib == 8, "strict limits never raised");
+    settings = {};
+    settings.refuse = true;
+    configureLocalPrefetch(settings, true);
+    check(settings.calls == 2 && settings.packets == 350 && settings.mib == 256, "refusal leaves splitters usable");
+    std::puts("PASS fixed-file splitter packet and per-pin MiB hints, stricter limits and refusal");
+}
+
+void indexedCaptions() {
+    using bitmap_subtitles::IndexedPicture;
+    text_subtitles::Timeline timeline;
+    timeline.select(0);
+    auto first = std::make_unique<IndexedPicture>(1280, 720);
+    const auto* header = &first->header;
+    std::uint8_t rows[] = {0, 1, 2, 0xff, 3, 2, 255, 0xff};
+    const std::uint32_t colors[] = {0x00123456, 0x33775511, 0x88765432, 0xffabcdef};
+    const auto* palette = reinterpret_cast<const std::uint8_t*>(colors);
+    check(!first->append(1279, 0, 3, 2, rows, 4, palette, 4) &&
+          !first->append(0, 0, 3, 2, rows, 2, palette, 4) &&
+          !first->append(0, 0, 3, 2, rows, SIZE_MAX, palette, 4) &&
+          !first->append(0, 0, 3, 2, rows, 4, palette, 257) &&
+          !first->append(0, 0, UINT32_MAX, 2, rows, 4, palette, 4), "bounded palette, rectangle and stride");
+    check(first->append(12, 31, 3, 2, rows, 4, palette, 4) && first->pixels() == 6,
+          "indexed rows exclude stride padding");
+    std::fill(std::begin(rows), std::end(rows), 0);
+    timeline.receive({1, 9, std::move(first)});
+    auto active = timeline.bitmapAt(2);
+    check(active && active->regions.size() == 1 && active->width == 1280 && active->height == 720 &&
+          active->regions[0].x == 12 && active->regions[0].y == 31 &&
+          active->regions[0].width == 3 && active->regions[0].height == 2, "placement and dimensions");
+    const std::vector<std::uint32_t> expected{colors[0], colors[1], colors[2], colors[3], colors[2], 0};
+    check(active->regions[0].bgra == expected, "exact BGRA and alpha, invalid palette entry transparent");
+    for (int i = 0; i < 10000; ++i) {
+        auto same = timeline.bitmapAt(2, active->serial);
+        check(same.get() == header && same->regions.empty(), "no new allocation or BGRA on unchanged cue");
+    }
+    timeline.receive({3, 9, {}});
+    check(!timeline.bitmapAt(4), "explicit clear overrides previous subtitle");
+    timeline.delay(2);
+    const auto previous = timeline.bitmapAt(4);
+    check(previous && previous->serial == active->serial && previous->regions[0].bgra == expected,
+          "reverse lookup and delay preserve the image");
+    timeline.flush();
+    check(!timeline.bitmapAt(4) && active->regions[0].bgra == expected, "flush preserves reader-owned pixels");
+    timeline.delay(0);
+    std::vector<std::uint8_t> plane(1024 * 1024, 3);
+    std::weak_ptr<const bitmap_subtitles::Picture> oldest, retained;
+    for (int i = 0; i < 13; ++i) {
+        auto image = std::make_unique<IndexedPicture>(1024, 1024);
+        auto* metadata = &image->header;
+        check(image->append(0, 0, 1024, 1024, plane.data(), 1024, palette, 4), "full indexed plane");
+        timeline.receive({double(i), double(i + 1), std::move(image)});
+        if (i == 0) oldest = timeline.bitmapAt(.5, metadata->serial);
+        if (i == 1) retained = timeline.bitmapAt(1.5, metadata->serial);
+        if (i == 11) check(!oldest.expired(), "12 Mi pixels retained");
+    }
+    check(oldest.expired() && !retained.expired(), "13th Mi pixel evicts exactly one image");
+    timeline.retire();
+    timeline.select(0);
+    timeline.receive(1, 9, L"late");
+    check(retained.expired() && !timeline.bitmapAt(2) && timeline.at(2).empty(), "retirement drains and seals cues");
+    std::puts("PASS indexed subtitles, exact alpha, no expansion on 10000 unchanged polls, 12 Mi pixels and retirement");
+}
+
 void captions(const std::filesystem::path& file) {
     using media::text_subtitles::Timeline;
     Timeline t;
@@ -201,5 +292,7 @@ int main(int argc, char** argv) {
     heldWorker();
     batchWarnings();
     startupAudio();
+    localPrefetch();
+    indexedCaptions();
     captions(argv[1]);
 }

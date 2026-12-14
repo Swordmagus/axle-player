@@ -2,6 +2,9 @@
 #include "audio_reference.h"
 #include "audio_endpoint.h"
 #include "local_read_policy.h"
+#include "vlc_video_policy.h"
+#include <cstdarg>
+#include <cstdio>
 #include "backend_runtime.h"
 #include "disc_input.h"
 #include "utf_conversion.h"
@@ -68,6 +71,9 @@ void retainProcessCore(HMODULE core) {
 struct VlcApi {
     HMODULE core = nullptr, library = nullptr;
     decltype(&::libvlc_dialog_set_callbacks) dialogs = nullptr;
+    decltype(&::libvlc_log_set) observe = nullptr;
+    decltype(&::libvlc_log_unset) unobserve = nullptr;
+    decltype(&::libvlc_video_get_size) dimensions = nullptr;
 #define VLC_FUNCTIONS(X) \
     X(libvlc_new) X(libvlc_release) X(libvlc_get_version) X(libvlc_errmsg) \
     X(libvlc_media_new_path) X(libvlc_media_new_location) X(libvlc_media_add_option) X(libvlc_media_release) \
@@ -119,6 +125,7 @@ struct VlcApi {
     void unload() noexcept {
         compatibleEqualizer=false;
         dialogs=nullptr;
+        observe=nullptr; unobserve=nullptr; dimensions=nullptr;
 #define CLEAR_EXPORT(symbol) symbol = nullptr;
         VLC_FUNCTIONS(CLEAR_EXPORT)
         VLC_EQUALIZER_FUNCTIONS(CLEAR_EXPORT)
@@ -144,6 +151,9 @@ struct VlcApi {
             VLC_EQUALIZER_FUNCTIONS(LOAD_OPTIONAL_EXPORT)
 #undef LOAD_OPTIONAL_EXPORT
             dialogs = reinterpret_cast<decltype(dialogs)>(GetProcAddress(library, "libvlc_dialog_set_callbacks"));
+            observe = reinterpret_cast<decltype(observe)>(GetProcAddress(library, "libvlc_log_set"));
+            unobserve = reinterpret_cast<decltype(unobserve)>(GetProcAddress(library, "libvlc_log_unset"));
+            dimensions = reinterpret_cast<decltype(dimensions)>(GetProcAddress(library, "libvlc_video_get_size"));
             compatibleEqualizer=hasCompatibleEqualizer();
         } catch (...) {
             // A later Open must retry from a clean state, never call a partially resolved API.
@@ -177,6 +187,43 @@ struct VlcBackend::Impl {
     libvlc_media_player_t* player = nullptr;
     int interactiveMenu = -1;
     bool bluray = false;
+    bool requestScaler = false, watching = false;
+    HWND outputWindow = nullptr;
+    vlc_video::Evidence evidence;
+    std::atomic<unsigned> rendererFlags{};
+    ULONGLONG nextOutputCheck = 0;
+    // Callback threads may run during player teardown. Only touch the atomic
+    // evidence object until log_unset synchronizes all outstanding calls.
+    static void videoLog(void* cookie, int, const libvlc_log_t*, const char* format, va_list args) noexcept {
+        if (!cookie || !format) return;
+        const std::string_view pattern(format);
+        if (pattern != "Using %s for hardware decoding" && pattern != "Using pixel format %s for chroma %4.4s" &&
+            pattern != "Using %s scaler with %s output") {
+            static_cast<vlc_video::Evidence*>(cookie)->observe(pattern);
+            return;
+        }
+        char message[320]{};
+        va_list copy;
+        va_copy(copy, args);
+        const int count = std::vsnprintf(message, sizeof(message), format, copy);
+        va_end(copy);
+        if (count > 0 && size_t(count) < sizeof(message))
+            static_cast<vlc_video::Evidence*>(cookie)->observe({message,size_t(count)});
+    }
+    void refreshRenderer() {
+        if (!watching || !player) return;
+        const auto now = GetTickCount64();
+        if (now < nextOutputCheck) return;
+        unsigned width{}, height{};
+        if (api.dimensions(player, 0, &width, &height) || !api.libvlc_media_player_is_seekable(player)) {
+            rendererFlags.store(0);
+            nextOutputCheck = now + 500;
+            return;
+        }
+        const auto flags = evidence.status(requestScaler, vlc_video::display(outputWindow).superResolution, width, height);
+        rendererFlags.store(flags);
+        nextOutputCheck = now + 2000;
+    }
     std::mutex discErrorMutex;
     std::wstring discError;
     // Keep libbluray's first specific failure (including a Java fallback
@@ -216,13 +263,19 @@ struct VlcBackend::Impl {
     }
     void releaseAll() {
         releasePlayer();
+        if (watching && instance) api.unobserve(instance);
+        watching = false;
+        outputWindow = nullptr;
+        rendererFlags.store(0);
+        nextOutputCheck = 0;
+        evidence.reset();
         if (bluray && instance && api.dialogs) api.dialogs(instance, nullptr, nullptr);
         if (instance) api.libvlc_release(std::exchange(instance, nullptr));
         bluray = false;
         std::lock_guard lock(discErrorMutex);
         discError.clear();
     }
-    void ensureInstance(bool camera) {
+    void ensureInstance(bool camera, bool compact, bool inspectRenderer) {
         if (instance) return;
         // VLC reads additional plugin roots from its process environment.
         // The normal isolated worker receives a clean copy. Do not mutate a
@@ -239,18 +292,25 @@ struct VlcBackend::Impl {
             // File modification times may differ after materializing its private cache.
             , "--no-plugins-scan"
 #endif
-            , nullptr, nullptr
+            , nullptr, nullptr, nullptr, nullptr
         };
         // VLC 3 set_hwnd() later clears per-player hw/vout overrides (lib/media_player.c:1222).
         // These are instance defaults; actual embedded output is selected by VLC's module loader.
-        int argc = static_cast<int>(std::size(arguments)) - 2;
+        int argc = static_cast<int>(std::size(arguments)) - 4;
         // VLC 3 otherwise inserts its own binaural effect when mmdevice
         // detects headphones. Use the ordinary matrix on stereo headsets.
         if (audio_endpoint::stereoHeadphones()) arguments[argc++] = "--stereo-mode=1";
         if (camera) arguments[argc++] = "--dshow-adev=none";
+        if (compact) arguments[argc++] = "--avcodec-threads=2";
+        const bool observable = inspectRenderer && api.observe && api.unobserve && api.dimensions;
+        if (requestScaler && observable) arguments[argc++] = "--d3d11-upscale-mode=super";
         instance = api.libvlc_new(argc, arguments);
         if (!instance) throw std::runtime_error(utf8(api.error(L"VLC initialization failed.")));
         version = wide(api.libvlc_get_version());
+        if (observable) {
+            api.observe(instance, videoLog, &evidence);
+            watching = true;
+        }
     }
     void applySeek() {
         if (!std::isfinite(pendingSeek.load()) || !player || !api.libvlc_media_player_is_seekable(player)) return;
@@ -293,7 +353,10 @@ struct VlcBackend::Impl {
             const bool desktop = path == disc::previewLocation(2);
             const auto optical = disc::opticalAddress(path);
             bluray = path.starts_with(L"bluray:///");
-            ensureInstance(camera);
+            const bool local = local_read::boundedPrefetch(path);
+            const auto display = local ? vlc_video::display(video) : vlc_video::Display{};
+            outputWindow = video;
+            ensureInstance(camera, vlc_video::compactTransport(path,local,display), display.superResolution);
             if (bluray && api.dialogs) {
                 libvlc_dialog_cbs callbacks{};
                 callbacks.pf_display_error = discDialog;
@@ -318,7 +381,7 @@ struct VlcBackend::Impl {
             if (!trackOption.empty()) api.libvlc_media_add_option(media, trackOption.c_str());
             if (camera) api.libvlc_media_add_option(media, ":dshow-adev=none");
             if (desktop) api.libvlc_media_add_option(media, ":screen-fps=15");
-            if (local_read::boundedPrefetch(path)) {
+            if (local) {
                 api.libvlc_media_add_option(media, local_read::bufferOption);
                 api.libvlc_media_add_option(media, local_read::readOption);
             }
@@ -396,6 +459,13 @@ VlcBackend::VlcBackend(std::filesystem::path runtime) : impl_(std::make_unique<I
 VlcBackend::~VlcBackend() { shutdown(); }
 const wchar_t* VlcBackend::id() const { return L"vlc"; }
 const wchar_t* VlcBackend::name() const { return L"VLC"; }
+bool VlcBackend::prepareRtx(bool enable) {
+    std::lock_guard lock(impl_->nativeMutex);
+    if (impl_->instance || impl_->openingNative.load()) return false;
+    impl_->requestScaler = enable;
+    return true;
+}
+std::uint32_t VlcBackend::rtxStatus() const { return impl_->rendererFlags.load(); }
 bool VlcBackend::open(const std::wstring& path, HWND video, HWND, std::wstring& error) {
     error.clear();
     openingOrigin_ = {};
@@ -480,6 +550,7 @@ Snapshot VlcBackend::poll() {
     if (currentVolume >= 0) state.volume = audio_reference::fromVlc(currentVolume, impl_->desiredVolume.load());
     if (currentMute >= 0) state.muted = currentMute != 0;
     if (currentRate > 0) state.rate = currentRate;
+    if (state.status == Status::playing || state.status == Status::paused) impl_->refreshRenderer();
     if (impl_->bluray) {
         std::lock_guard detail(impl_->discErrorMutex);
         if (!impl_->discError.empty()) state.error = impl_->discError;

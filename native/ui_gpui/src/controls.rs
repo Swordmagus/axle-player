@@ -1066,17 +1066,16 @@ fn transport(
             let volume_visible = columns >= 2 && layout.shows(TransportLayout::VOLUME);
             let languages_visible =
                 columns >= 2 + (if windows { 2 } else { 0 }) + usize::from(volume_visible);
-            let rtx = view.engine == Engine::MpcNative && view.state.ready()
-                && view.state.supports(Capability::RtxAvailable);
             let configured = view.state.supports(Capability::RtxConfigured);
             let requested = view.state.supports(Capability::RtxRequested);
+            let toggle = vsr_toggle(view.state.generation, configured, requested);
+            let rtx = command_available(view, toggle);
             let rtx_columns = 3 + (if windows { 2 } else { 0 }) + usize::from(volume_visible);
             row.when(rtx && columns >= rtx_columns, |row| {
-                let label = if configured { "Disable NVIDIA RTX Video Super Resolution" }
+                let label = if configured || requested { "Disable NVIDIA RTX Video Super Resolution" }
                     else { "Enable NVIDIA RTX Video Super Resolution" };
                 let p = view.palette();
-                row.child(ui_button("rtx-vsr", label,
-                    Command::Rtx(view.state.generation, !configured), true, cx)
+                row.child(ui_button("rtx-vsr", label, toggle, true, cx)
                     .w(px(40.0)).mx(px(2.0)).flex_none()
                     .when(configured && requested, |b| b.bg(rgba(p.surface)).text_color(rgb(p.accent)))
                     .text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).child("VSR"))
@@ -1704,52 +1703,223 @@ fn library(
         })
 }
 
-/// Shared presentation and admission record. The action includes the track or
-/// library row identity, while the pane supplies the invocation revision.
+// A stopped item can be replayed. Only a playing or paused, non-retired
+// graph can accept commands targeting its streams or renderer.
+#[derive(Clone, Copy)]
+struct PlaybackMenu {
+    generation: u64,
+    engine: Engine,
+    media: bool,
+    queued: bool,
+    ready: bool,
+    opening: bool,
+    seek: bool,
+    video: bool,
+    disc: bool,
+}
+
+impl PlaybackMenu {
+    fn from_view(view: &MediaApp) -> Self {
+        let state = &view.state;
+        Self {
+            generation: state.generation,
+            engine: view.engine,
+            media: view.current.is_some(),
+            queued: !view.queue.is_empty(),
+            ready: state.ready() && !state.retired(),
+            opening: state.opening() && !state.retired(),
+            seek: state.can_seek(),
+            video: state.extent != 0
+                || view.current.as_deref().and_then(media_extension) == Some(true),
+            disc: view.disc,
+        }
+    }
+
+    fn blocked(self, action: Command, supports: impl Fn(Capability) -> bool) -> Option<&'static str> {
+        use Command as C;
+        if let C::Rtx(owner, _) | C::SelectTrack(owner, ..) = action
+            && owner != self.generation
+        {
+            return Some(SESSION_CHANGED);
+        }
+        // These actions can be meaningful before a graph exists or after it
+        // retires. In particular Stop may cancel an opening and Play can replay.
+        match action {
+            C::PlayPause if self.opening => return Some("Wait for the current file to finish opening."),
+            C::PlayPause => return (!self.media && !self.queued).then_some("Open media or add a queue item."),
+            C::Native(Action::Stop, _) => return (!(self.media && (self.ready || self.opening)))
+                .then_some("Nothing is playing or opening."),
+            C::Properties | C::ShowPlaying => return (!self.media).then_some("Open media first."),
+            C::CaptionStyle(_) | C::Submenu(Menu::SubtitleStyles) => return (self.engine != Engine::MpcNative)
+                .then_some("Text subtitle styles require the native MPC engine."),
+            C::CastUnavailable => return Some("Casting is unavailable in this build."),
+            _ => {}
+        }
+
+        let feature = match action {
+            C::Equalizer => Some(Capability::Equalizer),
+            C::SaveSnapshot => Some(Capability::Snapshot),
+            C::SubtitleFile => Some(Capability::ExternalSubtitles),
+            C::Native(Action::NextFrame, _) => Some(Capability::FrameStep),
+            C::Native(Action::PreviousChapter | Action::NextChapter, _)
+            | C::Submenu(Menu::Chapters) | C::Navigate(NavigationKind::Chapter, _) => Some(Capability::Chapters),
+            C::Native(Action::RendererSettings, _) => {
+                if !self.video { return Some("Open a video to adjust its renderer."); }
+                Some(Capability::RendererSettings)
+            }
+            C::Rtx(..) => {
+                if !matches!(self.engine, Engine::Vlc | Engine::MpcNative) {
+                    return Some("RTX Video Super Resolution requires VLC or the native MPC engine.");
+                }
+                Some(Capability::RtxAvailable)
+            }
+            C::Submenu(Menu::SubtitleTiming) | C::EnterDelay(DelayTarget::Subtitle)
+            | C::TimingDelay(DelayTarget::Subtitle, _) => Some(Capability::TimingDelays),
+            C::Submenu(Menu::AudioTiming) | C::EnterDelay(DelayTarget::Audio)
+            | C::TimingDelay(DelayTarget::Audio, _) => {
+                if self.engine == Engine::MpcNative { return Some("This engine cannot adjust audio timing."); }
+                Some(Capability::TimingDelays)
+            }
+            C::GoTo | C::AddBookmark | C::SeekBookmark(_) | C::Submenu(Menu::Bookmarks)
+            | C::Native(Action::Back10 | Action::Forward30 | Action::Seek, _)
+            | C::Loop(LoopAction::SetStart | LoopAction::SetEnd) => {
+                if !self.seek { return Some("This source cannot seek."); }
+                None
+            }
+            C::Submenu(Menu::Disc | Menu::DiscTitles)
+            | C::Navigate(NavigationKind::Title | NavigationKind::DiscMenu, _) => {
+                if !self.disc { return Some("Open a disc first."); }
+                None
+            }
+            C::VolumeDelta(_) | C::Native(Action::Rate, _) | C::Navigate(NavigationKind::VideoTrack, _)
+            | C::SelectTrack(..)
+            | C::Submenu(Menu::Speed | Menu::AudioTracks | Menu::SubtitleTracks | Menu::VideoTracks) => None,
+            _ => return None,
+        };
+        if !self.media || !self.ready {
+            return Some("Wait for media to be playing or paused.");
+        }
+        feature.filter(|&cap| !supports(cap)).map(|_| "The current playback engine or source lacks this feature.")
+    }
+}
+
+const SESSION_CHANGED: &str = "The media changed. Reopen this menu.";
+
+// A pending request can already be withdrawn. Only the renderer's confirmation
+// sets the menu check mark, even if the driver has not acted on a request yet.
+fn vsr_toggle(generation: u64, configured: bool, requested: bool) -> Command {
+    Command::Rtx(generation, !(configured || requested))
+}
+
+pub(super) fn command_available(view: &MediaApp, action: Command) -> bool {
+    use crate::open_media::{Action::Show, Tab};
+    match action {
+        Command::OpenNetwork => view.options.engines.contains(&Engine::Vlc),
+        Command::OpenDvd | Command::Media(Show(Tab::Disc)) => view.route_for(crate::SourceKind::Dvd).is_some(),
+        Command::Media(Show(Tab::Capture)) => view.route_for(crate::SourceKind::Capture).is_some(),
+        _ => PlaybackMenu::from_view(view).blocked(action, |cap| view.state.supports(cap)).is_none(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuRole {
+    Action,
+    Submenu,
+    Choice,
+    Toggle,
+}
+
+/// The pane revision rejects events from a dismissed menu. The media owner
+/// independently rejects commands captured before the current playback session.
 pub(crate) struct MenuEntry {
     pub label: SharedString,
     pub shortcut: &'static str,
     pub action: Command,
     pub separator: bool,
     checked: bool,
-    choice: bool,
+    role: MenuRole,
+    owner: Option<u64>,
     disabled: Option<&'static str>,
 }
 
 impl MenuEntry {
+    pub(super) fn new(menu: Menu, label: impl Into<SharedString>, shortcut: &'static str,
+                      action: Command, enabled: bool) -> Self {
+        use Command as C;
+        let role = match action {
+            C::Submenu(_) => MenuRole::Submenu,
+            C::SelectTrack(..) | C::CaptionStyle(_) | C::LibrarySort(_) | C::ShowFolder(_)
+            | C::Engine(_) | C::Native(Action::Rate, _)
+            | C::Navigate(NavigationKind::Title | NavigationKind::Chapter | NavigationKind::VideoTrack, _) => MenuRole::Choice,
+            C::Rtx(..) | C::Pin => MenuRole::Toggle,
+            _ => MenuRole::Action,
+        };
+        Self {
+            label: label.into(), shortcut, action, role, checked: false,
+            separator: menu_separator(menu, action),
+            owner: match action {
+                C::Rtx(generation, _) | C::SelectTrack(generation, ..) => Some(generation),
+                _ => None,
+            },
+            disabled: (!enabled).then_some(match action {
+                C::OpenNetwork => "Open network streams in the full player with VLC.",
+                C::SelectTrack(..) | C::Submenu(Menu::AudioTracks | Menu::SubtitleTracks) => "No matching tracks are available.",
+                _ => "Unavailable for the current source or player.",
+            }),
+        }
+    }
+
+    pub(super) fn checked(mut self, value: bool) -> Self {
+        self.checked = value;
+        self
+    }
+
+    fn bind(&mut self, session: u64, state: PlaybackMenu, supports: impl Fn(Capability) -> bool) {
+        use Command as C;
+        if matches!(self.action,
+            C::PlayPause | C::Native(Action::Stop | Action::Seek | Action::Back10 | Action::Forward30 |
+                Action::NextFrame | Action::Rate | Action::PreviousChapter | Action::NextChapter |
+                Action::RendererSettings, _) | C::Rtx(..) | C::SelectTrack(..) | C::Navigate(..)
+            | C::TimingDelay(..) | C::EnterDelay(_) | C::GoTo | C::Equalizer | C::SaveSnapshot | C::SubtitleFile
+            | C::Loop(_) | C::AddBookmark | C::SeekBookmark(_) | C::ClearBookmarks | C::Properties
+            | C::Submenu(Menu::Speed | Menu::Bookmarks | Menu::AbRepeat | Menu::AudioTiming |
+                Menu::SubtitleTiming | Menu::AudioTracks | Menu::SubtitleTracks | Menu::VideoTracks |
+                Menu::DiscTitles | Menu::Disc | Menu::Chapters | Menu::Advanced)
+        ) {
+            self.owner.get_or_insert(session);
+            if session != state.generation {
+                self.disabled = Some(SESSION_CHANGED);
+                return;
+            }
+        }
+        self.disabled = state.blocked(self.action, supports).or(self.disabled);
+    }
+
     pub fn enabled(&self) -> bool { self.disabled.is_none() }
 
     pub fn invocation(&self, generation: u64) -> Option<Command> {
-        if let Command::SelectTrack(owner, ..) = self.action && owner != generation { return None; }
+        if self.owner.is_some_and(|owner| owner != generation) { return None; }
         self.enabled().then_some(self.action)
     }
 }
 
 pub(crate) fn menu_rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
-    build_menu(view, menu, full).into_iter().map(|(label, shortcut, action, enabled)| {
-        let disabled = if enabled { None } else { Some(match action {
-            Command::OpenNetwork => "Open network streams in the full player with VLC.",
-            Command::CastUnavailable => "Casting is unavailable in this build.",
-            _ => "Unavailable for the current source or player.",
-        }) };
-        MenuEntry {
-            label, shortcut, action, disabled,
-            separator: menu_separator(menu, action),
-            checked: shortcut == "✓",
-            choice: matches!(action, Command::SelectTrack(..) | Command::CaptionStyle(_)),
-        }
-    }).collect()
+    let mut rows = build_menu(view, menu, full);
+    let state = PlaybackMenu::from_view(view);
+    for row in &mut rows {
+        row.bind(view.menu_session, state, |cap| view.state.supports(cap));
+    }
+    rows
 }
 
 fn build_menu(
     view: &MediaApp,
     menu: Menu,
     full: bool,
-) -> Vec<(SharedString, &'static str, Command, bool)> {
+) -> Vec<MenuEntry> {
     use Command as C;
     let has_media = view.current.is_some();
     let can_play = has_media || !view.queue.is_empty();
-    let ready = view.state.ready();
     let supports = |feature| view.state.supports(feature);
     let resume_label = if view.state.playing() {
         "Pause"
@@ -1763,15 +1933,8 @@ fn build_menu(
     } else {
         "Fullscreen"
     };
-    let row = |label: &'static str, keys, action, enabled| (label.into(), keys, action, enabled);
-    let style_menu = || {
-        row(
-            "Subtitle styles (MPC text)",
-            "›",
-            C::Submenu(Menu::SubtitleStyles),
-            view.engine == Engine::MpcNative,
-        )
-    };
+    let row = |label: &'static str, keys, action, enabled| MenuEntry::new(menu, label, keys, action, enabled);
+    let style_menu = || row("Subtitle styles (MPC text)", "", C::Submenu(Menu::SubtitleStyles), true);
     let tracks = |kind| {
         view.navigation
             .as_ref()
@@ -1780,12 +1943,8 @@ fn build_menu(
                     .tracks(kind)
                     .iter()
                     .map(|track| {
-                        (
-                            track.label.clone().into(),
-                            if track.selected { "✓" } else { "" },
-                            C::Navigate(kind, track.id),
-                            true,
-                        )
+                        MenuEntry::new(menu, track.label.clone(), "", C::Navigate(kind, track.id), true)
+                            .checked(track.selected)
                     })
                     .collect()
             })
@@ -1834,7 +1993,7 @@ fn build_menu(
                 rows.extend([
                     row(
                         "Open recent media",
-                        "›",
+                        "",
                         C::Submenu(Menu::Recent),
                         !view.recent.is_empty(),
                     ),
@@ -1844,7 +2003,7 @@ fn build_menu(
                         C::SavePlaylist,
                         !view.queue.is_empty(),
                     ),
-                    row("Media properties", "", C::Properties, has_media),
+                    row("Media properties", "", C::Properties, true),
                     row("Exit", "", C::Close, true),
                 ]);
             }
@@ -1855,70 +2014,30 @@ fn build_menu(
             .iter()
             .take(20)
             .enumerate()
-            .map(|(index, path)| (media_title(path), "", C::OpenRecent(index), true))
+            .map(|(index, path)| MenuEntry::new(menu, media_title(path), "", C::OpenRecent(index), true))
             .collect(),
         Menu::Playback => vec![
-            row(resume_label, "Space", C::PlayPause, can_play),
-            row("Stop", "", C::Native(Action::Stop, 0.0), has_media),
+            row(resume_label, "Space", C::PlayPause, true),
+            row("Stop", "", C::Native(Action::Stop, 0.0), true),
             row("Previous", "", C::Previous, view.can_previous()),
             row("Next", "", C::Next, view.can_next()),
-            row(
-                "Back 10 seconds",
-                "←",
-                C::Native(Action::Back10, 0.0),
-                view.state.can_seek(),
-            ),
-            row(
-                "Forward 30 seconds",
-                "→",
-                C::Native(Action::Forward30, 0.0),
-                view.state.can_seek(),
-            ),
-            row("Go to time…", "Ctrl+G", C::GoTo, view.state.can_seek()),
-            row(
-                "Next frame",
-                "E",
-                C::Native(Action::NextFrame, 0.0),
-                ready && supports(Capability::FrameStep),
-            ),
-            row("Speed", "›", C::Submenu(Menu::Speed), has_media),
-            row(
-                "Bookmarks",
-                "›",
-                C::Submenu(Menu::Bookmarks),
-                view.state.can_seek(),
-            ),
+            row("Back 10 seconds", "←", C::Native(Action::Back10, 0.0), true),
+            row("Forward 30 seconds", "→", C::Native(Action::Forward30, 0.0), true),
+            row("Go to time…", "Ctrl+G", C::GoTo, true),
+            row("Next frame", "E", C::Native(Action::NextFrame, 0.0), true),
+            row("Speed", "", C::Submenu(Menu::Speed), true),
+            row("Bookmarks", "", C::Submenu(Menu::Bookmarks), true),
             row(
                 "A–B repeat",
-                "›",
+                "",
                 C::Submenu(Menu::AbRepeat),
                 view.state.can_seek() || view.loop_markers.has_start(),
             ),
-            row(
-                "Title",
-                "›",
-                C::Submenu(Menu::DiscTitles),
-                ready && view.disc,
-            ),
-            row(
-                "Chapter",
-                "›",
-                C::Submenu(Menu::Chapters),
-                ready && supports(Capability::Chapters),
-            ),
-            row("Disc menu", "›", C::Submenu(Menu::Disc), ready && view.disc),
-            row(
-                "Previous chapter",
-                "",
-                C::Native(Action::PreviousChapter, 0.0),
-                ready && supports(Capability::Chapters),
-            ),
-            row(
-                "Next chapter",
-                "",
-                C::Native(Action::NextChapter, 0.0),
-                ready && supports(Capability::Chapters),
-            ),
+            row("Title", "", C::Submenu(Menu::DiscTitles), true),
+            row("Chapter", "", C::Submenu(Menu::Chapters), true),
+            row("Disc menu", "", C::Submenu(Menu::Disc), true),
+            row("Previous chapter", "", C::Native(Action::PreviousChapter, 0.0), true),
+            row("Next chapter", "", C::Native(Action::NextChapter, 0.0), true),
             row(
                 if view.queue.shuffled() {
                     "Shuffle off"
@@ -1932,7 +2051,7 @@ fn build_menu(
             row("Cycle repeat mode", "", C::Repeat, can_play),
             row(
                 "Advanced controls",
-                "›",
+                "",
                 C::Submenu(Menu::Advanced),
                 has_media,
             ),
@@ -1942,19 +2061,14 @@ fn build_menu(
                 .current
                 .as_ref()
                 .and_then(|path| view.bookmarks.get(path));
-            let mut rows = vec![row(
-                "Add bookmark",
-                "",
-                C::AddBookmark,
-                view.state.can_seek(),
-            )];
+            let mut rows = vec![row("Add bookmark", "", C::AddBookmark, true)];
             if let Some(bookmarks) = bookmarks {
                 rows.extend(bookmarks.iter().map(|seconds| {
-                    (
-                        clock(*seconds).into(),
+                    MenuEntry::new(
+                        menu, clock(*seconds),
                         "",
                         C::SeekBookmark(*seconds),
-                        view.state.can_seek(),
+                        true,
                     )
                 }));
                 rows.push(row(
@@ -1969,28 +2083,27 @@ fn build_menu(
         Menu::AbRepeat => {
             let markers = view.loop_markers;
             vec![
-                (
+                MenuEntry::new(
+                    menu,
                     if markers.has_start() {
                         format!("Set A  {}", clock(markers.start))
                     } else {
                         "Set A".into()
-                    }
-                    .into(),
+                    },
                     "",
                     C::Loop(LoopAction::SetStart),
-                    view.state.can_seek(),
+                    true,
                 ),
-                (
+                MenuEntry::new(
+                    menu,
                     if markers.active() {
                         format!("Set B  {}", clock(markers.end))
                     } else {
                         "Set B".into()
-                    }
-                    .into(),
+                    },
                     "",
                     C::Loop(LoopAction::SetEnd),
-                    view.state.can_seek()
-                        && markers.has_start()
+                    markers.has_start()
                         && view.state.position > markers.start,
                 ),
                 row(
@@ -2002,81 +2115,43 @@ fn build_menu(
             ]
         }
         Menu::Audio => vec![
-            row("Audio track", "›", C::Submenu(Menu::AudioTracks), has_media),
-            row(
-                "Equalizer",
-                "",
-                C::Equalizer,
-                ready && supports(Capability::Equalizer),
-            ),
-            row(
-                "Synchronization…",
-                "›",
-                C::Submenu(Menu::AudioTiming),
-                DelayTarget::Audio.available(view.engine, &view.state),
-            ),
+            row("Audio track", "", C::Submenu(Menu::AudioTracks), view.menu_tracks.iter().any(|(audio, _)| *audio)),
+            row("Equalizer", "", C::Equalizer, true),
+            row("Synchronization…", "", C::Submenu(Menu::AudioTiming), true),
             row("Increase volume", "↑", C::VolumeDelta(5), true),
             row("Decrease volume", "↓", C::VolumeDelta(-5), true),
             row(mute_label, "M", mute, true),
         ],
         Menu::Video => {
             let mut rows = vec![
-            row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
-            row(full_label, "F11", C::Fullscreen, true),
-            row(
-                "Save video snapshot…",
-                "",
-                C::SaveSnapshot,
-                ready && supports(Capability::Snapshot),
-            ),
-            row(
-                "Renderer settings…",
-                "",
-                C::Native(Action::RendererSettings, 0.0),
-                supports(Capability::RendererSettings),
-            ),
+                row("Video track", "", C::Submenu(Menu::VideoTracks), true),
+                row(full_label, "F11", C::Fullscreen, true),
+                row("Save video snapshot…", "", C::SaveSnapshot, true),
+                row("Renderer settings…", "", C::Native(Action::RendererSettings, 0.0), true),
             ];
-            if view.engine == Engine::MpcNative && supports(Capability::RtxAvailable) {
-                let on = view.state.supports(Capability::RtxConfigured);
-                rows.push(row("NVIDIA RTX Video Super Resolution", if on { "✓" } else { "" },
-                    C::Rtx(view.state.generation, !on), true));
+            let configured = supports(Capability::RtxConfigured);
+            let toggle = vsr_toggle(view.menu_session, configured, supports(Capability::RtxRequested));
+            if command_available(view, toggle) {
+                rows.push(row("NVIDIA RTX Video Super Resolution", "", toggle, true).checked(configured));
             }
             rows
         }
         Menu::Subtitle => vec![
-            row(
-                "Add subtitle file…",
-                "",
-                C::SubtitleFile,
-                ready && supports(Capability::ExternalSubtitles),
-            ),
+            row("Add subtitle file…", "", C::SubtitleFile, true),
             row(
                 "Subtitle track",
-                "›",
+                "",
                 C::Submenu(Menu::SubtitleTracks),
-                has_media,
+                view.menu_tracks.iter().any(|(audio, _)| !audio),
             ),
-            row(
-                "Synchronization…",
-                "›",
-                C::Submenu(Menu::SubtitleTiming),
-                DelayTarget::Subtitle.available(view.engine, &view.state),
-            ),
+            row("Synchronization…", "", C::Submenu(Menu::SubtitleTiming), true),
             style_menu(),
         ],
         Menu::SubtitleStyles => CaptionStyle::ALL
             .into_iter()
             .map(|style| {
-                row(
-                    style.label(),
-                    if style == view.appearance.captions {
-                        "✓"
-                    } else {
-                        ""
-                    },
-                    C::CaptionStyle(style),
-                    view.engine == Engine::MpcNative,
-                )
+                row(style.label(), "", C::CaptionStyle(style), true)
+                    .checked(style == view.appearance.captions)
             })
             .collect(),
         Menu::SubtitleTiming | Menu::AudioTiming => {
@@ -2092,17 +2167,15 @@ fn build_menu(
                 view.subtitle_delay
             };
             let delay = requested.unwrap_or(0);
-            let enabled = view.menu_session == view.state.generation
-                && target.available(view.engine, &view.state);
             let adjust = |next| C::TimingDelay(target, next);
             vec![
-                (
+                MenuEntry::new(
+                    menu,
                     requested
                         .map_or_else(
                             || "No delay requested".to_string(),
                             |ms| format!("Last requested  {ms} ms"),
-                        )
-                        .into(),
+                        ),
                     "",
                     adjust(0),
                     false,
@@ -2111,30 +2184,28 @@ fn build_menu(
                     "50 ms earlier",
                     "",
                     adjust(delay.saturating_sub(50)),
-                    enabled && delay.checked_sub(50).is_some(),
+                    delay.checked_sub(50).is_some(),
                 ),
                 row(
                     "50 ms later",
                     "",
                     adjust(delay.saturating_add(50)),
-                    enabled && delay.checked_add(50).is_some(),
+                    delay.checked_add(50).is_some(),
                 ),
-                row("Reset timing", "", adjust(0), enabled),
-                row("Enter delay…", "", C::EnterDelay(target), enabled),
+                row("Reset timing", "", adjust(0), true),
+                row("Enter delay…", "", C::EnterDelay(target), true),
             ]
         }
         Menu::Tools => vec![
-            row("Equalizer", "", C::Equalizer, ready && supports(Capability::Equalizer)),
-            row("Audio synchronization", "›", C::Submenu(Menu::AudioTiming),
-                DelayTarget::Audio.available(view.engine, &view.state)),
-            row("Subtitle synchronization", "›", C::Submenu(Menu::SubtitleTiming),
-                DelayTarget::Subtitle.available(view.engine, &view.state)),
-            row("Media properties", "", C::Properties, has_media),
+            row("Equalizer", "", C::Equalizer, true),
+            row("Audio synchronization", "", C::Submenu(Menu::AudioTiming), true),
+            row("Subtitle synchronization", "", C::Submenu(Menu::SubtitleTiming), true),
+            row("Media properties", "", C::Properties, true),
             row("Settings", "", C::Page(Page::Settings), true),
         ],
         Menu::View => vec![
             row("Play queue", "", C::Page(Page::Queue), true),
-            row("Now playing", "", C::ShowPlaying, has_media),
+            row("Now playing", "", C::ShowPlaying, true),
             row(
                 if view.mini_player(full) {
                     "Exit mini player"
@@ -2145,14 +2216,9 @@ fn build_menu(
                 C::Mini,
                 has_media && !full,
             ),
-            row(
-                "Always on top",
-                if view.pinned { "✓" } else { "" },
-                C::Pin,
-                !full,
-            ),
-            row("Playback engine", "›", C::Submenu(Menu::Engine), true),
-            row("Tools", "›", C::Submenu(Menu::Tools), true),
+            row("Always on top", "", C::Pin, !full).checked(view.pinned),
+            row("Playback engine", "", C::Submenu(Menu::Engine), true),
+            row("Tools", "", C::Submenu(Menu::Tools), true),
             row("Bug reports", "", C::BugReports, true),
             row(
                 if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
@@ -2166,59 +2232,39 @@ fn build_menu(
         Menu::Speed => [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0]
             .into_iter()
             .map(|rate| {
-                (
-                    format!("{rate}×").into(),
-                    if rate == view.state.rate { "✓" } else { "" },
-                    C::Native(Action::Rate, rate),
-                    has_media,
-                )
+                MenuEntry::new(menu, format!("{rate}×"), "", C::Native(Action::Rate, rate), true)
+                    .checked(rate == view.state.rate)
             })
             .collect(),
         Menu::Engine => {
             let source = view.current_source();
-            let mut rows = vec![row("Automatic", if view.pinned_engine.is_none() { "✓" } else { "" },
-                C::Engine(None), view.automatic_for_current().is_some())];
-            rows.extend(view.options.engines.iter().copied().map(|engine| row(engine.label(),
-                if view.pinned_engine == Some(engine) { "✓" } else { "" },
-                C::Engine(Some(engine)), source.accepts(engine))));
+            let mut rows = vec![row("Automatic", "", C::Engine(None), view.automatic_for_current().is_some())
+                .checked(view.pinned_engine.is_none())];
+            rows.extend(view.options.engines.iter().copied().map(|engine| {
+                row(engine.label(), "", C::Engine(Some(engine)), source.accepts(engine))
+                    .checked(view.pinned_engine == Some(engine))
+            }));
             rows
         }
         Menu::LibrarySort => Sort::ALL
             .into_iter()
             .map(|sort| {
-                row(
-                    sort.label(),
-                    if sort == view.browser.sort { "✓" } else { "" },
-                    C::LibrarySort(sort),
-                    true,
-                )
+                row(sort.label(), "", C::LibrarySort(sort), true).checked(sort == view.browser.sort)
             })
             .collect(),
-        Menu::LibraryFolders => std::iter::once(row(
-            "All folders",
-            if view.browser.folder.is_none() {
-                "✓"
-            } else {
-                ""
-            },
-            C::ShowFolder(None),
-            true,
-        ))
+        Menu::LibraryFolders => std::iter::once(
+            row("All folders", "", C::ShowFolder(None), true).checked(view.browser.folder.is_none())
+        )
         .chain(
             view.browser.data.locations[1]
                 .iter()
                 .enumerate()
                 .map(|(index, path)| {
-                    (
-                        path.to_string_lossy().into_owned().into(),
-                        if view.browser.folder.as_ref() == Some(path) {
-                            "✓"
-                        } else {
-                            ""
-                        },
+                    MenuEntry::new(
+                        menu, path.to_string_lossy().into_owned(), "",
                         C::ShowFolder(Some(view.browser.location_row(false, index))),
                         true,
-                    )
+                    ).checked(view.browser.folder.as_ref() == Some(path))
                 }),
         )
         .collect(),
@@ -2234,8 +2280,8 @@ fn build_menu(
                 .iter()
                 .enumerate()
                 .map(|(index, path)| {
-                    (
-                        media_title(path),
+                    MenuEntry::new(
+                        menu, media_title(path),
                         "",
                         C::AddSelectionToPlaylist(view.browser.playlist_row(index)),
                         true,
@@ -2280,7 +2326,7 @@ fn build_menu(
         | Menu::TransportAdvanced | Menu::OriginalTools => crate::transport_flyout::rows(view, menu, full),
         Menu::TitleOverflow => menu_bar::HEADINGS
             .iter()
-            .map(|h| row(h.label, "›", C::Submenu(h.menu), true))
+            .map(|h| row(h.label, "", C::Submenu(h.menu), true))
             .chain([row(
                 if view.show_menu_bar { "Hide menu bar" } else { "Show menu bar" },
                 "",
@@ -2289,15 +2335,10 @@ fn build_menu(
             )])
             .collect(),
         Menu::Advanced => vec![
-            row("Video track", "›", C::Submenu(Menu::VideoTracks), ready),
-            row("Title", "›", C::Submenu(Menu::DiscTitles), ready),
-            row("Chapter", "›", C::Submenu(Menu::Chapters), ready),
-            row(
-                "Disc menu",
-                "›",
-                C::Submenu(Menu::Disc),
-                has_disc_menu || view.disc,
-            ),
+            row("Video track", "", C::Submenu(Menu::VideoTracks), true),
+            row("Title", "", C::Submenu(Menu::DiscTitles), true),
+            row("Chapter", "", C::Submenu(Menu::Chapters), true),
+            row("Disc menu", "", C::Submenu(Menu::Disc), true),
             row(
                 "Open DVD folder…",
                 "",
@@ -2703,8 +2744,9 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                         |(index, item)| {
                             let enabled = item.enabled();
                             let MenuEntry { label, shortcut: keys, action: command, separator: has_separator,
-                                checked, choice, disabled } = item;
-                            let opens_submenu = matches!(command, Command::Submenu(_));
+                                checked, role, disabled, .. } = item;
+                            let opens_submenu = role == MenuRole::Submenu;
+                            let choice = matches!(command, Command::SelectTrack(..) | Command::CaptionStyle(_));
                             let icon = if checked && (!choice || matches!(group, Menu::AudioTracks | Menu::SubtitleTracks)) {
                                 Some("\u{e73e}")
                             } else {
@@ -2743,8 +2785,9 @@ pub(super) fn paint_flyout_panel(view: &MediaApp, spec: &crate::transport_flyout
                                     })
                                     .when(palette.high_contrast, |item| item.opacity(1.0).text_color(rgb(row_ink)))
                                     .when(group == menu && selected == Some(index), |row| row.aria_active_descendant())
-                                    .when(choice, |item| {
-                                        item.role(Role::MenuItemRadio).aria_toggled(
+                                    .when(role == MenuRole::Choice, |item| item.role(Role::MenuItemRadio))
+                                    .when(matches!(role, MenuRole::Choice | MenuRole::Toggle), |item| {
+                                        item.aria_toggled(
                                             if checked {
                                                 gpui::Toggled::True
                                             } else {
@@ -3780,4 +3823,125 @@ pub(crate) fn player(
         .when_some(view.properties.as_ref(), |root, info| {
             root.child(fade_in(crate::dialogs::properties(view, info, height, cx), "properties-animation", cx))
         })
+}
+
+#[cfg(test)]
+mod menu_policy_tests {
+    use super::*;
+
+    fn playing(engine: Engine) -> PlaybackMenu {
+        PlaybackMenu {
+            generation: 12, engine, media: true, queued: false, ready: true,
+            opening: false, seek: true, video: true, disc: false,
+        }
+    }
+
+    fn entry(menu: Menu, action: Command, session: u64, state: PlaybackMenu, bits: u32) -> MenuEntry {
+        let mut row = MenuEntry::new(menu, "test", "", action, true);
+        row.bind(session, state, |cap| bits & cap as u32 != 0);
+        row
+    }
+
+    #[test]
+    fn no_file_opening_and_retirement_preserve_queue_play_stop_and_replay() {
+        let active = playing(Engine::Vlc);
+        let stopped = PlaybackMenu { ready: false, seek: false, ..active };
+        let empty = PlaybackMenu { media: false, ..stopped };
+        let opening = PlaybackMenu { opening: true, ..stopped };
+        let queued = PlaybackMenu { queued: true, ..empty };
+        let stop = Command::Native(Action::Stop, 0.0);
+        let accepts = |state: PlaybackMenu, action| state.blocked(action, |_| true).is_none();
+        assert!(!accepts(empty, Command::PlayPause));
+        assert!(accepts(queued, Command::PlayPause));
+        assert!(accepts(stopped, Command::PlayPause));
+        assert!(!accepts(opening, Command::PlayPause));
+        assert!(accepts(opening, stop));
+        assert!(!accepts(stopped, stop));
+        for state in [empty, opening, stopped, queued] {
+            for action in [Command::VolumeDelta(-5), Command::VolumeDelta(5), Command::Equalizer, Command::SaveSnapshot, Command::SubtitleFile,
+                Command::Submenu(Menu::Speed), Command::Native(Action::Rate, 1.25),
+                Command::Native(Action::NextFrame, 0.0), Command::Rtx(12, true),
+                Command::Native(Action::RendererSettings, 0.0), Command::GoTo,
+                Command::SelectTrack(12, Action::AudioTrack, 9)]
+            {
+                assert!(!accepts(state, action));
+            }
+        }
+    }
+
+    #[test]
+    fn title_overflow_and_direct_dispatch_agree_on_ready_state_capabilities() {
+        for engine in [Engine::Vlc, Engine::MpcNative] {
+            assert!(playing(engine).blocked(Command::VolumeDelta(5), |_| true).is_none());
+            assert!(playing(engine).blocked(Command::VolumeDelta(-5), |_| true).is_none());
+        }
+        // Playing and paused have the same ready predicate. Rate and seek
+        // remain distinct from optional backend capability flags.
+        let state = playing(Engine::Vlc);
+        for (command, feature) in [
+            (Command::Equalizer, Capability::Equalizer),
+            (Command::Native(Action::RendererSettings, 0.0), Capability::RendererSettings),
+            (Command::Native(Action::NextFrame, 0.0), Capability::FrameStep),
+            (Command::SubtitleFile, Capability::ExternalSubtitles),
+            (Command::SaveSnapshot, Capability::Snapshot),
+            (Command::Submenu(Menu::Chapters), Capability::Chapters),
+        ] {
+            for bits in [0, feature as u32] {
+                let direct = state.blocked(command, |cap| bits & cap as u32 != 0).is_none();
+                assert_eq!(direct, bits != 0);
+                for menu in [Menu::Overflow, Menu::Video, Menu::Tools, Menu::Playback] {
+                    let row = entry(menu, command, 12, state, bits);
+                    assert_eq!(row.enabled(), direct);
+                    assert_eq!(row.invocation(12).is_some(), direct);
+                    assert!(row.invocation(13).is_none());
+                }
+            }
+        }
+        let audio = PlaybackMenu { video: false, ..state };
+        assert!(audio.blocked(Command::Native(Action::RendererSettings, 0.0), |_| true).is_some());
+        assert!(state.blocked(Command::Native(Action::Rate, 1.5), |_| false).is_none());
+        assert!(state.blocked(Command::Native(Action::Back10, 0.0), |_| false).is_none());
+    }
+
+    #[test]
+    fn vsr_requires_current_session_hardware_support_and_a_compatible_renderer() {
+        assert!(matches!(vsr_toggle(12, false, false), Command::Rtx(12, true)));
+        assert!(matches!(vsr_toggle(12, false, true), Command::Rtx(12, false)));
+        assert!(matches!(vsr_toggle(12, true, true), Command::Rtx(12, false)));
+        assert!(matches!(vsr_toggle(12, true, false), Command::Rtx(12, false)));
+        for engine in Engine::ALL {
+            let state = playing(engine);
+            for enabled in [false, true] {
+                let action = Command::Rtx(12, enabled);
+                let bits = Capability::RtxAvailable as u32;
+                let row = entry(Menu::Video, action, 12, state, bits);
+                assert!(row.role == MenuRole::Toggle);
+                assert_eq!(row.enabled(), engine != Engine::Mpc);
+                assert!(row.invocation(13).is_none());
+                assert!(!entry(Menu::Video, action, 12, state, 0).enabled());
+                assert!(!entry(Menu::Video, action, 11, state, bits).enabled());
+                assert!(!entry(Menu::Video, Command::Rtx(11, enabled), 12, state, bits).enabled());
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_rows_and_session_snapshots_cannot_be_revived_by_capabilities() {
+        let state = playing(Engine::MpcNative);
+        let action = Command::SelectTrack(12, Action::SubtitleTrack, -1);
+        let mut off = MenuEntry::new(Menu::SubtitleTracks, "Off", "", action, false).checked(true);
+        off.bind(12, state, |_| true);
+        assert!(off.checked && off.role == MenuRole::Choice && off.shortcut.is_empty());
+        assert!(off.invocation(12).is_none());
+        for action in [
+            action, Command::Navigate(NavigationKind::VideoTrack, 5),
+            Command::TimingDelay(DelayTarget::Subtitle, -50), Command::SeekBookmark(23.0),
+        ] {
+            assert!(!entry(Menu::Playback, action, 11, state, u32::MAX).enabled());
+            assert!(entry(Menu::Playback, action, 12, state, u32::MAX).invocation(13).is_none());
+        }
+        assert!(!entry(Menu::Audio, Command::EnterDelay(DelayTarget::Audio), 12, state, u32::MAX).enabled());
+        assert!(entry(Menu::Subtitle, Command::EnterDelay(DelayTarget::Subtitle), 12, state, u32::MAX).enabled());
+        assert!(entry(Menu::Media, Command::OpenFiles, 11, state, 0).enabled());
+    }
 }

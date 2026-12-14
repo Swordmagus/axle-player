@@ -17,7 +17,7 @@ const SETTLE: Duration = Duration::from_millis(40);
 enum State {
     Queued,
     Running { epoch: u64, retry: bool },
-    Ready { millis: u64, modified: Option<SystemTime> },
+    Ready { millis: u64, modified: Option<SystemTime>, verified: bool },
     Failed { reason: Failure, retry_at: Option<Instant> },
 }
 
@@ -50,20 +50,29 @@ impl Durations {
             return;
         }
         // Running native calls still occupy both their path and a worker.
-        // Keep successful results only for paths with matching timestamps.
-        let mut old = std::mem::take(&mut self.entries);
+        // Verify in place. A fully warm library needs no second hash table,
+        // key moves or rehash of every cached path at each refresh.
+        let mut remaining = self.entries.len();
         for (path, modified) in files {
-            if let Some(State::Ready { modified: Some(old_time), .. }) = old.get(path)
+            if let Some(State::Ready { modified: Some(old_time), verified, .. }) = self.entries.get_mut(path)
+                && !*verified
                 && modified == Some(*old_time)
-                && let Some((path, entry)) = old.remove_entry(path)
             {
-                self.entries.insert(path, entry);
-                if old.is_empty() {
+                *verified = true;
+                remaining -= 1;
+                if remaining == 0 {
                     break;
                 }
             }
         }
-        self.entries.extend(old.into_iter().filter(|(_, state)| matches!(state, State::Running { .. })));
+        self.entries.retain(|_, state| match state {
+            State::Ready { verified, .. } => std::mem::take(verified),
+            State::Running { .. } => true,
+            _ => false,
+        });
+        if self.entries.capacity() > 4 * self.entries.len().max(MAX_VISIBLE) {
+            self.entries.shrink_to_fit();
+        }
     }
 
     // Coalesce fast scrolling before calling the synchronous native reader.
@@ -95,9 +104,15 @@ impl Durations {
             }
         }
         for (path, stamp) in &items {
-            let state = self.entries.entry(path.clone()).or_insert(State::Queued);
-            if matches!(state, State::Ready { modified, .. } if modified != stamp) {
-                *state = State::Queued;
+            match self.entries.get_mut(path) {
+                Some(state) => {
+                    if matches!(state, State::Ready { modified, .. } if modified != stamp) {
+                        *state = State::Queued;
+                    }
+                }
+                None => {
+                    self.entries.insert(path.clone(), State::Queued);
+                }
             }
         }
         self.visible = items;
@@ -152,7 +167,7 @@ impl Durations {
         }
         let duration = duration.filter(|&ms| ms > 0);
         let state = match duration {
-            Some(millis) => State::Ready { millis, modified },
+            Some(millis) => State::Ready { millis, modified, verified: false },
             None => State::Failed {
                 reason: Failure::DurationUnavailable,
                 retry_at: (!retry).then_some(now + BACKOFF),
@@ -169,6 +184,32 @@ mod tests {
 
     fn visible(names: &[&str]) -> Vec<(PathBuf, Option<SystemTime>)> {
         names.iter().map(|name| ((*name).into(), Some(SystemTime::UNIX_EPOCH))).collect()
+    }
+
+    #[test]
+    fn warm_refresh_rechecks_each_revision_and_releases_removed_library() {
+        let mut cache = Durations::default();
+        let stamp = Some(SystemTime::UNIX_EPOCH);
+        let files = (0..5_000).map(|n| PathBuf::from(format!("{n}.mka"))).collect::<Vec<_>>();
+        let now = Instant::now();
+        for group in files.chunks(MAX_VISIBLE) {
+            cache.viewport(group.iter().map(|path| (path.clone(), stamp)).collect());
+            while let Some((path, modified, _)) = cache.next(now) {
+                assert!(cache.finish(path, modified, Some(321), now));
+            }
+        }
+        let capacity = cache.entries.capacity();
+        for _ in 0..2 {
+            cache.refresh(files.iter().flat_map(|path| [(path.as_path(), stamp); 2]));
+            assert_eq!(cache.entries.capacity(), capacity);
+            assert!(files.iter().all(|path| cache.duration(path) == Some(321)));
+        }
+        cache.refresh([(files[0].as_path(), None), (files[1].as_path(), stamp)].into_iter());
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.duration(&files[1]), Some(321));
+        assert!(cache.entries.capacity() < capacity);
+        cache.refresh(std::iter::empty());
+        assert!(cache.entries.is_empty());
     }
 
     #[test]

@@ -1678,15 +1678,23 @@ function Test-Library {
         } 'the all-folders revision'
         Save-LibraryState 'folder-view'
         $null=Invoke-Control 'All folders' $button
-        $null=Wait-For {Find-Control $video -Enabled -Type ([System.Windows.Automation.ControlType]::MenuItem)} 'the saved Videos A menu row'
+        # A folder menu is a single-selection group. Assert the role and
+        # prior selection before selecting Videos A, then require both the
+        # new rendered revision and dismissal of the former radio row.
+        $radio=[System.Windows.Automation.ControlType]::RadioButton
+        $all=Wait-For {Find-Control 'All folders' -Enabled -Type $radio} 'initial folder selection'
+        $row=Wait-For {Find-Control $video -Enabled -Type $radio} 'available folder choice'
+        $pattern=[System.Windows.Automation.SelectionItemPattern]::Pattern
+        if(!$all.GetCurrentPattern($pattern).Current.IsSelected -or $row.GetCurrentPattern($pattern).Current.IsSelected){throw 'Incorrect initial folder selection'}
+        $null=Wait-For {Find-Control $video -Enabled -Type ([System.Windows.Automation.ControlType]::RadioButton)} 'the saved Videos A menu row'
         Save-LibraryState 'folder-menu'
-        $null=Invoke-Control $video ([System.Windows.Automation.ControlType]::MenuItem)
+        $null=Invoke-Control $video ([System.Windows.Automation.ControlType]::RadioButton)
         $null=Wait-For {
             $render=Read-LibraryRender
             $render.sequence -gt $before.sequence -and $render.revision -gt $before.revision -and
                 $render.root -match '^\d+$' -and $render.cards.Count -eq 2 -and
                 (Find-Control ([IO.Path]::GetFileName($video)) -Enabled -Type $button) -and
-                !(Find-Control $video -Type ([System.Windows.Automation.ControlType]::MenuItem))
+                !(Find-Control $video -Type ([System.Windows.Automation.ControlType]::RadioButton))
         } 'a newer rendered folder revision for Videos A with exactly two cards'
         Save-LibraryState 'folder-selected'
         $zuluBox=Wait-For {

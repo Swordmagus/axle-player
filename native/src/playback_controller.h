@@ -26,6 +26,7 @@ public:
     Backend* backend() const noexcept { return active_.get(); }
     bool copyData(HWND sender, const COPYDATASTRUCT& data);
     bool switchBackend(const std::wstring& choice, std::wstring& error);
+    bool switchVlcScaler(bool enable, std::wstring& error);
     // Keep the UI message loop running while an isolated worker drains its decoder.
     // Poll until backend() is null before destroying the HWND or controller.
     void requestShutdown() noexcept;
@@ -61,6 +62,8 @@ private:
         std::uint64_t generation = 0;
         bool seek = false;
         bool paused = false;
+        // Track IDs may only be reused when reopening the same file on VLC.
+        std::optional<int> vlcAudio, vlcSubtitle;
         ULONGLONG pauseRequestedAt = 0;
         std::optional<ULONGLONG> positionIssuedAt;
         double positionBeforeSeek = 0;
@@ -79,9 +82,10 @@ private:
     bool deferredClose_ = false;
     StartupFailure startupFailure_ = StartupFailure::none;
     bool startupPending_ = false;
+    bool openWithVlcScaler_ = false;
     bool begin(const std::wstring& path, HWND video, HWND controller,
                const std::wstring& choice, const Snapshot& desired,
-               bool restorePosition, bool restorePaused, std::wstring& error);
+               bool restorePosition, bool restorePaused, std::wstring& error, bool vlcScaler = false);
     bool releaseActive() noexcept;
     bool retireForTransition() noexcept;
     bool openSelected(std::wstring& error);

@@ -59,7 +59,7 @@
       "allowedIgnored": ["diagnostics::tests::owned_test_child"],
       "files": [
         "ui_gpui/src/bug_report/evidence.rs", "ui_gpui/src/diagnostics.rs", "ui_gpui/src/library_ui.rs",
-        "ui_gpui/src/main.rs", "ui_gpui/src/overlay.rs", "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/timeline_scrub.rs",
+        "ui_gpui/src/commands.rs", "ui_gpui/src/controls.rs", "ui_gpui/src/main.rs", "ui_gpui/src/overlay.rs", "ui_gpui/src/playback.rs", "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/timeline_scrub.rs",
         "ui_gpui/src/browser/durations.rs", "ui_gpui/src/browser/projection.rs", "ui_gpui/src/browser/folders.rs",
         "ui_gpui/src/search/edit.rs", "ui_gpui/src/thumbnail_cache.rs",
         "ui_gpui/src/appearance.rs", "ui_gpui/src/source_route.rs", "ui_gpui/src/import.rs",

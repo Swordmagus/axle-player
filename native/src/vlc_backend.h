@@ -37,6 +37,8 @@ inline std::int64_t seekMilliseconds(double seconds, std::int64_t duration) noex
 class VlcBackend final : public Backend {
 public:
     explicit VlcBackend(std::filesystem::path runtime);
+    bool prepareRtx(bool enable) override;
+    std::uint32_t rtxStatus() const override;
     ~VlcBackend() override;
     const wchar_t* id() const override;
     const wchar_t* name() const override;

@@ -1,6 +1,7 @@
 // Windows audio transfer curves and fixed-file buffering eligibility.
 #include "../src/audio_reference.h"
 #include "../src/local_read_policy.h"
+#include "../src/vlc_video_policy.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -42,6 +43,26 @@ int main() {
             L"\\\\.\\pipe\\data", L"udp://@host:8080", L"dvd:///C:/DISC", L"bluray:///D:/",
             L"file:///C:/movie", L"audio.mp3", L"C:\\video.mp4:other", L"C:video.mp4"})
         check(!io::driveLetter(path), "protocol, device, ADS or relative path");
+    namespace video = media::vlc_video;
+    const video::Display gpu{true,true};
+    check(video::compactTransport(L"C:\\clip.M2TS", true, gpu) &&
+        !video::compactTransport(L"C:\\clip.m2ts", false, gpu) &&
+        !video::compactTransport(L"C:\\clip.m2ts", true, {}) &&
+        !video::compactTransport(L"C:\\clip.mkv", true, gpu), "narrow frame queue scope");
+    video::Evidence evidence;
+    check(!evidence.status(true,true,1920,1080), "request is not evidence");
+    evidence.observe("Using D3D11VA (NVIDIA GeForce RTX 5090, vendor 10de(NVIDIA), device 2b85, revision a1) for hardware decoding");
+    check(!evidence.status(false,true,1920,1080), "unknown pixel format");
+    evidence.observe("Using pixel format VA_NV12 for chroma DX11");
+    check(evidence.status(false,true,1920,1080) == 1 && evidence.status(true,true,1920,1080) == 3,
+          "eligible output distinct from confirmed scaler");
+    evidence.observe("Using Super Resolution scaler with B8G8R8A8 output");
+    check(evidence.status(true,true,1920,1080) == 7 && !evidence.status(true,false,1920,1080) &&
+          !evidence.status(true,true,3840,2160), "driver permission and dimensions remain required");
+    evidence.observe("Failed to set the NVIDIA video process stream extension. (hr=0x1)");
+    check(!evidence.status(true,true,1920,1080), "reject failed processor extension");
+    evidence.reset();
+    check(!evidence.status(true,true,1920,1080), "no evidence from a previous renderer");
     wchar_t file[1024];
     DWORD length = GetModuleFileNameW(nullptr,file,1024);
     check(length && length < 1024, "test image path");

@@ -22,6 +22,7 @@ pub(crate) enum CompatibleBase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VideoSignal {
     DolbyVision(CompatibleBase),
+    Hdr10Plus,
     Hdr10,
     Pq,
     Hlg,
@@ -73,26 +74,97 @@ pub struct SourceEvidence {
     pub hdr_compatibility: String,
 }
 
+// MediaInfo can report multiple parallel HDR records. Parse the short
+// compatibility field once per assessment, without allocating a token list.
+#[derive(Default, Clone, Copy)]
+struct Compatibility {
+    hdr10: bool,
+    hdr10_plus: bool,
+    hlg: bool,
+    sdr: bool,
+}
+
+impl Compatibility {
+    fn parse(value: &str) -> Self {
+        let mut labels = Self::default();
+        for field in value.split('/') {
+            let field = field.trim();
+            let name = field
+                .rsplit_once(' ')
+                .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("compatible"))
+                .map_or(field, |(name, _)| name);
+            if name.eq_ignore_ascii_case("HDR10") {
+                labels.hdr10 = true;
+            } else if name.eq_ignore_ascii_case("HLG") {
+                labels.hlg = true;
+            } else if name.eq_ignore_ascii_case("SDR") {
+                labels.sdr = true;
+            } else if name.eq_ignore_ascii_case("HDR10+ Profile A")
+                || name.eq_ignore_ascii_case("HDR10+ Profile B")
+                || name.eq_ignore_ascii_case("HDR10+")
+            {
+                labels.hdr10_plus = true;
+            }
+        }
+        labels
+    }
+}
+
 impl SourceEvidence {
     pub fn timed_out(elapsed_us: u64) -> Self {
         Self { status: ProbeStatus::TimedOut, elapsed_us, ..Self::default() }
     }
 
-    fn declares_base(&self, name: &str) -> bool {
-        self.hdr_compatibility.split('/').any(|label| {
-            let label = label.trim();
-            label.eq_ignore_ascii_case(name)
-                || label.rsplit_once(' ').is_some_and(|(base, suffix)| {
-                    suffix.eq_ignore_ascii_case("compatible") && base.eq_ignore_ascii_case(name)
-                })
-        })
+    pub(crate) fn has_header(&self) -> bool {
+        self.status == ProbeStatus::Observed
+            || (self.status == ProbeStatus::Limited
+                && (1..=1_048_576).contains(&self.bytes)
+                && (1..=16).contains(&self.reads))
+    }
+
+    fn known_codec(&self) -> bool {
+        matches!(self.codec.as_str(), "HEVC" | "AVC" | "AV1" | "VP9")
+    }
+
+    // ST 2094 App 4 alone is insufficient. MediaInfo also uses it for
+    // non-HDR10+ records, and can replace the profile with HLG+.
+    fn matches_hdr10_plus(&self, labels: Compatibility) -> bool {
+        labels.hdr10_plus
+            && !labels.sdr
+            && !labels.hlg
+            && self.pq
+            && !self.hlg
+            && matches!(self.depth, 10 | 12)
+            && self.primaries.eq_ignore_ascii_case("BT.2020")
+    }
+
+    pub(crate) fn hdr10_plus_signalled(&self) -> bool {
+        let labels = Compatibility::parse(&self.hdr_compatibility);
+        self.matches_hdr10_plus(labels) && self.known_codec() && self.qualified_with(labels)
     }
 
     /// A transfer tag alone does not establish a Dolby Vision fallback.
     /// Identical labels are common across metadata records. Conflicting
     /// compatibility labels cannot establish which base will be decoded.
     pub(crate) fn compatible_base(&self) -> CompatibleBase {
-        match (self.declares_base("HDR10"), self.declares_base("HLG"), self.declares_base("SDR")) {
+        let labels = Compatibility::parse(&self.hdr_compatibility);
+        if self.known_codec() && self.qualified_with(labels) {
+            self.base_for(labels)
+        } else {
+            CompatibleBase::Unconfirmed
+        }
+    }
+
+    fn base_for(&self, labels: Compatibility) -> CompatibleBase {
+        if self.dolby_vision
+            && self.hdr_profile.split('/').any(|profile| {
+                profile.trim().eq_ignore_ascii_case("dvhe.05")
+                    || profile.trim().eq_ignore_ascii_case("dvh1.05")
+            })
+        {
+            return CompatibleBase::Unconfirmed;
+        }
+        match (labels.hdr10, labels.hlg, labels.sdr) {
             (true, false, false)
                 if self.pq
                     && !self.hlg
@@ -101,8 +173,10 @@ impl SourceEvidence {
             {
                 CompatibleBase::Hdr10
             }
-            (false, true, false) if self.dolby_vision => CompatibleBase::Hlg,
-            (false, false, true) if self.dolby_vision && !self.hlg => CompatibleBase::Sdr,
+            (false, true, false) if self.dolby_vision && !labels.hdr10_plus => CompatibleBase::Hlg,
+            (false, false, true) if self.dolby_vision && !self.hlg && !labels.hdr10_plus => {
+                CompatibleBase::Sdr
+            }
             _ => CompatibleBase::Unconfirmed,
         }
     }
@@ -145,38 +219,48 @@ impl SourceEvidence {
     /// 1 MiB. Only use positive, mutually consistent HDR header fields then.
     /// Partial results cannot establish complete track counts or absence of DRM.
     pub fn qualified_video(&self) -> bool {
+        self.qualified_with(Compatibility::parse(&self.hdr_compatibility))
+    }
+
+    fn qualified_with(&self, labels: Compatibility) -> bool {
         if self.selected_video.is_none_or(|n| self.videos > 0 && n >= self.videos) || (self.pq && self.hlg) {
             return false;
         }
         match self.status {
             ProbeStatus::Observed => true,
             ProbeStatus::Limited => {
-                self.bytes > 0
-                    && self.bytes <= 1_048_576
-                    && (1..=16).contains(&self.reads)
+                self.has_header()
                     && self.selected_video.is_some_and(|n| n < self.videos)
                     && (self.videos == 1 || self.container == "BDAV")
-                    && matches!(self.codec.as_str(), "HEVC" | "AVC" | "AV1" | "VP9")
+                    && self.known_codec()
                     && (1..=32768).contains(&self.width)
                     && (1..=32768).contains(&self.height)
                     && matches!(self.depth, 10 | 12)
                     && self.primaries.eq_ignore_ascii_case("BT.2020")
-                    && ((self.pq && !self.declares_base("HLG") && !self.declares_base("SDR"))
-                        || (self.hlg && !self.declares_base("HDR10") && !self.declares_base("SDR")))
+                    && !labels.sdr
+                    && ((self.pq && !labels.hlg) || (self.hlg && !labels.hdr10 && !labels.hdr10_plus))
             }
             _ => false,
         }
     }
 
     pub(crate) fn video_signal(&self) -> Option<VideoSignal> {
-        if !self.qualified_video() || !matches!(self.codec.as_str(), "HEVC" | "AVC" | "AV1" | "VP9") {
+        if !self.has_header() || self.selected_video.is_none_or(|n| n >= self.videos && self.videos != 0) {
             return None;
         }
+        let labels = Compatibility::parse(&self.hdr_compatibility);
+        if !self.qualified_with(labels) || !self.known_codec() {
+            // A positive DV flag can rule out an automatic worker fallback
+            // even when the header cannot positively qualify a base layer.
+            return self.dolby_vision.then_some(VideoSignal::DolbyVision(CompatibleBase::Unconfirmed));
+        }
         if self.dolby_vision {
-            Some(VideoSignal::DolbyVision(self.compatible_base()))
+            Some(VideoSignal::DolbyVision(self.base_for(labels)))
         } else if self.hlg {
             Some(VideoSignal::Hlg)
-        } else if self.pq && self.compatible_base() == CompatibleBase::Hdr10 {
+        } else if self.matches_hdr10_plus(labels) {
+            Some(VideoSignal::Hdr10Plus)
+        } else if self.pq && self.base_for(labels) == CompatibleBase::Hdr10 {
             Some(VideoSignal::Hdr10)
         } else if self.pq {
             Some(VideoSignal::Pq)
@@ -188,8 +272,14 @@ impl SourceEvidence {
     /// Values come only from standardized stream fields; never include a media path, URL or title.
     pub fn trace(&self) -> String {
         if self.status != ProbeStatus::Observed && !self.qualified_video() {
+            let encryption = if self.has_header() && self.encrypted { "signalled" } else { "unconfirmed" };
+            let dv = if matches!(self.video_signal(), Some(VideoSignal::DolbyVision(_))) {
+                "signalled"
+            } else {
+                "unconfirmed"
+            };
             return format!(
-                "probe={:?} us={} bytes={} reads={} source_facts=unconfirmed output_fidelity=unverified",
+                "probe={:?} us={} bytes={} reads={} source_facts=unconfirmed output_fidelity=unverified encryption={encryption} dv={dv}",
                 self.status, self.elapsed_us, self.bytes, self.reads
             );
         }
@@ -209,7 +299,12 @@ impl SourceEvidence {
         }
         let selected = self.selected_video.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
         let depth = if self.depth == 0 { "unknown".to_owned() } else { self.depth.to_string() };
-        let base = if self.declares_base("HDR10") { "HDR10-signalled" } else { "not-signalled" };
+        let base = if Compatibility::parse(&self.hdr_compatibility).hdr10 {
+            "HDR10-signalled"
+        } else {
+            "not-signalled"
+        };
+        let plus = if self.hdr10_plus_signalled() { "signalled" } else { "unconfirmed" };
         let dolby = match self.first_dolby_audio() {
             Some(DolbyAudio::Digital) => "ac3",
             Some(DolbyAudio::DigitalPlus) => "eac3",
@@ -217,7 +312,7 @@ impl SourceEvidence {
             None => "unconfirmed",
         };
         format!(
-            "probe={:?} us={} bytes={} reads={} container={} video={} audio={} subtitles={} selected={} codec={} audio_codec={} size={}x{} depth={} transfer={} primaries={} hdr={} dv={} profile={} compatibility={} encryption={} hdr10_base={} output_fidelity=unverified probe_scope={} compatible_base={:?} first_audio_dolby={dolby} audio_selection=unverified bitstream=unverified atmos=unverified",
+            "probe={:?} us={} bytes={} reads={} container={} video={} audio={} subtitles={} selected={} codec={} audio_codec={} size={}x{} depth={} transfer={} primaries={} hdr={} dv={} profile={} compatibility={} encryption={} hdr10_base={} output_fidelity=unverified probe_scope={} compatible_base={:?} first_audio_dolby={dolby} audio_selection=unverified bitstream=unverified atmos=unverified hdr10_plus={plus} dynamic_metadata_delivery=unverified",
             self.status,
             self.elapsed_us,
             self.bytes,

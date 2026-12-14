@@ -2,7 +2,7 @@
 
 use crate::{
     Engine,
-    source_evidence::{CompatibleBase, ProbeStatus, SourceEvidence},
+    source_evidence::{CompatibleBase, ProbeStatus, SourceEvidence, VideoSignal},
 };
 
 // DXGI_COLOR_SPACE_TYPE values from dxgicommon.h. Only explicitly matched
@@ -35,7 +35,7 @@ impl OutputEvidence {
         }
         Self {
             space: (space >= 0).then_some(space),
-            bits: (bits > 0).then_some(bits),
+            bits: (1..=16).contains(&bits).then_some(bits),
             hdr_supported: flag(supported),
             hdr_active: flag(active),
         }
@@ -49,7 +49,7 @@ impl OutputEvidence {
         self.hdr_active == Some(true)
             && self.hdr_supported != Some(false)
             && self.space == Some(RGB_FULL_PQ_P2020)
-            && self.bits.is_some_and(|n| n >= 10)
+            && matches!(self.bits, Some(10 | 12 | 16))
     }
 
     pub fn trace(self) -> String {
@@ -95,7 +95,7 @@ impl SourceEvidence {
     /// Only confirmed encryption of the container or relevant stream blocks
     /// automatic dispatch. Bare URLs and missing fields have no such meaning.
     pub fn automatic_block_reason(&self) -> Option<&'static str> {
-        ((self.status == ProbeStatus::Observed || self.qualified_video()) && self.encrypted)
+        (self.encrypted && self.has_header())
             .then_some("Encryption is signalled. This package has no authorized protected-media provider.")
     }
 
@@ -104,11 +104,15 @@ impl SourceEvidence {
             return note.into();
         }
         let mut notes = Vec::new();
-        if self.qualified_video() {
+        let signal = self.video_signal();
+        if self.qualified_video() || matches!(signal, Some(VideoSignal::DolbyVision(_))) {
             if self.status == ProbeStatus::Limited {
-                notes.push("The HDR header is available. Stream inspection was limited.");
+                notes.push("Stream inspection was limited.");
             }
             let base = self.compatible_base();
+            if self.hdr10_plus_signalled() {
+                notes.push("HDR10+ is signalled. End-to-end dynamic metadata delivery is unverified.");
+            }
             if self.dolby_vision {
                 notes.push(match base {
                     CompatibleBase::Hdr10 => "An HDR10-compatible base is signalled.",
@@ -122,22 +126,33 @@ impl SourceEvidence {
                     "The packaged composition presenter has no native Dolby Vision signalling path."
                 });
             }
-            let hdr_input = if self.dolby_vision {
-                matches!(base, CompatibleBase::Hdr10 | CompatibleBase::Hlg)
-            } else {
-                self.pq || self.hlg
-            };
+            let hdr_input = !matches!(
+                signal,
+                None | Some(VideoSignal::DolbyVision(CompatibleBase::Unconfirmed | CompatibleBase::Sdr))
+            );
             if hdr_input {
                 notes.push(if engine == Engine::Mpc {
                     "The compatibility player's active renderer format is unverified."
                 } else if output.sdr_709() {
                     "HDR-to-SDR conversion is available for the reported SDR output."
+                } else if output.pq_10() && (base == CompatibleBase::Hlg || self.hlg) {
+                    "The desktop uses PQ. HLG-to-PQ conversion is unverified."
                 } else if output.pq_10() && engine == Engine::MpcNative && base == CompatibleBase::Hdr10 {
                     "The native presenter supports a 10-bit PQ swap chain and HDR10 metadata."
                 } else if output.pq_10() {
                     "The reported output accepts a 10-bit PQ desktop. Video presentation is unverified."
                 } else {
                     "A matching active HDR output has not been confirmed."
+                });
+            }
+            if engine != Engine::Mpc && self.depth == 8 && output.pq_10() {
+                notes.push("The source is 8-bit even though the desktop reports higher precision.");
+            }
+            if engine != Engine::Mpc && output.bits == Some(8) && matches!(self.depth, 10 | 12) {
+                notes.push(if self.depth == 10 {
+                    "Windows reports 8 bits per colour for a 10-bit source."
+                } else {
+                    "Windows reports 8 bits per colour for a 12-bit source."
                 });
             }
             if self.depth > 10 {

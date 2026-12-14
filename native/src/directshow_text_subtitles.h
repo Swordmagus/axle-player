@@ -186,8 +186,17 @@ inline std::vector<Cue> readFile(const std::filesystem::path& path) {
 class Timeline {
     mutable std::mutex mutex_;
     std::vector<Cue> streaming_;
-    std::deque<bitmap_subtitles::Display> bitmaps_;
-    std::size_t bitmapBytes_{};
+    struct QueuedDisplay {
+        double begin, end;
+        std::shared_ptr<const bitmap_subtitles::IndexedPicture> picture;
+    };
+    std::deque<QueuedDisplay> bitmaps_;
+    // Preserve the previous 48 MiB worth of BGRA pixels and 256 events,
+    // including clears. Indexed storage needs 12 MiB for the same pixels,
+    // plus at most 32 one-KiB palettes per picture.
+    static constexpr std::size_t maxQueuedPixels = 12u * 1024u * 1024u;
+    std::size_t bitmapPixels_{};
+    bool retired_{};
     std::vector<Cue> external_;
     std::wstring externalLabel_;
     int selected_{-1};
@@ -196,22 +205,27 @@ class Timeline {
     // earlier cue's identity, even when positions and track IDs are identical.
     inline static std::atomic<std::uint64_t> nextSerial_{1};
 
-    static std::size_t bytes(const std::shared_ptr<bitmap_subtitles::Picture>& picture) {
-        std::size_t size = 0;
-        if (picture)
-            for (const auto& region : picture->regions) size += region.bgra.size() * sizeof(std::uint32_t);
-        return size;
-    }
-
     void clearStreaming() {
         streaming_.clear();
         bitmaps_.clear();
-        bitmapBytes_ = 0;
+        bitmapPixels_ = 0;
     }
 
   public:
     static constexpr int externalId = -2;
 
+    // A graph teardown may block inside a filter. Release queued subtitle data
+    // first, without invalidating pictures already borrowed by another reader.
+    // Ignore any last delivery arriving while the graph drains.
+    void retire() {
+        std::lock_guard lock(mutex_);
+        retired_ = true;
+        selected_ = -1;
+        clearStreaming();
+        std::vector<Cue>().swap(streaming_);
+        std::vector<Cue>().swap(external_);
+        externalLabel_.clear();
+    }
     void flush() {
         std::lock_guard lock(mutex_);
         clearStreaming();
@@ -223,6 +237,7 @@ class Timeline {
     }
     void receive(double begin, double end, std::wstring text) {
         std::lock_guard lock(mutex_);
+        if (retired_) return;
         if (streaming_.size() >= 4096) streaming_.erase(streaming_.begin(), streaming_.begin() + 1024);
         streaming_.push_back({begin + segmentStart_, std::max(end, begin + 0.02) + segmentStart_,
                               std::move(text), nextSerial_.fetch_add(1, std::memory_order_relaxed)});
@@ -230,26 +245,39 @@ class Timeline {
     void receive(bitmap_subtitles::Display bitmap) {
         static std::atomic<std::uint64_t> nextSerial{1};
         std::lock_guard lock(mutex_);
-        const auto incoming = bytes(bitmap.picture);
+        if (retired_) return;
+        const auto incoming = bitmap.picture ? bitmap.picture->pixels() : 0;
+        if (incoming > maxQueuedPixels) return;
         while (!bitmaps_.empty() &&
-               (bitmaps_.size() >= 256 || bitmapBytes_ + incoming > 48 * 1024 * 1024)) {
-            bitmapBytes_ -= bytes(bitmaps_.front().picture);
+               (bitmaps_.size() >= 256 || bitmapPixels_ > maxQueuedPixels - incoming)) {
+            if (const auto& picture = bitmaps_.front().picture) bitmapPixels_ -= picture->pixels();
             bitmaps_.pop_front();
         }
-        if (bitmap.picture) bitmap.picture->serial = nextSerial.fetch_add(1, std::memory_order_relaxed);
+        if (bitmap.picture) bitmap.picture->header.serial = nextSerial.fetch_add(1, std::memory_order_relaxed);
         bitmap.begin += segmentStart_;
         bitmap.end += segmentStart_;
-        bitmapBytes_ += incoming;
-        bitmaps_.push_back(std::move(bitmap));
+        bitmaps_.push_back({bitmap.begin, bitmap.end, std::move(bitmap.picture)});
+        bitmapPixels_ += incoming;
     }
 
-    std::shared_ptr<const bitmap_subtitles::Picture> bitmapAt(double position) const {
-        std::lock_guard lock(mutex_);
-        if (selected_ < 0) return {};
-        position -= delay_;
-        for (auto it = bitmaps_.rbegin(); it != bitmaps_.rend(); ++it)
-            if (it->begin <= position) return position < it->end ? it->picture : nullptr;
-        return {};
+    std::shared_ptr<const bitmap_subtitles::Picture> bitmapAt(double position, std::uint64_t current = 0) const {
+        std::shared_ptr<const bitmap_subtitles::IndexedPicture> visible;
+        {
+            std::lock_guard lock(mutex_);
+            if (selected_ < 0) return {};
+            position -= delay_;
+            for (auto it = bitmaps_.rbegin(); it != bitmaps_.rend(); ++it) {
+                if (it->begin > position) continue;
+                if (position < it->end) visible = it->picture;
+                break;
+            }
+        }
+        if (!visible) return {};
+        // The unchanged-serial bridge path only reads metadata. Alias the
+        // retained header without allocating or copying any pixels.
+        if (current == visible->header.serial)
+            return {visible, &visible->header};
+        return visible->expand();
     }
     bool external(const std::filesystem::path& path) {
         auto cues = readFile(path);
@@ -257,6 +285,7 @@ class Timeline {
         auto first = nextSerial_.fetch_add(cues.size(), std::memory_order_relaxed);
         for (auto& cue : cues) cue.serial = first++;
         std::lock_guard lock(mutex_);
+        if (retired_) return false;
         external_ = std::move(cues);
         externalLabel_ = path.filename().wstring();
         selected_ = externalId;
@@ -268,7 +297,7 @@ class Timeline {
     }
     void select(int id) {
         std::lock_guard lock(mutex_);
-        selected_ = id;
+        if (!retired_) selected_ = id;
     }
     void delay(double seconds) {
         std::lock_guard lock(mutex_);
@@ -561,7 +590,7 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
             REFERENCE_TIME begin{}, end{};
             BYTE* data = nullptr;
             const auto length = sample->GetActualDataLength();
-            if (length <= 0 || FAILED(sample->GetTime(&begin, &end)) ||
+            if (length <= 0 || length > sample->GetSize() || FAILED(sample->GetTime(&begin, &end)) ||
                 FAILED(sample->GetPointer(&data)) || !data) return S_OK;
             if (bitmap_subtitles::supports(sampleType_)) {
                 if (auto bitmap = decoder_.receive(data, length, begin, end); bitmap && !flushing_)

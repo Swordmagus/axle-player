@@ -16,6 +16,8 @@ struct OutputColor {
 template<class T>
 struct Buffer {
     T* data;
+    Buffer(const Buffer&)=delete;
+    Buffer& operator=(const Buffer&)=delete;
     explicit Buffer(UINT32 count) : data(static_cast<T*>(
         HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, static_cast<SIZE_T>(count)*sizeof(T)))) {}
     ~Buffer() { if (data) HeapFree(GetProcessHeap(), 0, data); }
@@ -72,6 +74,7 @@ static void read_display_config(const WCHAR* gdi_name, OutputColor& out) {
 }
 
 extern "C" void gpui_query_output_color(HMONITOR monitor, OutputColor* result) {
+    if (!result) return;
     *result={-1,-1,-1,-1,-1,-1,-1};
     HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW),0,nullptr};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0))

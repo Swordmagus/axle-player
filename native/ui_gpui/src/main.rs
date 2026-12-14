@@ -50,7 +50,7 @@ use media_player_client::routing::{self, Route, SourceKind};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use playback::{
-    Action, Capability, CaptionPicture, ChromeFrame, DelayTarget, DiscAction, Engine,
+    Action, Capability, CaptionSlot, ChromeFrame, DelayTarget, DiscAction, Engine,
     EqualizerConfig, LoopAction, LoopMarkers, Navigation, NavigationKind, PlaybackState, Player,
     Track, TransportLayout,
 };
@@ -654,7 +654,7 @@ struct MediaApp {
     menu_tracks: Vec<(bool, Track)>,
     pending_tracks: [Option<transport_flyout::TrackChange>; 2],
     rendered_subtitle: SharedString,
-    bitmap_subtitle: Option<CaptionPicture>,
+    bitmap_subtitle: CaptionSlot,
     subtitle_delay: Option<i32>,
     audio_delay: Option<i32>,
     pinned: bool,
@@ -849,7 +849,7 @@ impl MediaApp {
             menu_tracks: Vec::new(),
             pending_tracks: [None; 2],
             rendered_subtitle: "".into(),
-            bitmap_subtitle: None,
+            bitmap_subtitle: CaptionSlot::default(),
             subtitle_delay: None,
             audio_delay: None,
             pinned: false,
@@ -910,7 +910,7 @@ impl MediaApp {
         let reduced = Appearance::reduce_motion();
         let changed = cx.reduce_motion() != reduced;
         if changed { cx.set_reduce_motion(reduced); }
-        if changed || previous != self.appearance { cx.refresh_windows(); }
+        else if previous != self.appearance { cx.refresh_windows(); }
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -971,6 +971,13 @@ impl MediaApp {
         };
         if let Some(state) = player.poll() {
             if self.options.trace.is_some() {
+                if [Capability::RtxAvailable, Capability::RtxRequested, Capability::RtxConfigured]
+                    .iter().any(|&flag| self.state.supports(flag) != state.supports(flag))
+                {
+                    self.options.record(&format!("renderer generation={} available={} requested={} configured={}",
+                        state.generation, state.supports(Capability::RtxAvailable),
+                        state.supports(Capability::RtxRequested), state.supports(Capability::RtxConfigured)));
+                }
                 self.poll_counts.1 += 1;
                 self.poll_counts.2 += u32::from(self.state != state);
                 if self.poll_counts.0.elapsed() >= Duration::from_secs(10) {
@@ -1051,7 +1058,7 @@ impl MediaApp {
                     .as_ref()
                     .map_or(0, |picture| picture.serial);
                 if let Some(updated) = player.bitmap_subtitle(serial) {
-                    self.bitmap_subtitle = updated.map(CaptionPicture::from_native);
+                    self.bitmap_subtitle.set(updated, cx);
                     cx.notify();
                 }
             }
@@ -1537,7 +1544,7 @@ impl MediaApp {
             else if self.state.ended() { self.pending_open = None; }
             self.subtitle_cursor = 0;
             self.rendered_subtitle = "".into();
-            self.bitmap_subtitle = None;
+            self.bitmap_subtitle.set(None, cx);
             self.subtitle_delay = None;
             self.audio_delay = None;
             self.loop_markers = LoopMarkers::default();
@@ -2018,13 +2025,13 @@ impl MediaApp {
         self.options.record(&format!("menu {:?}", self.menu));
         if matches!(
             menu,
-            Menu::Languages | Menu::AudioTracks | Menu::SubtitleTracks
+            Menu::Languages | Menu::Audio | Menu::AudioTracks | Menu::Subtitle | Menu::SubtitleTracks
         ) {
             self.menu_tracks = self.player.as_ref().map_or_else(Vec::new, |player| {
                 [true, false]
                     .into_iter()
                     .filter(|audio| {
-                        self.menu_anchor() == Some(Menu::Languages) || *audio == (menu == Menu::AudioTracks)
+                        self.menu_anchor() == Some(Menu::Languages) || *audio == matches!(menu, Menu::Audio | Menu::AudioTracks)
                     })
                     .flat_map(|audio| {
                         player
@@ -2200,17 +2207,23 @@ impl MediaApp {
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(owner) = self.transport_windows.owner_for(window) {
-            cx.defer(move |cx| { let _ = owner.update(cx, |view,window,cx| view.command(command,window,cx)); });
+        if self.closing { return; }
+        if let Some((owner, menu, revision)) = self.transport_windows.command_source(window) {
+            // A detached popup may close between its pointer callback and
+            // dispatch on the root. Never replay it in a replacement menu.
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |view, window, cx| {
+                    if view.menu_instance(menu, revision) {
+                        view.command(command, window, cx);
+                    }
+                });
+            });
             return;
         }
-        if self.closing {
-            return;
-        }
-        if self.properties.is_some() && !matches!(command, Command::CloseProperties | Command::OpenReportFolder) {
-            return;
-        }
-        if self.open_media.is_some() && !matches!(command, Command::Media(..) | Command::Close) {
+        if Window::window_handle(window).downcast::<Self>().is_none()
+            || !commands::modal_allows(command, self.properties.is_some(), self.open_media.is_some())
+            || !controls::command_available(self, command)
+        {
             return;
         }
         if let Some(action) = bug_report::visual_action(command) {
@@ -2225,26 +2238,14 @@ impl MediaApp {
         }
         let previous_menu = self.menu;
         let previous_anchor = self.menu_anchor();
-        let keeps_menu = matches!(
-            command,
-            Command::ToggleMenu(_)
-                | Command::Submenu(_)
-                | Command::BackMenu
-                | Command::TimingDelay(..)
-                | Command::Loop(_)
-                | Command::AddBookmark
-                | Command::ClearBookmarks
-        ) || matches!(
-            (previous_menu, command),
-            (Some(Menu::Volume), Command::Native(Action::Mute, _))
-        );
+        let keeps_menu = commands::keeps_menu(previous_menu, command);
         if !keeps_menu {
             self.dismiss_menu();
         }
         match command {
             Command::Media(action) => self.media_action(action, window, cx),
             Command::Rtx(generation, enable) => {
-                if generation != self.state.generation || self.engine != Engine::MpcNative
+                if generation != self.state.generation || !matches!(self.engine, Engine::Vlc | Engine::MpcNative)
                     || !self.state.supports(Capability::RtxAvailable)
                     || !self.submit_native(Action::RtxSuperResolution, f64::from(enable))
                 {
@@ -2263,25 +2264,17 @@ impl MediaApp {
             }
             Command::SelectTrack(generation, action, id) => self.select_track(generation, action, id),
             Command::CaptionStyle(style) => self.set_caption_style(style),
-            Command::OpenFiles => self.open_picker(Picker::Files, window, cx),
-            Command::OpenFolder => self.open_picker(Picker::Folder, window, cx),
-            Command::OpenDvd => self.open_picker(Picker::Dvd, window, cx),
-            Command::OpenNetwork if self.options.engines.contains(&Engine::Vlc) => {
-                self.media_action(open_media::Action::Show(open_media::Tab::Network), window, cx)
-            }
-            Command::OpenNetwork => {}
-            Command::OpenRecent(index) => {
-                if let Some(path) = self.recent.get(index).cloned() {
-                    self.open(vec![path], cx);
-                }
-            }
-            Command::SavePlaylist => self.save_playlist(window, cx),
-            Command::GoTo if self.state.can_seek() => self.show_entry(EntryKind::Time, window, cx),
-            Command::GoTo => {}
-            Command::SubmitEntry => self.submit_entry(window, cx),
-            Command::CancelEntry => self.close_entry(window, cx),
-            Command::SubtitleFile => self.open_picker(Picker::Subtitle, window, cx),
-            Command::SaveSnapshot => self.save_snapshot(window, cx),
+            Command::OpenFiles
+            | Command::OpenFolder
+            | Command::OpenDvd
+            | Command::OpenNetwork
+            | Command::OpenRecent(_)
+            | Command::SavePlaylist
+            | Command::GoTo
+            | Command::SubmitEntry
+            | Command::CancelEntry
+            | Command::SubtitleFile
+            | Command::SaveSnapshot => self.file_command_action(command, window, cx),
             Command::Properties => self.open_properties(window, cx),
             Command::CloseProperties => self.close_properties(window, cx),
             Command::DismissError => {
@@ -2295,37 +2288,13 @@ impl MediaApp {
                 let status = self.reports.journal.status();
                 if let Some(path) = status.latest.or(status.directory) { cx.reveal_path(&path); }
             }
-            Command::VolumeDelta(delta) => self.set_volume(self.displayed_volume() + delta, cx),
-            Command::PlayPause if self.current.is_none() => {
-                self.select_adjacent(Step::Next, cx);
-            }
-            Command::PlayPause => {
-                let action = if self.state.playing() {
-                    Action::Pause
-                } else {
-                    Action::Play
-                };
-                self.native(action, 0.0);
-            }
-            Command::Native(action, value) => self.native(action, value),
-            Command::Previous => self.select_adjacent(Step::Previous, cx),
-            Command::Next => self.select_adjacent(Step::Next, cx),
-            Command::Shuffle => {
-                self.route_work.queue_changed();
-                self.queue.toggle_shuffle();
-                self.options.record(if self.queue.shuffled() {
-                    "queue-shuffle on"
-                } else {
-                    "queue-shuffle off"
-                });
-            }
-            Command::Repeat => {
-                self.repeat = match self.repeat {
-                    Repeat::Off => Repeat::All,
-                    Repeat::All => Repeat::One,
-                    Repeat::One => Repeat::Off,
-                }
-            }
+            Command::VolumeDelta(_)
+            | Command::PlayPause
+            | Command::Native(..)
+            | Command::Previous
+            | Command::Next
+            | Command::Shuffle
+            | Command::Repeat => self.transport_command(command, cx),
             Command::Page(..) => self.change_page(command, window, cx),
             Command::Theme(..) |
             Command::Accent(..) |
@@ -2393,43 +2362,12 @@ impl MediaApp {
                     self.chrome_activity = false;
                 }
             }
-            Command::EnterDelay(target) => {
-                if self.menu_session == self.state.generation
-                    && target.available(self.engine, &self.state)
-                {
-                    self.show_entry(EntryKind::Delay(target), window, cx);
-                }
-            }
-            Command::TimingDelay(target, delay) => {
-                if !self.request_delay(target, self.menu_session, delay) {
-                    self.error = Some(self.reports.issue("playback", "MediaApp::command", "The player could not submit this timing change."));
-                }
-            }
-            Command::Loop(action) => {
-                if let Some(player) = &self.player {
-                    player.loop_action(action, &mut self.loop_markers);
-                }
-            }
-            Command::AddBookmark if self.state.can_seek() => {
-                if let Some(path) = self.current.clone() {
-                    let items = self.bookmarks.entry(path).or_default();
-                    let seconds = self.state.position;
-                    if items.len() < 50 && !items.iter().any(|old| (old - seconds).abs() < 0.25) {
-                        items.push(seconds);
-                        items.sort_by(f64::total_cmp);
-                    }
-                }
-            }
-            Command::AddBookmark => {}
-            Command::SeekBookmark(seconds) if self.state.can_seek() => {
-                self.native(Action::Seek, seconds)
-            }
-            Command::SeekBookmark(_) => {}
-            Command::ClearBookmarks => {
-                if let Some(path) = &self.current {
-                    self.bookmarks.remove(path);
-                }
-            }
+            Command::EnterDelay(_)
+            | Command::TimingDelay(..)
+            | Command::Loop(_)
+            | Command::AddBookmark
+            | Command::SeekBookmark(_)
+            | Command::ClearBookmarks => self.timeline_command(command, window, cx),
             Command::Close => {
                 if self.request_close(cx) {
                     window.remove_window();

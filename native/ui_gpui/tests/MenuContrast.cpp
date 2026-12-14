@@ -114,8 +114,8 @@ int wmain(int argc, wchar_t** argv) try {
     HIGHCONTRASTW hc{sizeof(HIGHCONTRASTW)}; require(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(hc),&hc,0),"Cannot read contrast state");
     OutputColor output{}; gpui_query_output_color(MonitorFromWindow(target,MONITOR_DEFAULTTONULL),&output);
     const bool contrast=(hc.dwFlags&HCF_HIGHCONTRASTON)!=0;
-    require(output.hdr_active>=0 && (!contrast || !output.hdr_active || output.sdr_white>=1000),"Cannot establish the output white for comparing system colors");
-    const float white=output.hdr_active ? (contrast ? output.sdr_white/1000.f : 3.f) : 1.f;
+    require(output.hdr_active>=0 && (!output.hdr_active || (output.sdr_white>=1000 && output.sdr_white<=125000)),"Cannot establish the output white for comparing system colors");
+    const float white=output.hdr_active ? output.sdr_white/1000.f : 1.f;
     init_apartment(apartment_type::multi_threaded);
     constexpr GUID itemId{0x3628e81b,0x3cac,0x4c60,{0xb7,0xf4,0x23,0xce,0x0e,0x0c,0x33,0x56}};
     constexpr GUID texId{0xa9b3d012,0x3df2,0x4ee3,{0xb8,0xd1,0x86,0x95,0xf4,0x57,0xd3,0xc1}};
