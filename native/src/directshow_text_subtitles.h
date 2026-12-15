@@ -1,6 +1,8 @@
 #pragma once
 
 #include "directshow_bitmap_subtitles.h"
+#include "ffi_guard.h"
+#include "win32_handle.h"
 #include <dshow.h>
 #include <algorithm>
 #include <atomic>
@@ -40,28 +42,62 @@ struct Cue {
     std::uint64_t serial{};
 };
 
+// Hard cap enforced before any Win32 int length cast (BUG-004).
+inline constexpr std::size_t maxSubtitleBytes = 4u * 1024u * 1024u;
+
+// Strips BiDi override/embedding/isolate/mark controls (U+202A-U+202E,
+// U+2066-U+2069, U+200E-U+200F) and C0/DEL control characters except
+// horizontal tab, carriage return, and line feed (BUG-026).
+inline constexpr bool isUnsafeSubtitleChar(wchar_t ch) noexcept {
+    const auto cp = static_cast<unsigned>(ch);
+    if (cp < 0x20u) return cp != 0x09u && cp != 0x0Au && cp != 0x0Du;
+    if (cp == 0x7Fu) return true;
+    if (cp == 0x200Eu || cp == 0x200Fu) return true;
+    if (cp >= 0x202Au && cp <= 0x202Eu) return true;
+    if (cp >= 0x2066u && cp <= 0x2069u) return true;
+    return false;
+}
+
+inline std::wstring sanitize(std::wstring_view input) {
+    std::wstring clean;
+    clean.reserve(input.size());
+    for (wchar_t ch : input) {
+        if (!isUnsafeSubtitleChar(ch)) clean.push_back(ch);
+    }
+    return clean;
+}
+
 inline std::wstring decode(std::string_view bytes) {
+    if (bytes.empty() || bytes.size() > maxSubtitleBytes) return {};
     if (bytes.size() >= 2 &&
         (bytes.starts_with("\xff\xfe") || bytes.starts_with("\xfe\xff"))) {
         const bool little = bytes.front() == static_cast<char>(0xff);
         std::wstring text;
+        text.reserve((bytes.size() - 2) / 2);
         for (size_t i = 2; i + 1 < bytes.size(); i += 2) {
             const auto a = static_cast<unsigned char>(bytes[i]);
             const auto b = static_cast<unsigned char>(bytes[i + 1]);
-            text += static_cast<wchar_t>(little ? a | (b << 8) : b | (a << 8));
+            const auto unit = static_cast<wchar_t>(little ? (a | (b << 8)) : (b | (a << 8)));
+            if (!isUnsafeSubtitleChar(unit)) text.push_back(unit);
         }
         return text;
     }
     if (bytes.starts_with("\xef\xbb\xbf")) bytes.remove_prefix(3);
     if (bytes.empty()) return {};
-    const auto size = static_cast<int>(bytes.size());
-    const auto utf = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), size, nullptr, 0);
-    const UINT codePage = utf ? CP_UTF8 : CP_ACP;
-    const int length = utf ? utf : MultiByteToWideChar(codePage, 0, bytes.data(), size, nullptr, 0);
+    // Safe: bytes.size() <= maxSubtitleBytes (4 MiB) << INT_MAX.
+    const int size = static_cast<int>(bytes.size());
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), size, nullptr, 0);
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (length <= 0) {
+        // Avoid locale-dependent CP_ACP smuggling (BUG-026): fall back to
+        // replacement-character UTF-8 decoding and sanitize all control/BiDi codes.
+        flags = 0;
+        length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), size, nullptr, 0);
+    }
     if (length <= 0) return {};
-    std::wstring text(length, L'\0');
-    if (!MultiByteToWideChar(codePage, 0, bytes.data(), size, text.data(), length)) return {};
-    return text;
+    std::wstring text(static_cast<size_t>(length), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, flags, bytes.data(), size, text.data(), length) != length) return {};
+    return sanitize(text);
 }
 
 inline std::wstring_view trim(std::wstring_view text) {
@@ -75,7 +111,7 @@ inline std::wstring plain(std::wstring_view text, bool ass) {
     result.reserve(std::min<size_t>(text.size(), 4096));
     for (size_t i = 0; i < text.size() && result.size() < 4096; ++i) {
         const auto character = text[i];
-        if (character == L'\r' || character == L'\0') continue;
+        if (character == L'\r' || character == L'\0' || isUnsafeSubtitleChar(character)) continue;
         if (ass && character == L'\\' && i + 1 < text.size()) {
             const auto following = text[i + 1];
             if (following == L'N' || following == L'n' || following == L'h') {
@@ -137,7 +173,7 @@ inline std::vector<Cue> readFile(const std::filesystem::path& path) {
     if (!ass && extension != L".srt" && extension != L".vtt") return {};
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto size = file.tellg();
-    if (size <= 0 || size > 8 * 1024 * 1024) return {};
+    if (size <= 0 || static_cast<std::uint64_t>(size) > maxSubtitleBytes) return {};
     std::string bytes(static_cast<size_t>(size), '\0');
     file.seekg(0);
     if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return {};
@@ -335,12 +371,12 @@ class Timeline {
 
 class OnePin final : public IEnumPins {
     std::atomic<ULONG> refs_{1};
-    IPin* pin_;
+    win32::ComPtr<IPin> pin_;
     bool consumed_;
 
   public:
-    explicit OnePin(IPin* pin, bool consumed = false) : pin_(pin), consumed_(consumed) { pin_->AddRef(); }
-    ~OnePin() { pin_->Release(); }
+    explicit OnePin(IPin* pin, bool consumed = false) : pin_(win32::ComPtr<IPin>::copyFrom(pin)), consumed_(consumed) {}
+    ~OnePin() = default;
     STDMETHODIMP QueryInterface(REFIID id, void** out) override {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -359,8 +395,8 @@ class OnePin final : public IEnumPins {
         if (fetched) *fetched = 0;
         if (!out || (!fetched && count != 1)) return E_POINTER;
         if (!count) return S_OK;
-        if (consumed_) return S_FALSE;
-        *out = pin_;
+        if (consumed_ || !pin_) return S_FALSE;
+        *out = pin_.get();
         pin_->AddRef();
         consumed_ = true;
         if (fetched) *fetched = 1;
@@ -375,7 +411,7 @@ class OnePin final : public IEnumPins {
     STDMETHODIMP Reset() override { consumed_ = false; return S_OK; }
     STDMETHODIMP Clone(IEnumPins** out) override {
         if (!out) return E_POINTER;
-        *out = new (std::nothrow) OnePin(pin_, consumed_);
+        *out = new (std::nothrow) OnePin(pin_.get(), consumed_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -385,9 +421,9 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
     std::atomic<FILTER_STATE> state_{State_Stopped};
     std::atomic<bool> flushing_{};
     std::shared_ptr<Timeline> timeline_;
-    IPin* upstream_{};
+    win32::ComPtr<IPin> upstream_;
     IFilterGraph* graph_{};
-    IReferenceClock* clock_{};
+    win32::ComPtr<IReferenceClock> clock_;
     AM_MEDIA_TYPE type_{};
     GUID sampleType_{};
     std::mutex decoderMutex_;
@@ -415,8 +451,6 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
     Sink(std::shared_ptr<Timeline> timeline, const std::filesystem::path& lavRuntime)
         : timeline_(std::move(timeline)), decoder_(lavRuntime) {}
     ~Sink() {
-        if (upstream_) upstream_->Release();
-        if (clock_) clock_->Release();
         releaseType(type_);
     }
     STDMETHODIMP QueryInterface(REFIID id, void** out) override {
@@ -450,14 +484,12 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
         return S_OK;
     }
     STDMETHODIMP SetSyncSource(IReferenceClock* clock) override {
-        if (clock) clock->AddRef();
-        if (clock_) clock_->Release();
-        clock_ = clock;
+        clock_.copyAssign(clock);
         return S_OK;
     }
     STDMETHODIMP GetSyncSource(IReferenceClock** clock) override {
         if (!clock) return E_POINTER;
-        *clock = clock_;
+        *clock = clock_.get();
         if (*clock) (*clock)->AddRef();
         return S_OK;
     }
@@ -489,24 +521,23 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
         if (upstream_) return VFW_E_ALREADY_CONNECTED;
         if (!accepts(*type)) return VFW_E_TYPE_NOT_ACCEPTED;
         std::lock_guard lock(decoderMutex_);
-        try {
-            if (!decoder_.connect(*type)) return VFW_E_TYPE_NOT_ACCEPTED;
-        } catch (...) { return E_OUTOFMEMORY; }
+        const HRESULT connectHr = ffi::guardHResult("text_subtitles::Sink::ReceiveConnection", [&]() -> HRESULT {
+            return decoder_.connect(*type) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        });
+        if (FAILED(connectHr)) return connectHr;
         const auto result = copyType(type_, *type);
         if (FAILED(result)) {
             decoder_.reset();
             return result;
         }
-        upstream_ = upstream;
-        upstream_->AddRef();
+        upstream_.copyAssign(upstream);
         sampleType_ = type->subtype;
         return S_OK;
     }
     STDMETHODIMP Disconnect() override {
         if (!upstream_) return S_FALSE;
         std::lock_guard lock(decoderMutex_);
-        upstream_->Release();
-        upstream_ = nullptr;
+        upstream_.reset();
         releaseType(type_);
         decoder_.reset();
         timeline_->flush();
@@ -514,7 +545,7 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
     }
     STDMETHODIMP ConnectedTo(IPin** out) override {
         if (!out) return E_POINTER;
-        *out = upstream_;
+        *out = upstream_.get();
         if (!upstream_) return VFW_E_NOT_CONNECTED;
         upstream_->AddRef();
         return S_OK;
@@ -571,7 +602,7 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
     STDMETHODIMP GetAllocatorRequirements(ALLOCATOR_PROPERTIES*) override { return E_NOTIMPL; }
     STDMETHODIMP Receive(IMediaSample* sample) override {
         if (!sample) return E_POINTER;
-        try {
+        return ffi::guardHResult("text_subtitles::Sink::Receive", [&]() -> HRESULT {
             std::lock_guard lock(decoderMutex_);
             if (flushing_ || state_ == State_Stopped) return S_FALSE;
             AM_MEDIA_TYPE* changed = nullptr;
@@ -598,7 +629,7 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
                 return S_OK;
             }
             if (length > 65536) return S_OK;
-            auto decoded = decode(std::string_view(reinterpret_cast<char*>(data), length));
+            auto decoded = decode(std::string_view(reinterpret_cast<const char*>(data), static_cast<size_t>(length)));
             const bool ass = sampleType_ == assType || sampleType_ == ssaType;
             std::wstring_view payload(decoded);
             if (ass) payload = afterFields(payload, 8, L',');
@@ -606,7 +637,7 @@ class Sink final : public IBaseFilter, public IPin, public IMemInputPin {
             auto text = plain(payload, ass);
             if (!text.empty() && !flushing_) timeline_->receive(begin / 1e7, end / 1e7, std::move(text));
             return S_OK;
-        } catch (...) { return E_OUTOFMEMORY; }
+        });
     }
     STDMETHODIMP ReceiveMultiple(IMediaSample** samples, LONG count, LONG* received) override {
         if (!samples || !received) return E_POINTER;

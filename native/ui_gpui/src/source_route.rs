@@ -1,12 +1,19 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::*;
-use gpui::Task;
+use gpui::{Context, Task};
 use routing::{OutputEvidence, ProbeStatus, SourceEvidence};
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    fs,
     os::windows::fs::MetadataExt as _,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 use media_player_client::windows_input::{self, FileStamp, drive_type};
 
@@ -209,6 +216,37 @@ impl RouteWork {
         let why = active.route.explanation(engine);
         Some(format!("{} · {why}", engine.label()))
     }
+
+    pub(crate) fn is_hdr_video(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|active| active.evidence.hdr_format().is_hdr())
+    }
+
+    pub(super) fn video_standard_summary(&self) -> Option<String> {
+        let evidence = &self.current.as_ref()?.evidence;
+        let summary = evidence.standards_summary();
+        if !summary.is_empty() && summary != "Unverified" {
+            let mut parts = vec![summary];
+            if evidence.dolby_vision && !evidence.hdr_profile.is_empty() {
+                parts.push(format!("profile {}", evidence.hdr_profile));
+            }
+            if !evidence.codec.is_empty() {
+                if evidence.depth > 0 {
+                    parts.push(format!("{} {}-bit", evidence.codec, evidence.depth));
+                } else {
+                    parts.push(evidence.codec.clone());
+                }
+            } else if evidence.depth > 0 {
+                parts.push(format!("{}-bit", evidence.depth));
+            }
+            if !evidence.primaries.is_empty() {
+                parts.push(evidence.primaries.clone());
+            }
+            return Some(parts.join(" · "));
+        }
+        None
+    }
 }
 
 impl MediaApp {
@@ -240,6 +278,53 @@ impl MediaApp {
             output.description(),
             active.evidence.presentation(self.engine, output),
         ))
+    }
+
+    pub(super) fn describe_active_audio(&self) -> Option<String> {
+        let formats = self
+            .player
+            .as_ref()
+            .and_then(|p| p.active_formats(self.state.generation));
+        let probed_codec = self
+            .route_work
+            .current
+            .as_ref()
+            .map(|a| a.evidence.audio_codec.as_str())
+            .filter(|s| !s.is_empty());
+        let mut parts = Vec::new();
+        if let Some(codec) = formats
+            .as_ref()
+            .and_then(|f| f.codec.as_deref())
+            .filter(|s| !s.is_empty())
+            .or(probed_codec)
+        {
+            parts.push(codec.to_string());
+        }
+        if let Some(ref f) = formats {
+            match (f.decoded_channels, f.output_channels) {
+                (Some(dec), Some(out)) if dec != out => {
+                    parts.push(format!("{dec} ch → {out} ch"));
+                }
+                (Some(ch), _) | (_, Some(ch)) => {
+                    parts.push(format!("{ch} ch"));
+                }
+                _ => {}
+            }
+            if let Some(rate) = f.sample_rate {
+                if rate % 1000 == 0 {
+                    parts.push(format!("{} kHz", rate / 1000));
+                } else {
+                    parts.push(format!("{:.1} kHz", rate as f64 / 1000.0));
+                }
+            }
+            if f.stereo_fold == Some(true) {
+                parts.push("Stereo fold".into());
+            }
+            if let Some(decoder) = f.decoder.as_deref().filter(|s| !s.is_empty()) {
+                parts.push(decoder.to_string());
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     pub(super) fn trace_fallback_presentation(&self, engine: Engine) {

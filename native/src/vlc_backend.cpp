@@ -217,12 +217,13 @@ struct VlcBackend::Impl {
         unsigned width{}, height{};
         if (api.dimensions(player, 0, &width, &height) || !api.libvlc_media_player_is_seekable(player)) {
             rendererFlags.store(0);
-            nextOutputCheck = now + 500;
+            nextOutputCheck = now + 200;
             return;
         }
         const auto flags = evidence.status(requestScaler, vlc_video::display(outputWindow).superResolution, width, height);
         rendererFlags.store(flags);
-        nextOutputCheck = now + 2000;
+        const bool settled = (flags & rtx::available) != 0 && (!requestScaler || (flags & rtx::rendererEnabled) != 0);
+        nextOutputCheck = now + (settled ? 2000 : 150);
     }
     std::mutex discErrorMutex;
     std::wstring discError;
@@ -240,6 +241,7 @@ struct VlcBackend::Impl {
     }
     std::jthread worker;
     Snapshot cached;
+    Backend::StateChangedCallback stateChanged;
     std::atomic<int> desiredVolume{70};
     std::atomic<bool> desiredMute{false}, desiredPaused{false}, stopRequested{false};
     std::atomic<double> desiredRate{1}, pendingSeek{std::numeric_limits<double>::quiet_NaN()};
@@ -247,10 +249,77 @@ struct VlcBackend::Impl {
     std::atomic<unsigned> pendingControls{0};
     std::wstring version;
 
+    // Paused-dwell (>120s) reclamation state for local seekable audio-only media (BUG-047).
+    std::wstring openedPath;
+    HWND openedVideo = nullptr;
+    DWORD openedVideoThread = 0, openedVideoProcess = 0;
+    bool openedLocal = false;
+    ULONGLONG pausedSinceMs = 0;
+    bool dormantPaused = false;
+    double dormantPosition = 0.0;
+    int dormantAudioTrack = -1;
+    std::atomic<int> pendingAudioTrack{-1};
+    std::vector<Track> dormantAudioTracks;
+
+    void notifyStateChanged() noexcept {
+        Backend::StateChangedCallback callback;
+        {
+            std::lock_guard lock(snapshotMutex);
+            callback = stateChanged;
+        }
+        if (!callback) return;
+        try { callback(); } catch (...) {}
+    }
+
     Snapshot cachedSnapshot() const { std::lock_guard lock(snapshotMutex); return cached; }
-    void cache(Snapshot value) { std::lock_guard lock(snapshotMutex); cached = std::move(value); }
+    void cache(Snapshot value) {
+        bool changed = false;
+        {
+            std::lock_guard lock(snapshotMutex);
+            changed = cached.status != value.status ||
+                      std::fabs(cached.position - value.position) >= 0.05 ||
+                      std::fabs(cached.duration - value.duration) >= 0.05 ||
+                      cached.error != value.error;
+            cached = std::move(value);
+        }
+        if (changed) notifyStateChanged();
+    }
     void failure(const std::wstring& text) {
         auto state = cachedSnapshot(); state.status = Status::error; state.error = text; cache(std::move(state));
+    }
+    void clearDormantLocked() {
+        pausedSinceMs = 0;
+        dormantPaused = false;
+        dormantPosition = 0.0;
+        dormantAudioTrack = -1;
+        dormantAudioTracks.clear();
+    }
+    bool hasVideoTrackLocked() const {
+        if (!player) return false;
+        unsigned width = 0, height = 0;
+        if (api.dimensions && api.dimensions(player, 0, &width, &height) == 0 && width > 0 && height > 0)
+            return true;
+        auto* head = api.libvlc_video_get_track_description(player);
+        std::unique_ptr<libvlc_track_description_t, decltype(api.libvlc_track_description_list_release)>
+            releaseTracks(head, api.libvlc_track_description_list_release);
+        for (auto node = head; node; node = node->p_next) {
+            if (node->i_id >= 0) return true;
+        }
+        return false;
+    }
+    std::vector<Track> tracksLocked(bool subtitles) const {
+        if (!player) return {};
+        int selected = subtitles ? api.libvlc_video_get_spu(player) : api.libvlc_audio_get_track(player);
+        auto* head = subtitles ? api.libvlc_video_get_spu_description(player) : api.libvlc_audio_get_track_description(player);
+        std::unique_ptr<libvlc_track_description_t, decltype(api.libvlc_track_description_list_release)>
+            releaseTracks(head, api.libvlc_track_description_list_release);
+        std::vector<Track> result;
+        for (auto node = head; node && result.size() < 1024; node = node->p_next) {
+            auto label = wide(node->psz_name);
+            if (label.empty()) label = node->i_id < 0 ? L"Off" : L"Track " + std::to_wstring(node->i_id);
+            result.push_back({node->i_id, std::move(label), node->i_id == selected});
+        }
+        return result;
     }
     void releasePlayer() {
         interactiveMenu = -1;
@@ -275,7 +344,7 @@ struct VlcBackend::Impl {
         std::lock_guard lock(discErrorMutex);
         discError.clear();
     }
-    void ensureInstance(bool camera, bool compact, bool inspectRenderer) {
+    void ensureInstance(const vlc_video::MemoryPolicy& policy, bool camera, bool inspectRenderer) {
         if (instance) return;
         // VLC reads additional plugin roots from its process environment.
         // The normal isolated worker receives a clean copy. Do not mutate a
@@ -285,26 +354,36 @@ struct VlcBackend::Impl {
         api.load(runtime);
         // Instance-only settings; never read/save installed VLC preferences,
         // change the OS HDR toggle, copy video frames, or force an SDR conversion.
-        const char* arguments[] = { "--ignore-config", "--no-media-library", "--no-video-title-show",
-            "--no-osd", "--no-snapshot-preview", "--avcodec-hw=any", "--vout=direct3d11"
+        std::vector<const char*> arguments;
+        arguments.reserve(24);
+        arguments.push_back("--ignore-config");
+        arguments.push_back("--no-media-library");
+        arguments.push_back("--no-video-title-show");
+        arguments.push_back("--no-osd");
+        arguments.push_back("--no-snapshot-preview");
+        arguments.push_back("--no-metadata-network-access");
+        arguments.push_back("--no-stats");
+        arguments.push_back(policy.hwAccel ? policy.hwAccel : "--avcodec-hw=any");
+        arguments.push_back("--vout=direct3d11");
+        if (policy.fileCaching) arguments.push_back(policy.fileCaching);
+        if (policy.networkCaching) arguments.push_back(policy.networkCaching);
+        if (policy.dropLateFrames) arguments.push_back("--drop-late-frames");
+        if (policy.skipFrames) arguments.push_back("--skip-frames");
 #ifdef MEDIA_LOCKED_VLC_PLUGIN_INDEX
-            // The source launcher hashes and holds this runtime's module index and DLLs.
-            // File modification times may differ after materializing its private cache.
-            , "--no-plugins-scan"
+        // The source launcher hashes and holds this runtime's module index and DLLs.
+        // File modification times may differ after materializing its private cache.
+        arguments.push_back("--no-plugins-scan");
 #endif
-            , nullptr, nullptr, nullptr, nullptr
-        };
         // VLC 3 set_hwnd() later clears per-player hw/vout overrides (lib/media_player.c:1222).
         // These are instance defaults; actual embedded output is selected by VLC's module loader.
-        int argc = static_cast<int>(std::size(arguments)) - 4;
         // VLC 3 otherwise inserts its own binaural effect when mmdevice
         // detects headphones. Use the ordinary matrix on stereo headsets.
-        if (audio_endpoint::stereoHeadphones()) arguments[argc++] = "--stereo-mode=1";
-        if (camera) arguments[argc++] = "--dshow-adev=none";
-        if (compact) arguments[argc++] = "--avcodec-threads=2";
+        if (audio_endpoint::stereoHeadphones()) arguments.push_back("--stereo-mode=1");
+        if (camera) arguments.push_back("--dshow-adev=none");
+        if (policy.avcodecThreads) arguments.push_back(policy.avcodecThreads);
         const bool observable = inspectRenderer && api.observe && api.unobserve && api.dimensions;
-        if (requestScaler && observable) arguments[argc++] = "--d3d11-upscale-mode=super";
-        instance = api.libvlc_new(argc, arguments);
+        if (requestScaler && observable) arguments.push_back("--d3d11-upscale-mode=super");
+        instance = api.libvlc_new(static_cast<int>(arguments.size()), arguments.data());
         if (!instance) throw std::runtime_error(utf8(api.error(L"VLC initialization failed.")));
         version = wide(api.libvlc_get_version());
         if (observable) {
@@ -334,6 +413,14 @@ struct VlcBackend::Impl {
         }
         if (controls & muteControl) api.libvlc_audio_set_mute(player, desiredMute.load() ? 1 : 0);
         if (controls & rateControl) api.libvlc_media_player_set_rate(player, static_cast<float>(desiredRate.load()));
+        const int track = pendingAudioTrack.load();
+        if (track >= 0) {
+            const auto st = api.libvlc_media_player_get_state(player);
+            if (st == libvlc_Playing || st == libvlc_Paused) {
+                if (api.libvlc_audio_set_track(player, track) == 0)
+                    pendingAudioTrack.store(-1);
+            }
+        }
         if ((controls & playControl) && !desiredPaused.load()) {
             stopIssued=false;
             if (api.libvlc_media_player_get_state(player)==libvlc_Ended) api.libvlc_media_player_stop(player);
@@ -353,10 +440,13 @@ struct VlcBackend::Impl {
             const bool desktop = path == disc::previewLocation(2);
             const auto optical = disc::opticalAddress(path);
             bluray = path.starts_with(L"bluray:///");
+            const bool isDiscOrCapture = bluray || camera || desktop || optical.has_value() ||
+                                         path.starts_with(L"dvd:");
             const bool local = local_read::boundedPrefetch(path);
             const auto display = local ? vlc_video::display(video) : vlc_video::Display{};
+            const auto policy = vlc_video::memoryPolicy(path, local, isDiscOrCapture, display);
             outputWindow = video;
-            ensureInstance(camera, vlc_video::compactTransport(path,local,display), display.superResolution);
+            ensureInstance(policy, camera, display.superResolution);
             if (bluray && api.dialogs) {
                 libvlc_dialog_cbs callbacks{};
                 callbacks.pf_display_error = discDialog;
@@ -438,25 +528,58 @@ struct VlcBackend::Impl {
         // LibVLC does not retain the handle after the setter returns.
         return submit(equalizer.get());
     }
+    bool wakeDormant(bool startPlaying, std::optional<double> overrideSeek = {}) {
+        std::wstring source;
+        HWND video = nullptr;
+        DWORD videoThread = 0, videoProcess = 0;
+        double resumePos = 0.0;
+        int restoreTrack = -1;
+        {
+            std::lock_guard lock(nativeMutex);
+            if (!dormantPaused || openedPath.empty() || !openedVideo) return false;
+            source = openedPath;
+            video = openedVideo;
+            videoThread = openedVideoThread;
+            videoProcess = openedVideoProcess;
+            resumePos = overrideSeek.value_or(dormantPosition);
+            restoreTrack = dormantAudioTrack;
+            clearDormantLocked();
+        }
+        vlc_detail::joinOpeningWorker(worker);
+        stopRequested.store(false);
+        desiredPaused.store(!startPlaying);
+        pendingSeek.store(std::max(0.0, resumePos));
+        pendingAudioTrack.store(restoreTrack);
+        pendingControls.fetch_or(volumeControl | muteControl | rateControl |
+                                 (startPlaying ? playControl : pauseControl));
+        try {
+            openingNative.store(true);
+            worker = std::jthread([this, source, video, videoThread, videoProcess](std::stop_token token) {
+                begin(source, video, videoThread, videoProcess, token);
+                openingNative.store(false);
+            });
+            return true;
+        } catch (const std::exception& exception) {
+            openingNative.store(false);
+            failure(wide(exception.what()));
+            return false;
+        }
+    }
     std::vector<Track> tracks(bool subtitles) {
         std::unique_lock lock(nativeMutex, std::try_to_lock);
-        if (!lock || !player) return {};
-        int selected = subtitles ? api.libvlc_video_get_spu(player) : api.libvlc_audio_get_track(player);
-        auto* head = subtitles ? api.libvlc_video_get_spu_description(player) : api.libvlc_audio_get_track_description(player);
-        std::unique_ptr<libvlc_track_description_t, decltype(api.libvlc_track_description_list_release)>
-            releaseTracks(head, api.libvlc_track_description_list_release);
-        std::vector<Track> result;
-        for (auto node = head; node && result.size() < 1024; node = node->p_next) {
-            auto label = wide(node->psz_name);
-            if (label.empty()) label = node->i_id < 0 ? L"Off" : L"Track " + std::to_wstring(node->i_id);
-            result.push_back({node->i_id, std::move(label), node->i_id == selected});
-        }
-        return result;
+        if (!lock) return {};
+        if (!player) return (!subtitles && dormantPaused) ? dormantAudioTracks : std::vector<Track>{};
+        return tracksLocked(subtitles);
     }
 };
 
 VlcBackend::VlcBackend(std::filesystem::path runtime) : impl_(std::make_unique<Impl>(std::move(runtime))) {}
 VlcBackend::~VlcBackend() { shutdown(); }
+void VlcBackend::setStateChangedCallback(StateChangedCallback callback) {
+    Backend::setStateChangedCallback(callback);
+    std::lock_guard lock(impl_->snapshotMutex);
+    impl_->stateChanged = std::move(callback);
+}
 const wchar_t* VlcBackend::id() const { return L"vlc"; }
 const wchar_t* VlcBackend::name() const { return L"VLC"; }
 bool VlcBackend::prepareRtx(bool enable) {
@@ -494,6 +617,16 @@ bool VlcBackend::open(const std::wstring& path, HWND video, HWND, std::wstring& 
         }
     } catch (const std::exception& exception) { error = wide(exception.what()); return false; }
     shutdown();
+    {
+        std::lock_guard lock(impl_->nativeMutex);
+        impl_->clearDormantLocked();
+        impl_->openedPath = source;
+        impl_->openedVideo = video;
+        impl_->openedVideoThread = videoThread;
+        impl_->openedVideoProcess = videoProcess;
+        impl_->openedLocal = !isLocation(source) && local_read::boundedPrefetch(source);
+    }
+    impl_->pendingAudioTrack.store(-1);
     impl_->stopRequested.store(false);
     impl_->desiredPaused.store(false);
     impl_->pendingSeek.store(std::numeric_limits<double>::quiet_NaN());
@@ -551,6 +684,27 @@ Snapshot VlcBackend::poll() {
     if (currentMute >= 0) state.muted = currentMute != 0;
     if (currentRate > 0) state.rate = currentRate;
     if (state.status == Status::playing || state.status == Status::paused) impl_->refreshRenderer();
+    // BUG-047: Retire local seekable audio-only libVLC pipelines after 120s of
+    // continuous pause with exact-PTS seamless resume. Video streams stay live
+    // so paused frame visibility and DirectComposition extent contracts remain intact.
+    if (state.status == Status::paused && !impl_->stopRequested.load() &&
+        impl_->openedLocal && !impl_->bluray && state.duration > 0.0 &&
+        impl_->api.libvlc_media_player_is_seekable(impl_->player) &&
+        !impl_->hasVideoTrackLocked()) {
+        const auto now = GetTickCount64();
+        if (!impl_->pausedSinceMs) {
+            impl_->pausedSinceMs = now;
+        } else if (now - impl_->pausedSinceMs >= vlc_detail::pausedDwellRetireMs) {
+            impl_->dormantPosition = state.position;
+            impl_->dormantAudioTrack = impl_->api.libvlc_audio_get_track(impl_->player);
+            impl_->dormantAudioTracks = impl_->tracksLocked(false);
+            impl_->releaseAll();
+            impl_->dormantPaused = true;
+            impl_->pausedSinceMs = 0;
+        }
+    } else {
+        impl_->pausedSinceMs = 0;
+    }
     if (impl_->bluray) {
         std::lock_guard detail(impl_->discErrorMutex);
         if (!impl_->discError.empty()) state.error = impl_->discError;
@@ -564,11 +718,15 @@ Snapshot VlcBackend::poll() {
     impl_->cache(state); return state;
 }
 void VlcBackend::play() {
+    if (impl_->wakeDormant(true)) return;
     impl_->stopRequested.store(false);
     impl_->desiredPaused.store(false);
     impl_->pendingControls.fetch_or(Impl::playControl);
     std::unique_lock lock(impl_->nativeMutex, std::try_to_lock);
-    if (lock) impl_->applyControls();
+    if (lock) {
+        impl_->pausedSinceMs = 0;
+        impl_->applyControls();
+    }
 }
 void VlcBackend::pause() {
     impl_->desiredPaused.store(true);
@@ -580,15 +738,28 @@ void VlcBackend::stop() {
     impl_->stopRequested.store(true);
     if (impl_->worker.joinable()) impl_->worker.request_stop();
     std::unique_lock lock(impl_->nativeMutex, std::try_to_lock);
-    if (lock && impl_->player && !std::exchange(impl_->stopIssued,true)) impl_->api.libvlc_media_player_stop(impl_->player);
+    if (lock) {
+        impl_->clearDormantLocked();
+        if (impl_->player && !std::exchange(impl_->stopIssued,true)) impl_->api.libvlc_media_player_stop(impl_->player);
+    }
     auto state = impl_->cachedSnapshot(); state.status = Status::stopped; state.position = 0;
     state.error.clear(); impl_->cache(std::move(state));
 }
 void VlcBackend::seek(double seconds) {
     if (!std::isfinite(seconds)) return;
-    impl_->pendingSeek.store(std::max(0.0, seconds));
+    const double clamped = std::max(0.0, seconds);
+    if (impl_->wakeDormant(false, clamped)) {
+        auto state = impl_->cachedSnapshot();
+        state.position = state.duration > 0 ? std::min(clamped, state.duration) : clamped;
+        impl_->cache(std::move(state));
+        return;
+    }
+    impl_->pendingSeek.store(clamped);
     std::unique_lock lock(impl_->nativeMutex, std::try_to_lock);
-    if (lock) impl_->applySeek();
+    if (lock) {
+        impl_->pausedSinceMs = 0;
+        impl_->applySeek();
+    }
 }
 void VlcBackend::volume(int value) {
     value = audio_reference::percent(value); impl_->desiredVolume.store(value);
@@ -714,6 +885,14 @@ bool VlcBackend::selectNavigation(NavigationKind kind, int id, int title) {
     return false;
 }
 void VlcBackend::audioTrack(int id) {
+    {
+        std::lock_guard lock(impl_->nativeMutex);
+        if (impl_->dormantPaused) {
+            impl_->dormantAudioTrack = id;
+            for (auto& tr : impl_->dormantAudioTracks) tr.selected = (tr.id == id);
+            return;
+        }
+    }
     auto lock=impl_->discreteLock();
     if (lock && impl_->player) impl_->api.libvlc_audio_set_track(impl_->player, id);
 }
@@ -733,6 +912,10 @@ void VlcBackend::shutdown() {
     impl_->stopRequested.store(true);
     vlc_detail::joinOpeningWorker(impl_->worker);
     std::lock_guard lock(impl_->nativeMutex);
+    impl_->clearDormantLocked();
+    impl_->openedPath.clear();
+    impl_->openedVideo = nullptr;
+    impl_->openedLocal = false;
     impl_->releaseAll();
     auto state = impl_->cachedSnapshot(); state.status = Status::stopped;
     state.position = 0; state.error.clear(); impl_->cache(std::move(state));

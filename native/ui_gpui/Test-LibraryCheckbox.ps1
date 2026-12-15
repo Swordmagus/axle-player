@@ -1,4 +1,4 @@
-# Invoked by Test-UI.ps1 -LibraryCheckbox with its isolated, populated Video library.
+﻿# Invoked by Test-UI.ps1 -LibraryCheckbox with its isolated, populated Video library.
 $ErrorActionPreference='Stop'
 if(!('CheckboxWindowInput' -as [type])){
     Add-Type -TypeDefinition @'
@@ -54,7 +54,7 @@ $proof.checkboxStates=[Collections.Generic.List[object]]::new()
 $proof.checkboxDeltas=[Collections.Generic.List[object]]::new()
 $proof.checkboxDriverSha256=(Get-FileHash -LiteralPath $PSCommandPath).Hash
 $proof.checkboxSamplerSha256=(Get-FileHash -LiteralPath $DialogSampler).Hash
-$linked=@($build.inputHashes|Where-Object {$_.Path.Replace('\','/').EndsWith('/ui_gpui/src/library_ui.rs')})
+$linked=@($build.inputHashes|Where-Object {$_.Path.Replace('\','/').EndsWith('/ui_gpui/src/library_ui/mod.rs')})
 if($linked.Count -ne 1){throw 'Missing unique library rendering source in the shell receipt.'}
 $proof.checkboxSourceSha256=$linked[0].Hash
 $proof.checkboxHighContrast=[CheckboxWindowInput]::HighContrast()

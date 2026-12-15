@@ -4,6 +4,9 @@ use crate::{
     Engine,
     source_evidence::{CompatibleBase, ProbeStatus, SourceEvidence, VideoSignal},
 };
+use axle_core::{
+    DisplayColorBackend, DisplayColorMode, SdrWhiteLevel, WindowsDxgiDisplayBackend,
+};
 
 // DXGI_COLOR_SPACE_TYPE values from dxgicommon.h. Only explicitly matched
 // combinations drive a display-specific policy. A capability bit alone cannot.
@@ -42,7 +45,8 @@ impl OutputEvidence {
     }
 
     pub(crate) fn sdr_709(self) -> bool {
-        self.hdr_active == Some(false) && matches!(self.space, Some(RGB_FULL_G22_P709 | RGB_STUDIO_G22_P709))
+        self.hdr_active == Some(false)
+            && matches!(self.space, Some(RGB_FULL_G22_P709 | RGB_STUDIO_G22_P709))
     }
 
     fn pq_10(self) -> bool {
@@ -50,6 +54,18 @@ impl OutputEvidence {
             && self.hdr_supported != Some(false)
             && self.space == Some(RGB_FULL_PQ_P2020)
             && matches!(self.bits, Some(10 | 12 | 16))
+    }
+
+    /// Convert Windows DXGI observations into the cross-platform `axle_core::DisplayColorMode`.
+    pub fn to_display_color_mode(self) -> DisplayColorMode {
+        let backend = WindowsDxgiDisplayBackend::from_windows_report(
+            self.space,
+            self.bits.and_then(|b| u8::try_from(b).ok()),
+            self.hdr_supported,
+            self.hdr_active,
+            SdrWhiteLevel::default(),
+        );
+        backend.display_mode()
     }
 
     pub fn trace(self) -> String {
@@ -85,8 +101,9 @@ impl OutputEvidence {
             Some(n) => format!("DXGI colour space {n}"),
             None => "unknown colour space".into(),
         };
-        let depth =
-            self.bits.map_or_else(|| "unreported bit depth".into(), |n| format!("{n} bits per colour"));
+        let depth = self
+            .bits
+            .map_or_else(|| "unreported bit depth".into(), |n| format!("{n} bits per colour"));
         format!("Windows HDR {active}, {space}, {depth}")
     }
 }
@@ -111,7 +128,11 @@ impl SourceEvidence {
             }
             let base = self.compatible_base();
             if self.hdr10_plus_signalled() {
-                notes.push("HDR10+ is signalled. End-to-end dynamic metadata delivery is unverified.");
+                notes.push(if engine == Engine::Mpv {
+                    "HDR10+ is signalled. libmpv gpu-next applies dynamic tone-mapping via libplacebo; end-to-end dynamic metadata delivery is unverified."
+                } else {
+                    "HDR10+ is signalled. End-to-end dynamic metadata delivery is unverified."
+                });
             }
             if self.dolby_vision {
                 notes.push(match base {
@@ -122,6 +143,8 @@ impl SourceEvidence {
                 });
                 notes.push(if engine == Engine::Mpc {
                     "Native Dolby Vision output is unverified for the compatibility player."
+                } else if engine == Engine::Mpv {
+                    "libmpv gpu-next reshapes Dolby Vision RPU via libplacebo; the packaged composition presenter has no native Dolby Vision signalling path."
                 } else {
                     "The packaged composition presenter has no native Dolby Vision signalling path."
                 });
@@ -136,8 +159,15 @@ impl SourceEvidence {
                 } else if output.sdr_709() {
                     "HDR-to-SDR conversion is available for the reported SDR output."
                 } else if output.pq_10() && (base == CompatibleBase::Hlg || self.hlg) {
-                    "The desktop uses PQ. HLG-to-PQ conversion is unverified."
-                } else if output.pq_10() && engine == Engine::MpcNative && base == CompatibleBase::Hdr10 {
+                    if engine == Engine::Mpv {
+                        "The desktop uses PQ. libmpv gpu-next maps HLG via target-colorspace-hint; HLG-to-PQ conversion is unverified."
+                    } else {
+                        "The desktop uses PQ. HLG-to-PQ conversion is unverified."
+                    }
+                } else if output.pq_10()
+                    && matches!(engine, Engine::MpcNative | Engine::Mpv)
+                    && base == CompatibleBase::Hdr10
+                {
                     "The native presenter supports a 10-bit PQ swap chain and HDR10 metadata."
                 } else if output.pq_10() {
                     "The reported output accepts a 10-bit PQ desktop. Video presentation is unverified."

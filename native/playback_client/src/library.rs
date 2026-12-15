@@ -129,22 +129,24 @@ unsafe fn copy_record(value: *const u16, length: usize) -> Option<OsString> {
 /// The bridge must return the exact context from records, exclusively and
 /// synchronously, and pass a string meeting copy_record's span contract.
 unsafe extern "C" fn collect(output: *mut c_void, value: *const u16, length: usize) {
-    let output = output.cast::<Option<Vec<OsString>>>();
-    if output.is_null() || !output.is_aligned() {
-        return;
-    }
-    // SAFETY: records owns this live Option and does not access it during
-    // the bridge's serial visitor calls. The string is a separate allocation.
-    let output = unsafe { &mut *output };
-    if let Some(entries) = output {
-        // SAFETY: the bridge borrows the unmodified WCHAR span until we return.
-        if let Some(row) = unsafe { copy_record(value, length) } {
-            entries.push(row);
-        } else {
-            // Never treat a malformed record as a successful shorter queue.
-            *output = None;
+    catch_ffi_callback(|| {
+        let output = output.cast::<Option<Vec<OsString>>>();
+        if output.is_null() || !output.is_aligned() {
+            return;
         }
-    }
+        // SAFETY: records owns this live Option and does not access it during
+        // the bridge's serial visitor calls. The string is a separate allocation.
+        let output = unsafe { &mut *output };
+        if let Some(entries) = output {
+            // SAFETY: the bridge borrows the unmodified WCHAR span until we return.
+            if let Some(row) = unsafe { copy_record(value, length) } {
+                entries.push(row);
+            } else {
+                // Never treat a malformed record as a successful shorter queue.
+                *output = None;
+            }
+        }
+    });
 }
 
 fn records(call: impl FnOnce(Visitor, *mut c_void) -> bool) -> (bool, Vec<OsString>) {
@@ -235,29 +237,31 @@ fn snapshot_with<T>(root: &Path, make: fn(PathBuf, u64) -> T) -> Option<LibraryS
     unsafe extern "C" fn collect_group<T>(
         ctx: *mut c_void, kind: u32, ptr: *const u16, len: usize, ticks: u64,
     ) {
-        let ctx = ctx.cast::<Groups<T>>();
-        if ctx.is_null() || !ctx.is_aligned() {
-            return;
-        }
-        // SAFETY: snapshot_with pairs this exact monomorphization with a
-        // live Groups<T>. No other access occurs during the serial callback.
-        let groups = unsafe { &mut *ctx };
-        if groups.invalid || !matches!(kind, 0..=3 | 5) {
-            groups.invalid = true;
-            return;
-        }
-        // SAFETY: readLibrarySnapshot keeps each path alive throughout visitV2.
-        let Some(row) = (unsafe { copy_record(ptr, len) }) else {
-            groups.invalid = true;
-            return;
-        };
-        let path = PathBuf::from(row);
-        match kind {
-            0 | 1 => groups.folders[kind as usize].push(path),
-            2 | 3 => groups.media[kind as usize - 2].push((groups.make)(path, ticks)),
-            5 => groups.playlists.push(path),
-            _ => {}
-        }
+        catch_ffi_callback(|| {
+            let ctx = ctx.cast::<Groups<T>>();
+            if ctx.is_null() || !ctx.is_aligned() {
+                return;
+            }
+            // SAFETY: snapshot_with pairs this exact monomorphization with a
+            // live Groups<T>. No other access occurs during the serial callback.
+            let groups = unsafe { &mut *ctx };
+            if groups.invalid || !matches!(kind, 0..=3 | 5) {
+                groups.invalid = true;
+                return;
+            }
+            // SAFETY: readLibrarySnapshot keeps each path alive throughout visitV2.
+            let Some(row) = (unsafe { copy_record(ptr, len) }) else {
+                groups.invalid = true;
+                return;
+            };
+            let path = PathBuf::from(row);
+            match kind {
+                0 | 1 => groups.folders[kind as usize].push(path),
+                2 | 3 => groups.media[kind as usize - 2].push((groups.make)(path, ticks)),
+                5 => groups.playlists.push(path),
+                _ => {}
+            }
+        });
     }
     let root = wide(root).ok()?;
     let mut groups = Groups {

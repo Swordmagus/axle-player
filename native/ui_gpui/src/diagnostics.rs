@@ -260,7 +260,7 @@ struct Inbox {
 struct Shared {
     start: Instant, start_ms: u64, session: String, build: Option<String>,
     inbox: Mutex<Inbox>, wake: Condvar, status: Mutex<JournalStatus>,
-    pulse: AtomicU64, dropped: AtomicU64, suppressed: AtomicU64, stopping: AtomicBool,
+    pulse: AtomicU64, ui_idle: AtomicBool, dropped: AtomicU64, suppressed: AtomicU64, stopping: AtomicBool,
 }
 impl Shared {
     fn elapsed(&self) -> u64 { self.start.elapsed().as_millis() as u64 }
@@ -437,7 +437,7 @@ impl Writer {
             self.captured_drops = drops;
         }
     }
-    fn run(shared: Arc<Shared>, dir: Option<PathBuf>) {
+    fn init_session(shared: &Arc<Shared>, dir: Option<PathBuf>) -> (Self, Ownership) {
         let store = dir.map(|directory| Store { directory, slots:SLOTS, limit:SLOT_BYTES, current:None });
         let mut ownership = Ownership::default();
         let mut prior = Vec::new();
@@ -457,62 +457,76 @@ impl Writer {
         }
         writer.write_pending(shared.elapsed(), false);
         writer.developer_rows();
+        (writer, ownership)
+    }
+    fn wait_for_work(&self) -> (VecDeque<Notice>, ContextInfo, bool, u64, u64) {
+        let mut inbox = lock(&self.shared.inbox);
         loop {
-            let (notices, ctx, stopping, now, pulse) = {
-                let mut inbox = lock(&shared.inbox);
-                loop {
-                    let now = shared.elapsed();
-                    if !inbox.notices.is_empty() || shared.stopping.load(Ordering::Acquire) || now >= writer.clock.next { break; }
-                    let remaining = Duration::from_millis(writer.clock.next - now);
-                    inbox = shared.wake.wait_timeout(inbox, remaining).unwrap_or_else(|e| e.into_inner()).0;
-                }
-                let now = shared.elapsed();
-                (std::mem::take(&mut inbox.notices), inbox.context, shared.stopping.load(Ordering::Acquire),
-                 now, shared.pulse.load(Ordering::Acquire))
-            };
+            let now = self.shared.elapsed();
+            if !inbox.notices.is_empty() || self.shared.stopping.load(Ordering::Acquire) || now >= self.clock.next { break; }
+            let remaining = Duration::from_millis(self.clock.next - now);
+            inbox = self.shared.wake.wait_timeout(inbox, remaining).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let now = self.shared.elapsed();
+        (std::mem::take(&mut inbox.notices), inbox.context, self.shared.stopping.load(Ordering::Acquire),
+         now, self.shared.pulse.load(Ordering::Acquire))
+    }
+    fn run_watchdog_check(&mut self, now: u64, pulse: u64, ctx: ContextInfo, ownership: &mut Ownership) {
+        let effective_pulse = if self.shared.ui_idle.load(Ordering::Acquire) { now } else { pulse };
+        let Some((heartbeat, change)) = self.clock.check(now, effective_pulse) else { return; };
+        let ms = self.shared.start_ms.saturating_add(now);
+        {
+            let mut status = lock(&self.shared.status);
+            status.last_check_unix_ms = Some(ms);
+            status.last_check_utc = Some(iso_utc(ms));
+        }
+        self.note_losses(now, ctx);
+        if let Some(change) = change { self.add(now, ctx, change); }
+        self.add(now, ctx, heartbeat);
+        self.write_pending(now, false);
+        self.recover_deferred_ownership(now, ctx, ownership);
+        self.developer_rows();
+    }
+    fn recover_deferred_ownership(&mut self, now: u64, ctx: ContextInfo, ownership: &mut Ownership) {
+        if ownership.lease.is_some() { return; }
+        let Some(store) = &self.store else { return; };
+        if store.prepare().is_err() { return; }
+        let mut missed = Vec::new();
+        ownership.claim(store, &self.shared.session, &mut missed);
+        if ownership.lease.is_none() { return; }
+        let restored = store.previous(&mut missed);
+        {
+            let mut status = lock(&self.shared.status);
+            for entry in restored { remember(&mut status.recent, entry); }
+        }
+        for p in missed {
+            self.add_observation(now, ctx, Observation::journal(Severity::Warning, "unclean_previous_session",
+                "The previous process has ended. Its exclusive session marker remained active and no orderly-end record was found.",
+                Some(i64::from(p.pid))), Some(p.session), None);
+        }
+        self.write_pending(now, false);
+    }
+    fn finish_session(&mut self, now: u64, ctx: ContextInfo, ownership: &mut Ownership) {
+        self.write_pending(now, true);
+        self.note_losses(now, ctx);
+        self.add(now, ctx, Observation::journal(Severity::Info, "session_ended",
+            "The player requested an orderly journal shutdown.", None));
+        self.write_pending(now, true);
+        ownership.finish();
+    }
+    fn run(shared: Arc<Shared>, dir: Option<PathBuf>) {
+        let (mut writer, mut ownership) = Self::init_session(&shared, dir);
+        loop {
+            let (notices, ctx, stopping, now, pulse) = writer.wait_for_work();
             writer.write_pending(now, false);
             for notice in notices {
                 writer.add_observation(notice.at, notice.context, notice.observation, None, notice.native);
                 writer.write_pending(now, notice.ack.is_some());
                 if let Some(ack) = notice.ack { let _ = ack.try_send(()); }
             }
-            if let Some((heartbeat, change)) = writer.clock.check(now, pulse) {
-                let ms = shared.start_ms.saturating_add(now);
-                {
-                    let mut status = lock(&shared.status);
-                    status.last_check_unix_ms = Some(ms);
-                    status.last_check_utc = Some(iso_utc(ms));
-                }
-                writer.note_losses(now, ctx);
-                if let Some(change) = change { writer.add(now, ctx, change); }
-                writer.add(now, ctx, heartbeat);
-                writer.write_pending(now, false);
-                if ownership.lease.is_none() && let Some(store) = &writer.store && store.prepare().is_ok() {
-                    let mut missed = Vec::new();
-                    ownership.claim(store, &shared.session, &mut missed);
-                    if ownership.lease.is_some() {
-                        let restored = store.previous(&mut missed);
-                        {
-                            let mut status = lock(&shared.status);
-                            for entry in restored { remember(&mut status.recent, entry); }
-                        }
-                        for p in missed {
-                            writer.add_observation(now, ctx, Observation::journal(Severity::Warning, "unclean_previous_session",
-                                "The previous process has ended. Its exclusive session marker remained active and no orderly-end record was found.",
-                                Some(i64::from(p.pid))), Some(p.session), None);
-                        }
-                        writer.write_pending(now, false);
-                    }
-                }
-                writer.developer_rows();
-            }
+            writer.run_watchdog_check(now, pulse, ctx, &mut ownership);
             if stopping {
-                writer.write_pending(now, true);
-                writer.note_losses(now, ctx);
-                writer.add(now, ctx, Observation::journal(Severity::Info, "session_ended",
-                    "The player requested an orderly journal shutdown.", None));
-                writer.write_pending(now, true);
-                ownership.finish();
+                writer.finish_session(now, ctx, &mut ownership);
                 return;
             }
         }
@@ -543,7 +557,7 @@ impl Journal {
             write_error:directory.is_none().then(|| "No player profile directory is available.".into()), ..Default::default() };
         let shared = Arc::new(Shared { start:Instant::now(), start_ms, session, build:source_build.and_then(id_field),
             inbox:Mutex::new(Inbox::default()), wake:Condvar::new(), status:Mutex::new(status), pulse:AtomicU64::new(0),
-            dropped:AtomicU64::new(0), suppressed:AtomicU64::new(0), stopping:AtomicBool::new(false) });
+            ui_idle:AtomicBool::new(false), dropped:AtomicU64::new(0), suppressed:AtomicU64::new(0), stopping:AtomicBool::new(false) });
         let (done, finished) = mpsc::sync_channel(1);
         let state = shared.clone();
         let worker = match thread::Builder::new().name("player-diagnostics".into()).spawn(move || {
@@ -559,8 +573,17 @@ impl Journal {
         Self { shared, worker, finished }
     }
     pub fn pulse(&self, context: ContextInfo) {
+        self.shared.ui_idle.store(false, Ordering::Release);
         self.shared.pulse.store(self.shared.elapsed(), Ordering::Release);
         if let Ok(mut inbox) = self.shared.inbox.try_lock() { inbox.context = context; }
+    }
+    /// Marks the UI event loop as intentionally sleeping at 0 Hz (idle/paused)
+    /// so the watchdog does not emit false `ui_pulse_overdue` warnings.
+    pub fn set_ui_idle(&self, idle: bool) {
+        self.shared.ui_idle.store(idle, Ordering::Release);
+        if !idle {
+            self.shared.pulse.store(self.shared.elapsed(), Ordering::Release);
+        }
     }
     #[track_caller]
     pub fn report(&self, severity: Severity, category: &'static str, event: &'static str, function: &'static str,
@@ -828,15 +851,18 @@ impl Store {
                 // If every other slot belongs to a live writer, recycle only
                 // our own full segment. Full simultaneous journals keep moving.
                 Err(_) if self.current.is_some() => {
-                    let own = self.current.as_mut().unwrap();
-                    own.file.set_len(0)?;
-                    own.file.seek(SeekFrom::Start(0))?;
-                    own.length = 0;
+                    if let Some(own) = self.current.as_mut() {
+                        own.file.set_len(0)?;
+                        own.file.seek(SeekFrom::Start(0))?;
+                        own.length = 0;
+                    }
                 }
                 Err(e) => return Err(e),
             }
         }
-        let slot = self.current.as_mut().unwrap();
+        let Some(slot) = self.current.as_mut() else {
+            return Err(io::Error::other("no active report segment"));
+        };
         if let Err(e) = slot.file.write_all(line).and_then(|()| if durable { slot.file.sync_data() } else { Ok(()) }) {
             let _ = slot.file.set_len(slot.length);
             self.current = None;
@@ -883,7 +909,7 @@ mod tests {
     fn shared() -> Shared {
         Shared { start:Instant::now(), start_ms:0, session:"0000000000000-1-1".into(), build:None,
             inbox:Mutex::new(Inbox::default()), wake:Condvar::new(), status:Mutex::new(JournalStatus::default()),
-            pulse:AtomicU64::new(0), dropped:AtomicU64::new(0), suppressed:AtomicU64::new(0), stopping:AtomicBool::new(false) }
+            pulse:AtomicU64::new(0), ui_idle:AtomicBool::new(false), dropped:AtomicU64::new(0), suppressed:AtomicU64::new(0), stopping:AtomicBool::new(false) }
     }
     #[test]
     fn monotonic_checks_and_stall_recovery() {

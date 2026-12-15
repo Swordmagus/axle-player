@@ -1,6 +1,10 @@
 //! Routing consumes the header fields collected by the bounded bridge reader.
 #![forbid(unsafe_code)]
 
+use axle_core::{
+    AudioCodec, DolbyVisionBaseLayer, DolbyVisionProfile, HdrFormat,
+};
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ProbeStatus {
     #[default]
@@ -266,6 +270,63 @@ impl SourceEvidence {
             Some(VideoSignal::Pq)
         } else {
             None
+        }
+    }
+
+    /// Map probed container headers into the cross-platform `axle_core::HdrFormat` taxonomy.
+    pub fn hdr_format(&self) -> HdrFormat {
+        match self.video_signal() {
+            None => HdrFormat::Sdr,
+            Some(VideoSignal::Hdr10) => HdrFormat::Hdr10,
+            Some(VideoSignal::Hdr10Plus) => HdrFormat::Hdr10Plus,
+            Some(VideoSignal::Hlg) => HdrFormat::Hlg,
+            Some(VideoSignal::Pq) => HdrFormat::PqOnly,
+            Some(VideoSignal::DolbyVision(base)) => {
+                let dv_base = match base {
+                    CompatibleBase::Hdr10 => DolbyVisionBaseLayer::Hdr10,
+                    CompatibleBase::Hlg => DolbyVisionBaseLayer::Hlg,
+                    CompatibleBase::Sdr => DolbyVisionBaseLayer::Sdr,
+                    CompatibleBase::Unconfirmed => DolbyVisionBaseLayer::NoneOrUnconfirmed,
+                };
+                let profile = DolbyVisionProfile::parse(&self.hdr_profile, dv_base);
+                HdrFormat::DolbyVision {
+                    profile,
+                    base: dv_base,
+                    hdr10_plus_companion: self.hdr10_plus_signalled(),
+                }
+            }
+        }
+    }
+
+    /// Map probed first-stream audio format into `axle_core::AudioCodec`.
+    pub fn audio_standard(&self) -> AudioCodec {
+        if self.audios == 0 || (self.status != ProbeStatus::Observed && !self.qualified_video()) {
+            return AudioCodec::Unknown;
+        }
+        AudioCodec::parse_label(&self.audio_codec, "")
+    }
+
+    /// Concise standardized HDR / bit-depth / audio badge string for diagnostics and Info UI.
+    pub fn standards_summary(&self) -> String {
+        let mut parts = Vec::with_capacity(4);
+        let hdr = self.hdr_format();
+        if self.qualified_video() || hdr.is_dolby_vision() {
+            parts.push(hdr.label().to_owned());
+            if matches!(self.depth, 8 | 10 | 12) {
+                parts.push(format!("{}-bit", self.depth));
+            }
+            if !self.primaries.is_empty() && !self.primaries.chars().any(char::is_control) {
+                parts.push(self.primaries.clone());
+            }
+        }
+        let audio = self.audio_standard();
+        if audio != AudioCodec::Unknown {
+            parts.push(audio.label().to_owned());
+        }
+        if parts.is_empty() {
+            "Unprobed media".to_owned()
+        } else {
+            parts.join(" · ")
         }
     }
 

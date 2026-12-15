@@ -2,9 +2,12 @@ use crate::{ffi::*, model::*};
 use std::{
     ffi::c_void,
     marker::PhantomData,
+    mem::{align_of, offset_of, size_of},
     path::{Path, PathBuf},
     ptr::{self, NonNull},
     rc::Rc,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 // Reject malformed callback spans before creating references. The native caller
@@ -30,6 +33,151 @@ fn numeric_action(action: Action, value: f64) -> bool {
         }
 }
 
+/// Result of waiting for a state-dirty notification (`BUG-016 / R07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// State changed; carries the latest monotonic dirty sequence number.
+    Changed(u64),
+    /// Wait timed out with no state change; carries the current sequence number.
+    TimedOut(u64),
+    /// The owning `Player` closed or was dropped; stop waiting.
+    Closed,
+}
+
+#[derive(Default)]
+struct StateWatchState {
+    sequence: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct StateWatchInner {
+    state: Mutex<StateWatchState>,
+    condvar: Condvar,
+}
+
+impl StateWatchInner {
+    fn notify_dirty(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.sequence = guard.sequence.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn close(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.closed = true;
+        guard.sequence = guard.sequence.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+}
+
+/// Thread-safe (`Send + Sync + Clone`) event-driven dirty notifier for `ui_gpui`
+/// background wakeups (`BUG-016 / R07`), keeping `ui_gpui` 100% `#![forbid(unsafe_code)]`.
+#[derive(Clone)]
+pub struct StateNotifier {
+    inner: Arc<StateWatchInner>,
+}
+
+impl StateNotifier {
+    /// Current monotonic dirty sequence number.
+    pub fn sequence(&self) -> u64 {
+        let guard = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.sequence
+    }
+
+    /// True once the owning `Player` has shut down or dropped.
+    pub fn is_closed(&self) -> bool {
+        let guard = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.closed
+    }
+
+    /// Manually wake waiters (e.g., on user input, window focus, or seek command).
+    pub fn notify(&self) {
+        self.inner.notify_dirty();
+    }
+
+    /// Sleep with 0% CPU until `sequence` advances beyond `seen_sequence`,
+    /// `timeout` expires, or the `Player` closes.
+    pub fn wait_for_change(&self, seen_sequence: u64, timeout: Option<Duration>) -> WaitOutcome {
+        let mut guard = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return WaitOutcome::Closed;
+        }
+        if guard.sequence != seen_sequence {
+            return WaitOutcome::Changed(guard.sequence);
+        }
+        match timeout {
+            None => {
+                while !guard.closed && guard.sequence == seen_sequence {
+                    guard = match self.inner.condvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }
+            Some(limit) => {
+                let deadline = std::time::Instant::now() + limit;
+                while !guard.closed && guard.sequence == seen_sequence {
+                    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next_guard, wait_res) =
+                        match self.inner.condvar.wait_timeout(guard, remaining) {
+                            Ok(pair) => pair,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    guard = next_guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        if guard.closed {
+            WaitOutcome::Closed
+        } else if guard.sequence != seen_sequence {
+            WaitOutcome::Changed(guard.sequence)
+        } else {
+            WaitOutcome::TimedOut(guard.sequence)
+        }
+    }
+}
+
+/// # Safety
+/// `context` is the raw `Arc<StateWatchInner>` pointer registered via
+/// `mp_set_state_callback` and kept alive until `mp_set_state_callback(None, null)`
+/// finishes in `Player::drop`. Never re-enters the bridge.
+unsafe extern "C" fn on_native_state_changed(context: *mut c_void) {
+    catch_ffi_callback(|| {
+        if context.is_null() {
+            return;
+        }
+        // SAFETY: bridge.cpp holds stateCallbackMutex across invocation and
+        // unregistration, so the Arc reference owned by Player stays valid here.
+        let inner = unsafe { &*(context.cast::<StateWatchInner>()) };
+        inner.notify_dirty();
+    });
+}
+
 /// # Safety
 /// The bridge supplies the original, exclusively borrowed region vector and
 /// a distinct BGRA allocation valid for the entire callback. Neither escapes.
@@ -42,35 +190,38 @@ unsafe extern "C" fn collect_image(
     bytes: *const u8,
     length: usize,
 ) {
-    const MAX_BYTES: usize = 4096 * 2304 * 4;
-    let output = output.cast::<Vec<BitmapRegion>>();
-    if !readable_span(output, 1)
-        || !readable_span(bytes, length)
-        || width == 0
-        || height == 0
-        || width > 4096
-        || height > 2304
-        || x > 4096 - width
-        || y > 2304 - height
-        || length != width as usize * height as usize * 4
-    {
-        return;
-    }
-    // SAFETY: both image calls pass a local Vec<BitmapRegion> and visit it serially.
-    let output = unsafe { &mut *output };
-    if output.len() >= 32 || output.iter().map(|r| r.bgra.len()).sum::<usize>() > MAX_BYTES - length
-    {
-        return;
-    }
-    // SAFETY: the native vector holds initialized pixels for this checked span.
-    // Copy them while the native allocation is still alive.
-    let bgra = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
-    output.push(BitmapRegion {
-        x,
-        y,
-        width,
-        height,
-        bgra,
+    catch_ffi_callback(|| {
+        const MAX_BYTES: usize = 4096 * 2304 * 4;
+        let output = output.cast::<Vec<BitmapRegion>>();
+        if !readable_span(output, 1)
+            || !readable_span(bytes, length)
+            || width == 0
+            || height == 0
+            || width > 4096
+            || height > 2304
+            || x > 4096 - width
+            || y > 2304 - height
+            || length != width as usize * height as usize * 4
+        {
+            return;
+        }
+        // SAFETY: both image calls pass a local Vec<BitmapRegion> and visit it serially.
+        let output = unsafe { &mut *output };
+        if output.len() >= 32
+            || output.iter().map(|r| r.bgra.len()).sum::<usize>() > MAX_BYTES - length
+        {
+            return;
+        }
+        // SAFETY: the native vector holds initialized pixels for this checked span.
+        // Copy them while the native allocation is still alive.
+        let bgra = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
+        output.push(BitmapRegion {
+            x,
+            y,
+            width,
+            height,
+            bgra,
+        });
     });
 }
 
@@ -79,6 +230,8 @@ unsafe extern "C" fn collect_image(
 /// The Rc marker also keeps destruction on the window's creating thread.
 pub struct Player {
     handle: NonNull<c_void>,
+    watch: Arc<StateWatchInner>,
+    callback_ctx: *const StateWatchInner,
     // The subclass and controller must be used and dropped on the window thread.
     _ui_thread: PhantomData<Rc<()>>,
 }
@@ -94,7 +247,14 @@ pub(crate) struct RawFormats {
     stereo_fold: i32,
 }
 
-const _: () = assert!(std::mem::size_of::<RawFormats>() == 92);
+// Compile-time ABI checks matching `PlaybackFormats` in `ui_gpui/bridge.h` (`BUG-005`).
+const _: () = {
+    assert!(size_of::<RawFormats>() == 92);
+    assert!(align_of::<RawFormats>() == 4);
+    assert!(offset_of!(RawFormats, codec) == 40);
+    assert!(offset_of!(RawFormats, selected_audio) == 72);
+    assert!(offset_of!(RawFormats, stereo_fold) == 88);
+};
 
 /// Selected IDs are backend-local. Unknown or unavailable formats remain absent.
 #[derive(Debug)]
@@ -109,6 +269,49 @@ pub struct ActiveFormats {
 }
 
 impl Player {
+    /// Query backend adapters compiled into the linked bridge DLL (`BUG-039 / A11`).
+    pub fn compiled_adapters() -> CompiledAdapters {
+        crate::model::compiled_adapters()
+    }
+
+    /// Return a `Clone + Send + Sync` event-driven wakeup notifier for background
+    /// idle/paused 0 Hz waiting (`BUG-016 / R07`).
+    pub fn state_notifier(&self) -> StateNotifier {
+        StateNotifier {
+            inner: Arc::clone(&self.watch),
+        }
+    }
+
+    /// Lock-free monotonic dirty sequence number from the native controller.
+    pub fn dirty_sequence(&self) -> u64 {
+        // SAFETY: the live handle owns an atomic sequence counter in PlaybackController.
+        unsafe { mp_dirty_sequence(self.handle.as_ptr()) }
+    }
+
+    /// Borrowed Win32 auto-reset event HANDLE signaled on playback state changes.
+    /// Caller must never close this handle; valid only while `self` is alive.
+    pub fn state_event_handle(&self) -> usize {
+        // SAFETY: returns a borrowed HANDLE value owned by PlaybackController.
+        unsafe { mp_state_event(self.handle.as_ptr()) }
+    }
+
+    /// Synchronously wait for native state changes up to `timeout` (0 = non-blocking check).
+    pub fn wait_dirty(&self, seen_sequence: u64, timeout: Option<Duration>) -> bool {
+        let timeout_ms = match timeout {
+            None => u32::MAX,
+            Some(d) => d.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+        };
+        // SAFETY: live session waits on its owned event handle without borrowing caller memory.
+        unsafe { mp_wait_dirty(self.handle.as_ptr(), seen_sequence, timeout_ms) }
+    }
+
+    /// Wake any thread blocked in `StateNotifier::wait_for_change` or `wait_dirty`.
+    pub fn wake_waiters(&self) {
+        self.watch.notify_dirty();
+        // SAFETY: signals the controller's owned wakeup event on the live handle.
+        unsafe { mp_wake_waiters(self.handle.as_ptr()) };
+    }
+
     /// Opt-in diagnostics for the current generation. No track labels or file names.
     pub fn active_formats(&self, generation: u64) -> Option<ActiveFormats> {
         let mut raw = std::mem::MaybeUninit::<RawFormats>::uninit();
@@ -151,8 +354,22 @@ impl Player {
         // memory. The bridge checks subclass installation, copies both terminated
         // paths and returns either null or a new exclusively owned Playback.
         let handle = unsafe { mp_create(window as *mut c_void, runtime.as_ptr(), worker.as_ptr()) };
+        let handle = NonNull::new(handle).ok_or("Could not initialize playback")?;
+        let watch = Arc::new(StateWatchInner::default());
+        let callback_ctx = Arc::into_raw(Arc::clone(&watch));
+        // SAFETY: callback_ctx stays valid until Player::drop unregisters it
+        // synchronously under bridge.cpp's stateCallbackMutex and then reclaims it.
+        unsafe {
+            mp_set_state_callback(
+                handle.as_ptr(),
+                Some(on_native_state_changed),
+                callback_ctx.cast_mut().cast(),
+            );
+        }
         Ok(Self {
-            handle: NonNull::new(handle).ok_or("Could not initialize playback")?,
+            handle,
+            watch,
+            callback_ctx,
             _ui_thread: PhantomData,
         })
     }
@@ -327,17 +544,20 @@ impl Player {
             len: usize,
             selected: bool,
         ) {
-            let output = output.cast::<Vec<Track>>();
-            if !readable_span(output, 1) || !readable_span(text, len) {
-                return;
-            }
-            // SAFETY: mp_tracks preserves the context and the checked name span
-            // refers to one immutable std::wstring until this callback returns.
-            let (tracks, label) = unsafe { (&mut *output, std::slice::from_raw_parts(text, len)) };
-            tracks.push(Track {
-                id,
-                label: String::from_utf16_lossy(label),
-                selected,
+            catch_ffi_callback(|| {
+                let output = output.cast::<Vec<Track>>();
+                if !readable_span(output, 1) || !readable_span(text, len) {
+                    return;
+                }
+                // SAFETY: mp_tracks preserves the context and the checked name span
+                // refers to one immutable std::wstring until this callback returns.
+                let (tracks, label) =
+                    unsafe { (&mut *output, std::slice::from_raw_parts(text, len)) };
+                tracks.push(Track {
+                    id,
+                    label: String::from_utf16_lossy(label),
+                    selected,
+                });
             });
         }
         let mut tracks = Vec::new();
@@ -425,21 +645,23 @@ impl Player {
             len: usize,
             selected: bool,
         ) {
-            let output = output.cast::<[Vec<Track>; 3]>();
-            if !readable_span(output, 1) || !readable_span(text, len) {
-                return;
-            }
-            // SAFETY: only this serial visitor accesses the original tracks array.
-            let groups = unsafe { &mut *output };
-            if let Some(tracks) = groups.get_mut(group as usize) {
-                // SAFETY: native track.name owns this checked span for the callback.
-                let label = unsafe { std::slice::from_raw_parts(text, len) };
-                tracks.push(Track {
-                    id,
-                    label: String::from_utf16_lossy(label),
-                    selected,
-                });
-            }
+            catch_ffi_callback(|| {
+                let output = output.cast::<[Vec<Track>; 3]>();
+                if !readable_span(output, 1) || !readable_span(text, len) {
+                    return;
+                }
+                // SAFETY: only this serial visitor accesses the original tracks array.
+                let groups = unsafe { &mut *output };
+                if let Some(tracks) = groups.get_mut(group as usize) {
+                    // SAFETY: native track.name owns this checked span for the callback.
+                    let label = unsafe { std::slice::from_raw_parts(text, len) };
+                    tracks.push(Track {
+                        id,
+                        label: String::from_utf16_lossy(label),
+                        selected,
+                    });
+                }
+            });
         }
         let mut choices = Navigation::default();
         // SAFETY: the repr(C) state and array context are disjoint. Native code
@@ -497,6 +719,7 @@ impl Player {
     }
 
     pub fn request_shutdown(&self) {
+        self.watch.close();
         // SAFETY: mp_shutdown signals the controller and leaves ownership with Drop.
         unsafe { mp_shutdown(self.handle.as_ptr()) }
     }
@@ -527,19 +750,21 @@ impl Player {
         /// mp_recent_media passes our exclusive paths vector and one separate
         /// initialized std::wstring buffer for the duration of each call.
         unsafe extern "C" fn visit(output: *mut c_void, value: *const u16, length: usize) {
-            use std::os::windows::ffi::OsStringExt;
-            let output = output.cast::<Vec<PathBuf>>();
-            if !readable_span(output, 1) || length == 0 || !readable_span(value, length) {
-                return;
-            }
-            // SAFETY: callbacks are serial and the original vector is still live.
-            let paths = unsafe { &mut *output };
-            // SAFETY: the checked span belongs to one native recent entry. Copy
-            // it before the callback returns, rejecting embedded path terminators.
-            let value = unsafe { std::slice::from_raw_parts(value, length) };
-            if paths.len() < 30 && !value.contains(&0) {
-                paths.push(std::ffi::OsString::from_wide(value).into());
-            }
+            catch_ffi_callback(|| {
+                use std::os::windows::ffi::OsStringExt;
+                let output = output.cast::<Vec<PathBuf>>();
+                if !readable_span(output, 1) || length == 0 || !readable_span(value, length) {
+                    return;
+                }
+                // SAFETY: callbacks are serial and the original vector is still live.
+                let paths = unsafe { &mut *output };
+                // SAFETY: the checked span belongs to one native recent entry. Copy
+                // it before the callback returns, rejecting embedded path terminators.
+                let value = unsafe { std::slice::from_raw_parts(value, length) };
+                if paths.len() < 30 && !value.contains(&0) {
+                    paths.push(std::ffi::OsString::from_wide(value).into());
+                }
+            });
         }
         let (Ok(root), Ok(opened)) = (wide(root), opened.map(wide).transpose()) else {
             return Vec::new();
@@ -550,7 +775,7 @@ impl Player {
         unsafe {
             mp_recent_media(
                 root.as_ptr(),
-                opened.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+                opened.as_ref().map_or(ptr::null(), WideBuf::as_ptr),
                 visit,
                 (&raw mut paths).cast(),
             );
@@ -601,6 +826,13 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.watch.close();
+        // SAFETY: unregister callback synchronously under bridge.cpp's mutex so
+        // no concurrent worker can touch callback_ctx after this call returns.
+        unsafe { mp_set_state_callback(self.handle.as_ptr(), None, ptr::null_mut()) };
+        // SAFETY: callback_ctx was produced once by Arc::into_raw in Player::new
+        // and is no longer referenced by the native bridge.
+        unsafe { drop(Arc::from_raw(self.callback_ctx)) };
         // SAFETY: this is the sole owner returned by mp_create, still on the
         // window thread. Destruction removes the subclass and frees it exactly once.
         unsafe { mp_destroy(self.handle.as_ptr()) }
@@ -610,6 +842,32 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_notifier_wakes_cross_thread_and_closes_cleanly() {
+        let inner = Arc::new(StateWatchInner::default());
+        let notifier = StateNotifier {
+            inner: Arc::clone(&inner),
+        };
+        assert_eq!(notifier.sequence(), 0);
+        assert_eq!(
+            notifier.wait_for_change(0, Some(Duration::from_millis(5))),
+            WaitOutcome::TimedOut(0)
+        );
+        let worker_notifier = notifier.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            worker_notifier.notify();
+        });
+        assert_eq!(
+            notifier.wait_for_change(0, Some(Duration::from_secs(2))),
+            WaitOutcome::Changed(1)
+        );
+        handle.join().unwrap();
+        inner.close();
+        assert!(notifier.is_closed());
+        assert_eq!(notifier.wait_for_change(1, None), WaitOutcome::Closed);
+    }
 
     #[test]
     fn callback_spans_require_alignment_and_representable_addresses() {

@@ -17,8 +17,14 @@ use windows::Win32::{
     },
 };
 
+use crate::video_plane::SceneHdrState;
+
 // A handle is present only while its renderer owns a validated FP16 UI target.
 static LINEAR_WINDOWS: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
+// A handle is present only while active HDR video playback requests HDR UI
+// composition (BUG-041 / BUG-042). Home, Library, Audio, and SDR playback stay
+// on 8-bit BGRA8 to halve VRAM and shared system RAM.
+static HDR_VIDEO_WINDOWS: RwLock<BTreeSet<usize>> = RwLock::new(BTreeSet::new());
 static WINDOW_OUTPUTS: RwLock<BTreeMap<usize, (usize, OutputColor, Instant)>> =
     RwLock::new(BTreeMap::new());
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -50,8 +56,46 @@ impl crate::platform::WindowsPlatform {
     }
 }
 
+/// Requests HDR UI composition for `hwnd` while active HDR video playback is
+/// running on an HDR-active display, or demotes back to 8-bit BGRA8 on
+/// Stop/Home/Library/SDR playback. Returns true if the requested state changed.
+pub fn set_hdr_video_active(hwnd: usize, active: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut windows = HDR_VIDEO_WINDOWS
+        .write()
+        .unwrap_or_else(|lock| lock.into_inner());
+    if active {
+        windows.insert(hwnd)
+    } else {
+        windows.remove(&hwnd)
+    }
+}
+
+/// Whether active HDR video playback currently requests HDR UI composition for
+/// `hwnd`.
+pub fn hdr_video_active(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    HDR_VIDEO_WINDOWS
+        .read()
+        .unwrap_or_else(|lock| lock.into_inner())
+        .contains(&hwnd)
+}
+
+pub(crate) fn clear_hdr_video_active(hwnd: usize) {
+    if hwnd != 0 {
+        HDR_VIDEO_WINDOWS
+            .write()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .remove(&hwnd);
+    }
+}
+
 /// Whether the current UI target for this window blends colors in linear scRGB.
-/// Unknown HWNDs and windows using the SDR target return false.
+/// Unknown HWNDs and windows using the 8-bit BGRA8 SDR target return false.
 pub fn uses_linear_composition(hwnd: usize) -> bool {
     LINEAR_WINDOWS
         .read()
@@ -147,6 +191,7 @@ pub(crate) struct ColorMonitor {
     monitor: usize,
     last_check: Option<Instant>,
     profile: Option<OutputColor>,
+    last_hdr_video: bool,
 }
 
 impl ColorMonitor {
@@ -158,18 +203,36 @@ impl ColorMonitor {
             .remove(&self.hwnd);
     }
 
-    pub(crate) fn poll(&mut self, hwnd: HWND) -> Option<OutputColor> {
+    fn wants_hdr_ui(hwnd: HWND) -> bool {
+        let id = hwnd.0 as usize;
+        match crate::video_plane::scene_hdr_state(hwnd) {
+            // Home, Library, Audio, Stop, and popups have no active video plane
+            // and always use 8-bit BGRA8.
+            SceneHdrState::NoVideoPlane => false,
+            SceneHdrState::VideoPlane { hdr_video } => hdr_video || hdr_video_active(id),
+            // Standalone/unregistered windows honor explicit HDR opt-in only.
+            SceneHdrState::Unregistered => hdr_video_active(id),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, hwnd: HWND) -> Option<(OutputColor, bool)> {
         // SAFETY: the renderer supplies the live window token on its UI thread.
         // The returned monitor is borrowed for this synchronous output query.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         let id = monitor.0 as usize;
         let moved = self.monitor != id;
+        let want_hdr = Self::wants_hdr_ui(hwnd);
+        let hdr_toggled = want_hdr != self.last_hdr_video;
         let now = Instant::now();
         if !moved
             && self
                 .last_check
                 .is_some_and(|last| now - last < POLL_INTERVAL)
         {
+            if hdr_toggled && let Some(cached) = self.profile {
+                self.last_hdr_video = want_hdr;
+                return Some((cached, want_hdr));
+            }
             return None;
         }
         let mut profile = OutputColor::default();
@@ -179,13 +242,14 @@ impl ColorMonitor {
         let changed = moved || self.profile != Some(profile) || self.last_check.is_none();
         self.monitor = id;
         self.hwnd = hwnd.0 as usize;
+        self.last_hdr_video = want_hdr;
         WINDOW_OUTPUTS
             .write()
             .unwrap_or_else(|lock| lock.into_inner())
             .insert(self.hwnd, (id, profile, now));
         self.profile = Some(profile);
         self.last_check = Some(now);
-        changed.then_some(profile)
+        (changed || hdr_toggled).then_some((profile, want_hdr))
     }
 }
 

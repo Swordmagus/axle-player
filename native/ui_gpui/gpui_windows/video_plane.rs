@@ -62,14 +62,13 @@ enum WindowMatte {
 }
 
 impl WindowMatte {
-    fn apply(self, visual: &IDCompositionVisual, mattes: &[IDCompositionSurface; 3]) -> Result<()> {
-        unsafe {
-            match self {
-                Self::Transparent => visual.SetContent(None)?,
-                _ => visual.SetContent(&mattes[self as usize])?,
-            }
+    fn rgb(self) -> Option<u32> {
+        match self {
+            Self::Playback => Some(0),
+            Self::DarkLibrary => Some(LIBRARY_MATTE_RGB),
+            Self::LightLibrary => Some(LIGHT_LIBRARY_MATTE_RGB),
+            Self::Transparent => None,
         }
-        Ok(())
     }
 }
 
@@ -78,11 +77,15 @@ pub struct VideoScene {
     pub plane: Option<VideoPlane>,
     matte: WindowMatte,
     corner_radius: f32,
+    hdr_video: bool,
 }
 
 impl VideoScene {
     pub fn transparent_popup() -> Self {
-        Self { matte: WindowMatte::Transparent, ..Default::default() }
+        Self {
+            matte: WindowMatte::Transparent,
+            ..Default::default()
+        }
     }
 
     pub fn playback(plane: Option<VideoPlane>) -> Self {
@@ -90,6 +93,7 @@ impl VideoScene {
             plane,
             matte: WindowMatte::Playback,
             corner_radius: 0.0,
+            hdr_video: false,
         }
     }
 
@@ -102,6 +106,7 @@ impl VideoScene {
             } else {
                 WindowMatte::DarkLibrary
             },
+            hdr_video: false,
         }
     }
 
@@ -109,6 +114,21 @@ impl VideoScene {
         self.corner_radius = radius;
         self
     }
+
+    /// Marks whether the active video plane carries HDR content so the UI
+    /// surface promotes to linear scRGB only during active HDR video playback
+    /// and demotes cleanly back to 8-bit BGRA8 on Stop/Home/SDR.
+    pub fn with_hdr_video(mut self, hdr_video: bool) -> Self {
+        self.hdr_video = hdr_video && self.plane.is_some();
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneHdrState {
+    Unregistered,
+    NoVideoPlane,
+    VideoPlane { hdr_video: bool },
 }
 
 thread_local! {
@@ -139,13 +159,17 @@ impl PresentationProbe {
         Self { hwnd, stats }
     }
 
-    pub fn read(&self) -> PresentationStats { self.stats.get() }
+    pub fn read(&self) -> PresentationStats {
+        self.stats.get()
+    }
 }
 
 impl Drop for PresentationProbe {
     fn drop(&mut self) {
         PRESENTATION_PROBES.with_borrow_mut(|p| {
-            if p.get(&self.hwnd).is_some_and(|w| w.ptr_eq(&Rc::downgrade(&self.stats))) {
+            if p.get(&self.hwnd)
+                .is_some_and(|w| w.ptr_eq(&Rc::downgrade(&self.stats)))
+            {
                 p.remove(&self.hwnd);
             }
         });
@@ -174,6 +198,14 @@ pub(crate) fn observe_presentation(hwnd: HWND, failure: Option<(bool, Option<i32
 /// Publish on the window's UI thread before the next GPUI draw. The caller keeps
 /// the handle alive through import, and clears the entry when closing.
 pub fn set_video_scene(hwnd: usize, scene: Option<VideoScene>) {
+    let has_plane = scene
+        .and_then(|s| s.plane)
+        .is_some_and(|p| p.handle != 0 && p.source_width != 0 && p.source_height != 0);
+    if !has_plane {
+        // Stop, Home, Library, Audio, and popup scenes have no active video
+        // plane: demote any HDR UI surface request back to 8-bit BGRA8.
+        crate::display_color::clear_hdr_video_active(hwnd);
+    }
     VIDEO_SCENES.with_borrow_mut(|scenes| match scene {
         Some(scene) => {
             scenes.insert(hwnd, scene);
@@ -184,11 +216,32 @@ pub fn set_video_scene(hwnd: usize, scene: Option<VideoScene>) {
     });
 }
 
+pub(crate) fn scene_hdr_state(hwnd: HWND) -> SceneHdrState {
+    VIDEO_SCENES.with_borrow(|scenes| match scenes.get(&(hwnd.0 as usize)) {
+        None => SceneHdrState::Unregistered,
+        Some(scene) => {
+            let has_plane = scene
+                .plane
+                .is_some_and(|p| p.handle != 0 && p.source_width != 0 && p.source_height != 0);
+            if has_plane {
+                SceneHdrState::VideoPlane {
+                    hdr_video: scene.hdr_video,
+                }
+            } else {
+                SceneHdrState::NoVideoPlane
+            }
+        }
+    })
+}
+
 type WaitForClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 
 // Older Windows releases still support the original DirectComposition path.
 fn compositor_clock() -> Option<WaitForClock> {
     static CLOCK: OnceLock<Option<WaitForClock>> = OnceLock::new();
+    // SAFETY: `dcomp.dll` is already loaded in-process by DirectComposition, and
+    // `DCompositionWaitForCompositorClock` has the exact Win32 ABI signature
+    // `DWORD WINAPI (DWORD, const HANDLE*, DWORD)` matching `WaitForClock`.
     *CLOCK.get_or_init(|| unsafe {
         let module = GetModuleHandleW(windows::core::w!("dcomp.dll")).ok()?;
         let address = GetProcAddress(
@@ -222,6 +275,8 @@ fn desktop_timing() -> windows::core::Result<DWM_TIMING_INFO> {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `HWND::default()` (null) queries desktop-wide DWM timing into
+    // our stack-allocated `timing` struct whose `cbSize` is initialized.
     unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing) }?;
     Ok(timing)
 }
@@ -235,6 +290,8 @@ impl DwmClockSample {
             after: (0, 0),
         };
         let mut hz = 0;
+        // SAFETY: `&mut hz` points to valid initialized stack storage for the
+        // duration of the synchronous Win32 QPC frequency query.
         if let Err(error) = unsafe { QueryPerformanceFrequency(&mut hz) } {
             sample.hresult = error.code().0;
             return sample;
@@ -329,6 +386,7 @@ impl DwmClockSample {
 impl ResizeClockSample {
     pub(crate) fn wait(device: &IDCompositionDevice) -> Self {
         let begin = ResizeTrace::stamp();
+        // SAFETY: `device` is a live IDCompositionDevice owned by the renderer.
         let rate = unsafe { device.GetFrameStatistics() }
             .ok()
             .map(|s| s.currentCompositionRate);
@@ -343,9 +401,12 @@ impl ResizeClockSample {
                     .min(50) as u32,
             )
         });
-        let status = timeout_ms
-            .zip(compositor_clock())
-            .map(|(timeout, wait)| unsafe { wait(0, std::ptr::null(), timeout) });
+        let status = timeout_ms.zip(compositor_clock()).map(|(timeout, wait)| {
+            // SAFETY: `wait` is the verified `DCompositionWaitForCompositorClock`
+            // function pointer; passing count=0 and null handles is documented by
+            // Win32 to wait solely for the next compositor clock tick.
+            unsafe { wait(0, std::ptr::null(), timeout) }
+        });
         let fallback = (status != Some(0)).then(|| DwmClockSample::wait(begin));
         Self {
             begin,
@@ -411,6 +472,7 @@ impl ResizeTrace {
 
     pub(crate) fn stamp() -> i64 {
         let mut counter = 0;
+        // SAFETY: `&mut counter` is a valid stack i64 written synchronously by QPC.
         let _ = unsafe { QueryPerformanceCounter(&mut counter) };
         counter
     }
@@ -440,12 +502,56 @@ impl ResizeTrace {
     }
 }
 
+// Lazily allocated ONLY when video playback actually opens and torn down
+// cleanly on Stop/Home/Library/Audio (BUG-041).
+struct VideoPlaneLayer {
+    container: IDCompositionVisual,
+    clip: IDCompositionRectangleClip,
+    visual: IDCompositionVisual,
+}
+
+impl VideoPlaneLayer {
+    fn new(
+        device: &IDCompositionDevice,
+        content_root: &IDCompositionVisual,
+        matte: &IDCompositionVisual,
+    ) -> Result<Self> {
+        // SAFETY: `device`, `content_root`, and `matte` are live DirectComposition
+        // COM objects from the same device on the UI thread; `matte` is already a
+        // child of `content_root`.
+        unsafe {
+            let container = device.CreateVisual()?;
+            let clip = device.CreateRectangleClip()?;
+            container.SetClip(&clip)?;
+            let visual = device.CreateVisual()?;
+            container.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+            content_root.AddVisual(&container, true, matte)?;
+            Ok(Self {
+                container,
+                clip,
+                visual,
+            })
+        }
+    }
+
+    fn detach(self, content_root: &IDCompositionVisual) {
+        // SAFETY: `self.container` is attached to `content_root` on the UI
+        // thread; clearing content and detaching releases the imported DComp
+        // video surface and visual tree nodes cleanly on Stop.
+        unsafe {
+            let _ = self.visual.SetContent(None);
+            let _ = self.container.RemoveVisual(&self.visual);
+            let _ = content_root.RemoveVisual(&self.container);
+        }
+    }
+}
+
 pub(crate) struct PlaybackLayer {
     corners: WindowCorners,
-    visual: IDCompositionVisual,
-    clip: IDCompositionRectangleClip,
+    video: Option<VideoPlaneLayer>,
     matte: IDCompositionVisual,
-    mattes: [IDCompositionSurface; 3],
+    active_matte: Option<(WindowMatte, IDCompositionSurface)>,
+    matte_white: f32,
     current: VideoScene,
     window_size: (u32, u32),
 }
@@ -456,6 +562,10 @@ fn solid_matte(
     rgb: u32,
     white: f32,
 ) -> Result<IDCompositionSurface> {
+    // SAFETY: `device` and `context` are live DComp/D3D11 objects on the UI
+    // thread. `BeginDraw` returns a writable staging texture for our 1x1 box
+    // whose pitch matches 8 bytes (RGBA16F) or 4 bytes (BGRA8), and `EndDraw`
+    // is invoked unconditionally before returning.
     unsafe {
         let format = if white > 0.0 {
             DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -475,7 +585,7 @@ fn solid_matte(
         };
         let bgra = 0xff00_0000_u32 | rgb;
         if white > 0.0 {
-            // The three solid matte colors contain zero or normalized FP16 values.
+            // The solid matte colors contain zero or normalized FP16 values.
             let channel = |shift: u32| {
                 let c = ((rgb >> shift) & 255) as f32 / 255.0;
                 let linear = if c <= 0.04045 {
@@ -501,63 +611,81 @@ fn solid_matte(
 }
 
 impl PlaybackLayer {
+    fn set_matte(
+        &mut self,
+        device: &IDCompositionDevice,
+        context: &ID3D11DeviceContext,
+        matte: WindowMatte,
+    ) -> Result<()> {
+        if let Some(rgb) = matte.rgb() {
+            let surface = solid_matte(device, context, rgb, self.matte_white)?;
+            // SAFETY: `self.matte` and `surface` are live objects on the same
+            // IDCompositionDevice manipulated on the UI thread.
+            unsafe {
+                self.matte.SetContent(&surface)?;
+            }
+            self.active_matte = Some((matte, surface));
+        } else {
+            // SAFETY: clearing `self.matte` content detaches any previous matte
+            // surface cleanly on the UI thread.
+            unsafe {
+                self.matte.SetContent(None)?;
+            }
+            self.active_matte = None;
+        }
+        Ok(())
+    }
+
     pub(crate) fn select_matte_color(
         &mut self,
         device: &IDCompositionDevice,
         context: &ID3D11DeviceContext,
         white: f32,
     ) -> Result<()> {
-        let mattes = [
-            solid_matte(device, context, 0, white)?,
-            solid_matte(device, context, LIBRARY_MATTE_RGB, white)?,
-            solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB, white)?,
-        ];
-        self.current.matte.apply(&self.matte, &mattes)?;
-        self.mattes = mattes;
+        self.matte_white = white;
+        if let Some((kind, _)) = self.active_matte.as_ref() {
+            let kind = *kind;
+            self.set_matte(device, context, kind)?;
+        }
         Ok(())
     }
 
     pub(crate) fn new(
         device: &IDCompositionDevice,
-        context: &ID3D11DeviceContext,
         root: &IDCompositionVisual,
         chrome: &IDCompositionVisual,
     ) -> Result<Self> {
         // The matte covers newly exposed client pixels while a resized frame
-        // is being rendered, including videos with letterbox bars.
-        unsafe {
-            let corners = WindowCorners::new(device, root, chrome)?;
-            let root = &corners.content;
+        // is being rendered, including videos with letterbox bars. Both the
+        // solid matte surface and the video plane visual tree are created
+        // lazily on first use (BUG-041).
+        let corners = WindowCorners::new(device, root, chrome)?;
+        // SAFETY: `device`, `corners.content`, and `chrome` are live
+        // DirectComposition objects from the same device on the UI thread;
+        // `chrome` is attached to `corners.content`.
+        let matte = unsafe {
             let matte = device.CreateVisual()?;
-            let mattes = [
-                solid_matte(device, context, 0, 0.0)?,
-                solid_matte(device, context, LIBRARY_MATTE_RGB, 0.0)?,
-                solid_matte(device, context, LIGHT_LIBRARY_MATTE_RGB, 0.0)?,
-            ];
-            matte.SetContent(&mattes[WindowMatte::Playback as usize])?;
             matte.SetTransform2(&Matrix3x2::scale(32768.0, 32768.0))?;
-            let container = device.CreateVisual()?;
-            let clip = device.CreateRectangleClip()?;
-            container.SetClip(&clip)?;
-            let visual = device.CreateVisual()?;
-            container.AddVisual(&visual, true, None)?;
-            root.AddVisual(&matte, false, chrome)?;
-            root.AddVisual(&container, true, &matte)?;
-            Ok(Self {
-                corners,
-                visual,
-                clip,
-                matte,
-                mattes,
-                current: VideoScene::default(),
-                window_size: (0, 0),
-            })
-        }
+            corners.content.AddVisual(&matte, false, chrome)?;
+            matte
+        };
+        Ok(Self {
+            corners,
+            video: None,
+            matte,
+            active_matte: None,
+            matte_white: 0.0,
+            // Start as Transparent so the first `apply` populates the single
+            // active matte (or none for transparent popups).
+            current: VideoScene::transparent_popup(),
+            window_size: (0, 0),
+        })
     }
 
     pub(crate) fn apply(
         &mut self,
         device: &IDCompositionDevice,
+        context: &ID3D11DeviceContext,
         hwnd: HWND,
         width: u32,
         height: u32,
@@ -568,48 +696,73 @@ impl PlaybackLayer {
         scene.plane = scene
             .plane
             .filter(|p| p.handle != 0 && p.source_width != 0 && p.source_height != 0);
+        if scene.plane.is_none() {
+            scene.hdr_video = false;
+        }
         let size = (width, height);
         if scene == self.current && size == self.window_size {
             return Ok(false);
         }
-        self.corners.update(width, height, scene.corner_radius)?;
-        unsafe {
-            if scene.matte != self.current.matte {
-                scene.matte.apply(&self.matte, &self.mattes)?;
+        self.corners.update(device, width, height, scene.corner_radius)?;
+        if scene.matte != self.current.matte
+            || (scene.matte.rgb().is_some() && self.active_matte.is_none())
+        {
+            self.set_matte(device, context, scene.matte)?;
+        }
+        if let Some(plane) = scene.plane {
+            let created_layer = self.video.is_none();
+            if self.video.is_none() {
+                self.video = Some(VideoPlaneLayer::new(
+                    device,
+                    &self.corners.content,
+                    &self.matte,
+                )?);
             }
-            if scene.plane.map(|p| (p.handle, p.generation))
-                != self.current.plane.map(|p| (p.handle, p.generation))
-            {
-                if let Some(plane) = scene.plane {
-                    let surface = device.CreateSurfaceFromHandle(HANDLE(plane.handle as *mut _))?;
-                    self.visual.SetContent(&surface)?;
-                } else {
-                    self.visual.SetContent(None)?;
+            if let Some(layer) = self.video.as_ref() {
+                if created_layer
+                    || scene.plane.map(|p| (p.handle, p.generation))
+                        != self.current.plane.map(|p| (p.handle, p.generation))
+                {
+                    // SAFETY: the caller guarantees `plane.handle` is a valid
+                    // DirectComposition surface handle kept alive through
+                    // `CreateSurfaceFromHandle`, which duplicates ownership
+                    // into the returned COM interface.
+                    unsafe {
+                        let surface =
+                            device.CreateSurfaceFromHandle(HANDLE(plane.handle as *mut _))?;
+                        layer.visual.SetContent(&surface)?;
+                    }
                 }
-            }
-            if let Some(plane) = scene.plane {
                 let bounds = plane.viewport.bounds(width as f32, height as f32);
-                self.clip.SetLeft2(bounds.x)?;
-                self.clip.SetTop2(bounds.y)?;
-                self.clip.SetRight2(bounds.x + bounds.width)?;
-                self.clip.SetBottom2(bounds.y + bounds.height)?;
-                if let Some(picture) = plane.viewport.fit(
-                    width as f32,
-                    height as f32,
-                    plane.source_width,
-                    plane.source_height,
-                ) {
-                    let scale = picture.width / plane.source_width as f32;
-                    self.visual.SetTransform2(&Matrix3x2 {
-                        M11: scale,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: scale,
-                        M31: picture.x,
-                        M32: picture.y,
-                    })?;
+                // SAFETY: `layer.clip` and `layer.visual` are live DComp COM
+                // objects owned by `self.video` on the UI thread.
+                unsafe {
+                    layer.clip.SetLeft2(bounds.x)?;
+                    layer.clip.SetTop2(bounds.y)?;
+                    layer.clip.SetRight2(bounds.x + bounds.width)?;
+                    layer.clip.SetBottom2(bounds.y + bounds.height)?;
+                    if let Some(picture) = plane.viewport.fit(
+                        width as f32,
+                        height as f32,
+                        plane.source_width,
+                        plane.source_height,
+                    ) {
+                        let scale = picture.width / plane.source_width as f32;
+                        layer.visual.SetTransform2(&Matrix3x2 {
+                            M11: scale,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: scale,
+                            M31: picture.x,
+                            M32: picture.y,
+                        })?;
+                    }
                 }
             }
+        } else if let Some(layer) = self.video.take() {
+            // Tear down the video plane visuals and release the imported
+            // surface cleanly whenever video playback stops or leaves screen.
+            layer.detach(&self.corners.content);
         }
         self.current = scene;
         self.window_size = size;

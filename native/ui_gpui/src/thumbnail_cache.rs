@@ -1,17 +1,33 @@
 //! Cost accounting independent of the GPUI image handles. Decoded BGRA bytes
-//! exclude allocator, renderer and driver overhead.
+//! exclude allocator, renderer and driver overhead; `CacheTelemetry` also
+//! reports an explicit GPU atlas occupancy estimate and active texture count.
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-const MAX_BYTES: usize = 24 * 1024 * 1024;
-// Preserve the whole viewport, plus about twenty full-size covers for
-// scrolling back. The hard budget also applies while a frame is being built.
-const MAX_OFFSCREEN_BYTES: usize = 4 * 1024 * 1024;
+// Strict 6 MiB decoded BGRA CPU cache cap (BUG-043 / R10) keeps Library view
+// well under the 100 MB process working-set budget while holding a full visible
+// viewport (~30 covers at 224x224x4).
+const MAX_BYTES: usize = 6 * 1024 * 1024;
+// Keep a compact 1 MiB off-screen scrollback ring; older off-screen artwork is
+// evicted promptly after prepaint and all GPU textures drop on leaving Library.
+const MAX_OFFSCREEN_BYTES: usize = 1024 * 1024;
 const MAX_NEGATIVE: usize = 32;
 const RETRY: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CacheTelemetry {
+    pub resident_entries: usize,
+    pub resident_bgra_bytes: usize,
+    pub estimated_atlas_bytes: usize,
+    pub active_gpu_textures: usize,
+    pub shell_fetches: u64,
+    pub cache_hits: u64,
+    pub evictions: u64,
+    pub stale_epoch_rejections: u64,
+}
 
 struct Entry {
     modified: Option<SystemTime>,
@@ -25,20 +41,84 @@ pub(super) struct Policy {
     entries: HashMap<PathBuf, Entry>,
     serial: u64,
     bytes: usize,
+    active_gpu_textures: usize,
+    shell_fetches: u64,
     hits: u64,
     evictions: u64,
+    stale_epoch_rejections: u64,
 }
 
 impl Policy {
-    pub fn trace(&self) -> String {
-        format!("resident={} bgra={} positive_touches={} evictions={}",
-            self.entries.len(), self.bytes, self.hits, self.evictions)
+    #[allow(dead_code)]
+    pub fn budget_bytes() -> usize {
+        MAX_BYTES
     }
 
-    fn discard(&mut self, path: &Path) -> PathBuf {
-        let (key, entry) = self.entries.remove_entry(path).expect("known thumbnail");
-        self.bytes -= entry.cost;
-        key
+    #[allow(dead_code)]
+    pub fn offscreen_budget_bytes() -> usize {
+        MAX_OFFSCREEN_BYTES
+    }
+
+    pub fn telemetry(&self) -> CacheTelemetry {
+        CacheTelemetry {
+            resident_entries: self.entries.len(),
+            resident_bgra_bytes: self.bytes,
+            // Account for ~25% D3D11 sprite-atlas tile packing and row-pitch overhead.
+            estimated_atlas_bytes: self.bytes.saturating_add(self.bytes / 4),
+            active_gpu_textures: self.active_gpu_textures,
+            shell_fetches: self.shell_fetches,
+            cache_hits: self.hits,
+            evictions: self.evictions,
+            stale_epoch_rejections: self.stale_epoch_rejections,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_shell_fetch(&mut self) {
+        self.shell_fetches = self.shell_fetches.saturating_add(1);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_stale_rejection(&mut self) {
+        self.stale_epoch_rejections = self.stale_epoch_rejections.saturating_add(1);
+    }
+
+    pub fn trace(&self) -> String {
+        let stats = self.telemetry();
+        format!(
+            "resident={} bgra={} atlas_est={} gpu_textures={} shell_fetches={} positive_touches={} evictions={} stale_rejections={}",
+            stats.resident_entries,
+            stats.resident_bgra_bytes,
+            stats.estimated_atlas_bytes,
+            stats.active_gpu_textures,
+            stats.shell_fetches,
+            stats.cache_hits,
+            stats.evictions,
+            stats.stale_epoch_rejections,
+        )
+    }
+
+    fn discard(&mut self, path: &Path) -> Option<PathBuf> {
+        let (key, entry) = self.entries.remove_entry(path)?;
+        self.bytes = self.bytes.saturating_sub(entry.cost);
+        if entry.cost > 0 {
+            self.active_gpu_textures = self.active_gpu_textures.saturating_sub(1);
+        }
+        Some(key)
+    }
+
+    // Release all cached thumbnail metadata and return every key so the UI drops
+    // all resident GPU textures cleanly when navigating away from Library view.
+    #[allow(dead_code)]
+    pub fn leave_library(&mut self) -> Vec<PathBuf> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let dropped_textures = self.active_gpu_textures as u64;
+        self.bytes = 0;
+        self.active_gpu_textures = 0;
+        self.evictions = self.evictions.saturating_add(dropped_textures);
+        self.entries.drain().map(|(path, _)| path).collect()
     }
 
     pub fn may_need_trim(&self) -> bool {
@@ -62,16 +142,19 @@ impl Policy {
         let mut expired = Vec::new();
         for (path, e) in candidates {
             expired.push(path.clone());
-            bytes -= e.cost;
+            bytes = bytes.saturating_sub(e.cost);
             if bytes <= MAX_OFFSCREEN_BYTES {
                 break;
             }
         }
+        let mut removed = Vec::with_capacity(expired.len());
         for path in &expired {
-            self.discard(path);
+            if let Some(key) = self.discard(path) {
+                removed.push(key);
+            }
         }
-        self.evictions = self.evictions.saturating_add(expired.len() as u64);
-        expired
+        self.evictions = self.evictions.saturating_add(removed.len() as u64);
+        removed
     }
 
     pub fn refresh<'a>(
@@ -99,20 +182,24 @@ impl Policy {
                 }
             }
         }
-        stale.into_iter().map(|path| self.discard(&path)).collect()
+        stale.into_iter().filter_map(|path| self.discard(&path)).collect()
     }
 
     pub fn touch(&mut self, visible: &[PathBuf], now: Instant) -> Vec<PathBuf> {
         self.serial = self.serial.wrapping_add(1);
         let mut expired = Vec::new();
         for path in visible {
+            let mut expired_retry = false;
             if let Some(e) = self.entries.get_mut(path) {
                 e.last = self.serial;
                 if e.retry.is_some_and(|deadline| now >= deadline) {
-                    expired.push(self.discard(path));
+                    expired_retry = true;
                 } else if e.cost > 0 {
                     self.hits = self.hits.saturating_add(1);
                 }
+            }
+            if expired_retry && let Some(key) = self.discard(path) {
+                expired.push(key);
             }
         }
         expired
@@ -129,7 +216,10 @@ impl Policy {
     ) -> Vec<PathBuf> {
         let mut drop_list = Vec::new();
         if let Some(old) = self.entries.remove(path) {
-            self.bytes -= old.cost;
+            self.bytes = self.bytes.saturating_sub(old.cost);
+            if old.cost > 0 {
+                self.active_gpu_textures = self.active_gpu_textures.saturating_sub(1);
+            }
         }
         let mut negatives = if cost == 0 {
             self.entries.values().filter(|e| e.retry.is_some()).count()
@@ -153,14 +243,17 @@ impl Policy {
                 .map(|(p, e)| (p.clone(), e.retry.is_some()));
             let Some((old, negative)) = victim else { break };
             if negative && cost == 0 {
-                negatives -= 1;
+                negatives = negatives.saturating_sub(1);
             }
-            drop_list.push(self.discard(&old));
-            self.evictions = self.evictions.saturating_add(1);
+            if let Some(key) = self.discard(&old) {
+                drop_list.push(key);
+                self.evictions = self.evictions.saturating_add(1);
+            }
         }
-        // The native thumbnail request is bounded to 224x224 with at most
-        // 96 visible cards. That entire viewport fits even with no eviction.
-        self.bytes += cost;
+        self.bytes = self.bytes.saturating_add(cost);
+        if cost > 0 {
+            self.active_gpu_textures = self.active_gpu_textures.saturating_add(1);
+        }
         self.entries.insert(
             path.to_owned(),
             Entry {
@@ -177,30 +270,65 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn a_full_viewport_stays_pinned_then_releases_on_an_empty_page() {
         let mut policy = Policy::default();
         let now = Instant::now();
         let bytes = 224 * 224 * 4;
-        let paths = (0..125).map(|n| PathBuf::from(format!("{n}.mka"))).collect::<Vec<_>>();
+        // 30 covers (~5.74 MiB) fit inside the 6 MiB budget; 18 visible + 12 offscreen.
+        let paths = (0..30).map(|n| PathBuf::from(format!("{n}.mka"))).collect::<Vec<_>>();
         for path in &paths {
             policy.touch(std::slice::from_ref(path), now);
             policy.insert(path, bytes, None, std::slice::from_ref(path), now, 128);
         }
         // The measurement pass can name a different row from prepaint.
         policy.touch(&paths[0..1], now);
-        let visible = &paths[29..];
+        let visible = &paths[12..];
         policy.touch(visible, now);
         let retained = MAX_OFFSCREEN_BYTES / bytes;
         let evicted = policy.trim_offscreen(true);
-        assert_eq!(evicted.len(), 29 - retained);
+        assert_eq!(evicted.len(), 12 - retained);
         assert!(visible.iter().all(|path| policy.entries.contains_key(path)));
-        assert!(policy.entries.contains_key(&paths[28]));
-        assert_eq!(policy.bytes, (retained + 96) * bytes);
+        assert!(policy.entries.contains_key(&paths[11]));
+        assert_eq!(policy.bytes, (retained + 18) * bytes);
         assert!(policy.trim_offscreen(true).is_empty());
-        assert_eq!(policy.trim_offscreen(false).len(), 96);
+        assert_eq!(policy.trim_offscreen(false).len(), 18);
         assert_eq!(policy.bytes, retained * bytes);
         assert!(!policy.may_need_trim());
+    }
+
+    #[test]
+    fn leave_library_drops_all_gpu_textures_and_updates_telemetry() {
+        let mut policy = Policy::default();
+        let now = Instant::now();
+        let bytes = 224 * 224 * 4;
+        let paths = (0..8).map(|n| PathBuf::from(format!("cover-{n}.jpg"))).collect::<Vec<_>>();
+        for path in &paths {
+            policy.record_shell_fetch();
+            policy.insert(path, bytes, None, std::slice::from_ref(path), now, 128);
+        }
+        policy.insert(Path::new("missing.jpg"), 0, None, &[], now, 128);
+        policy.record_stale_rejection();
+        policy.touch(&paths[..4], now);
+
+        let before = policy.telemetry();
+        assert_eq!(before.resident_entries, 9);
+        assert_eq!(before.resident_bgra_bytes, 8 * bytes);
+        assert_eq!(before.estimated_atlas_bytes, 8 * bytes + (8 * bytes) / 4);
+        assert_eq!(before.active_gpu_textures, 8);
+        assert_eq!(before.shell_fetches, 8);
+        assert_eq!(before.cache_hits, 4);
+        assert_eq!(before.stale_epoch_rejections, 1);
+
+        let dropped = policy.leave_library();
+        assert_eq!(dropped.len(), 9);
+        let after = policy.telemetry();
+        assert_eq!(after.resident_entries, 0);
+        assert_eq!(after.resident_bgra_bytes, 0);
+        assert_eq!(after.estimated_atlas_bytes, 0);
+        assert_eq!(after.active_gpu_textures, 0);
+        assert_eq!(after.evictions, 8);
     }
 
     #[test]
@@ -213,6 +341,7 @@ mod tests {
             p.insert(path, cost, revision, &[], Instant::now(), 128);
             assert_eq!(p.bytes, cost);
             assert_eq!(p.entries.len(), 1);
+            assert_eq!(p.telemetry().active_gpu_textures, usize::from(cost > 0));
         }
         let files = std::iter::once((path, revision))
             .chain(std::iter::from_fn(|| panic!("already verified all thumbnails")));
@@ -242,6 +371,7 @@ mod tests {
         );
         assert_eq!(p.bytes, MAX_BYTES / 3);
     }
+
     #[test]
     fn misses_expire_and_can_retry() {
         let mut p = Policy::default();
@@ -285,6 +415,7 @@ mod tests {
                 hits += 1;
             } else {
                 loads += 1;
+                policy.record_shell_fetch();
                 policy.insert(path, bytes, revision, visible, now, 128);
             }
             peak = peak.max(policy.bytes);
@@ -296,6 +427,9 @@ mod tests {
         assert_eq!(policy.evictions, (loads - capacity) as u64);
         assert!(policy.refresh(paths.iter().map(|p| (p.as_path(), revision))).is_empty());
         assert_eq!(policy.entries.len(), capacity);
-        println!("thumbnail policy loads={loads} hits={hits} peak_bgra={peak}");
+        let stats = policy.telemetry();
+        assert_eq!(stats.active_gpu_textures, capacity);
+        assert_eq!(stats.shell_fetches, loads as u64);
+        println!("thumbnail policy {}", policy.trace());
     }
 }

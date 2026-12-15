@@ -1,6 +1,7 @@
 //! The platform addresses UTF-16 code units, storage and shaping use UTF-8
 //! byte offsets, and keyboard navigation operates on grapheme clusters.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -416,6 +417,102 @@ mod tests {
         assert!(edit.cancel_composition());
         assert!(edit.text.ends_with('x'));
         assert_eq!(edit.selection(), BYTE_LIMIT - 1..BYTE_LIMIT);
+        assert!(!edit.composing());
+    }
+
+    #[test]
+    fn composed_decomposed_zwj_flags_and_bidi_mixed_text_navigation_and_deletion() {
+        // Mixed LTR + RTL (Hebrew & Arabic) + composed/decomposed accents + ZWJ family + flags.
+        let text = "abc é e\u{301} 👨‍👩‍👧‍👦 🇦🇺🇺🇸 שלום 123 مرحبا";
+        let mut edit = Edit::selected(text.to_string());
+        // Verify every char boundary round-trips cleanly through UTF-16 platform offsets.
+        for (byte_idx, _) in edit.text.char_indices() {
+            let r = byte_idx..edit.text.len();
+            assert_eq!(edit.bytes(edit.utf16(r.clone())), r);
+        }
+        // Walk forward and backward by grapheme clusters across the entire mixed bidi string.
+        let expected_starts: Vec<usize> = edit
+            .text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(edit.text.len()))
+            .collect();
+        edit.navigate("home", false);
+        assert_eq!(edit.cursor, 0);
+        for &pos in expected_starts.iter().skip(1) {
+            edit.navigate("right", false);
+            assert_eq!(edit.cursor, pos);
+        }
+        for &pos in expected_starts.iter().rev().skip(1) {
+            edit.navigate("left", false);
+            assert_eq!(edit.cursor, pos);
+        }
+        // Reversed selection (anchor > cursor) spanning ZWJ emoji + both flags deletes atomically.
+        let zwj_start = edit.text.find("👨‍👩‍👧‍👦").unwrap();
+        let after_flags = edit.text.find(" שלום").unwrap();
+        edit.anchor = after_flags;
+        edit.cursor = zwj_start;
+        assert!(edit.anchor > edit.cursor);
+        assert_eq!(edit.selected_clusters(), zwj_start..after_flags);
+        edit.delete(true);
+        assert_eq!(edit.text, "abc é e\u{301}  שלום 123 مرحبا");
+        assert_eq!(edit.cursor, zwj_start);
+        assert_eq!(edit.anchor, zwj_start);
+    }
+
+    #[test]
+    fn supplementary_plane_chars_at_8192_byte_boundary_and_paste_truncation() {
+        // 𐐷 and 𝄞 are 4-byte UTF-8 (2 UTF-16 code units) supplementary plane scalars.
+        // Test every alignment offset right up to BYTE_LIMIT (8188..=8192).
+        for fill_len in [BYTE_LIMIT - 4, BYTE_LIMIT - 3, BYTE_LIMIT - 2, BYTE_LIMIT - 1, BYTE_LIMIT]
+        {
+            let mut edit = Edit::selected("a".repeat(fill_len));
+            edit.navigate("end", false);
+            edit.commit(None, "𐐷𝄞👨‍👩‍👧‍👦🇦🇺");
+            assert!(edit.text.len() <= BYTE_LIMIT);
+            assert!(edit.text.is_char_boundary(edit.cursor));
+            if fill_len == BYTE_LIMIT - 4 {
+                // Exactly 4 bytes left -> fits one 4-byte supplementary char, truncates the rest cleanly.
+                assert_eq!(edit.text.len(), BYTE_LIMIT);
+                assert!(edit.text.ends_with('𐐷'));
+            } else {
+                // Fewer than 4 bytes left -> first cluster cannot fit; buffer stays untouched.
+                assert_eq!(edit.text.len(), fill_len);
+            }
+        }
+        // Paste truncation on a multi-cluster paste preserves valid grapheme boundaries
+        // and strips control characters without corrupting trailing surrogate pairs.
+        let mut edit = Edit::selected("a".repeat(BYTE_LIMIT - 9));
+        edit.navigate("end", false);
+        edit.commit(None, "𐐷\r\n𝄞🇦🇺");
+        // 𐐷 (4 bytes) + 𝄞 (4 bytes) = 8 bytes fit (total 8191); 🇦🇺 (8 bytes) is cleanly excluded.
+        assert_eq!(edit.text.len(), BYTE_LIMIT - 1);
+        assert!(edit.text.ends_with("𐐷𝄞"));
+    }
+
+    #[test]
+    fn ime_composition_cancellation_restores_bidi_and_reversed_selection() {
+        let original = "שלום 👨‍👩‍👧‍👦 🇺🇸 مرحبا".to_string();
+        let mut edit = Edit::selected(original.clone());
+        let start = original.find("👨‍👩‍👧‍👦").unwrap();
+        let end = original.find(" مرحبا").unwrap();
+        // Establish reversed selection (anchor > cursor).
+        edit.anchor = end;
+        edit.cursor = start;
+        edit.compose(None, "に", None);
+        assert!(edit.composing());
+        edit.compose(None, "日本語", Some(1..2));
+        assert!(edit.text.contains("日本語"));
+        // Cancel via Escape (`cancel_composition`) restores exact text & reversed selection.
+        assert!(edit.cancel_composition());
+        assert_eq!(edit.text, original);
+        assert_eq!((edit.anchor, edit.cursor), (end, start));
+        assert!(!edit.composing());
+        // Start again and cancel via empty commit(None, "") as Windows IME does on Escape.
+        edit.compose(None, "テスト", Some(0..3));
+        edit.commit(None, "");
+        assert_eq!(edit.text, original);
+        assert_eq!((edit.anchor, edit.cursor), (end, start));
         assert!(!edit.composing());
     }
 }

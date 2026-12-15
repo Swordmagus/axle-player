@@ -4,3 +4,6 @@ version = "0.1.0"
 edition = "2024"
 links = "MediaPlayer.PlaybackBridge"
 publish = false
+
+[dependencies]
+axle_core = { path = "../axle_core" }

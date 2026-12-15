@@ -6,7 +6,9 @@
 #include "vlc_composition_contract.h"
 #include "backend_debug.h"
 #include "backend_runtime.h"
-#include <wincrypt.h>
+#include "crypto_sha256.h"
+#include "ffi_guard.h"
+#include "win32_handle.h"
 #include <cstdlib>
 #include <objbase.h>
 #include <shellapi.h>
@@ -15,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -28,7 +31,11 @@ namespace {
 #ifndef MEDIA_BDJ_HELPER_TEST
 namespace wire = media::vlc_worker;
 constexpr UINT drainMessage = WM_APP + 0x3a1;
+constexpr UINT stateWakeMessage = WM_APP + 0x3a2;
 constexpr UINT_PTR heartbeatTimer = 1;
+constexpr DWORD playingTickMs = 200;
+constexpr DWORD settleTickMs = 80;
+constexpr ULONGLONG commandSettleMs = 500;
 constexpr std::size_t queueLimit = 64;
 // Two startup offers, playback and renderer status, an equalizer offer and
 // two track lists can share a heartbeat. Reserve space for the entire dispatch.
@@ -37,62 +44,30 @@ constexpr DWORD replySendMs = 350;
 constexpr unsigned maxReplyTimeouts = 5;
 #endif
 
-class Handle {
-    HANDLE value_{};
-  public:
-    Handle() = default;
-    explicit Handle(HANDLE value) : value_(value) {}
-    ~Handle() { reset(); }
-    Handle(Handle const &) = delete;
-    Handle &operator=(Handle const &) = delete;
-    Handle(Handle &&other) noexcept : value_(std::exchange(other.value_,nullptr)) {}
-    Handle &operator=(Handle &&other) noexcept {
-        if (this != &other) {
-            reset();
-            value_=std::exchange(other.value_,nullptr);
-        }
-        return *this;
-    }
-    HANDLE get() const noexcept { return value_; }
-    void reset(HANDLE value=nullptr) noexcept {
-        if (value_==value) return;
-        if (*this) CloseHandle(value_);
-        value_=value;
-    }
-    explicit operator bool() const noexcept { return value_ && value_ != INVALID_HANDLE_VALUE; }
-};
-// This worker owns one playback session. Never use the disc, profile, PATH or
-// CWD to locate the BD-J support code. The launcher verifies the full package.
-// Retain read-only handles to the critical helpers throughout the session.
+using Handle = media::win32::UniqueHandle;
+
+// BD-J Java runtime support (BUG-010, BUG-051).
+//
+// SECURITY MODEL (BUG-051):
+// Loading an in-process JVM for Blu-ray BD-J menus significantly expands the
+// attack surface (JIT executable memory, JNI native bridges, untrusted optical
+// disc Java bytecode). Therefore:
+//   1. BD-J JVM loading is DISABLED by default unless explicitly opted in via
+//      `AXLE_ENABLE_BDJ_JAVA=1` (or explicit `--allow-bdj-java` flag / `load()`).
+//   2. When NOT opted in, all JVM/BD-J environment variables are scrubbed so
+//      libbluray cannot discover an ambient system JDK/JRE, and Blu-ray plays
+//      cleanly without Java menus.
+//   3. When explicitly opted in, EVERY pinned JAR, DLL, and JRE module image is
+//      verified via Windows CNG SHA-256 + constant-time comparison (`crypto_sha256.h`,
+//      BUG-010) and retained with read-only handles for the session lifetime.
 class BdjSupport {
     using Path = std::filesystem::path;
     std::vector<Handle> held_;
-    static bool digest(HANDLE file, std::string_view expected) {
-        struct Hash {
-            HCRYPTPROV provider{};
-            HCRYPTHASH hash{};
-            ~Hash() {
-                if (hash) CryptDestroyHash(hash);
-                if (provider) CryptReleaseContext(provider, 0);
-            }
-        } state;
-        if (!CryptAcquireContextW(&state.provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
-            !CryptCreateHash(state.provider, CALG_SHA_256, 0, 0, &state.hash)) return false;
-        BYTE bytes[65536];
-        for (;;) {
-            DWORD count{};
-            if (!ReadFile(file, bytes, sizeof(bytes), &count, nullptr)) return false;
-            if (!count) break;
-            if (!CryptHashData(state.hash, bytes, count, 0)) return false;
-        }
-        BYTE value[32];
-        DWORD size = sizeof(value);
-        if (!CryptGetHashParam(state.hash, HP_HASHVAL, value, &size, 0) ||
-            size != sizeof(value) || expected.size() != 2 * size) return false;
-        constexpr char hex[] = "0123456789ABCDEF";
-        for (DWORD i = 0; i < size; ++i)
-            if (hex[value[i] >> 4] != expected[i*2] || hex[value[i] & 15] != expected[i*2+1]) return false;
-        return true;
+    bool explicitOptIn_{false};
+
+    static bool digest(HANDLE file, std::string_view expected) noexcept {
+        return media::crypto::verifyFileHandleSha256(
+            file, expected, /*uppercaseOnly=*/true, 100u * 1024u * 1024u);
     }
     bool pin(const Path& path, std::string_view expected) {
         Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -101,14 +76,45 @@ class BdjSupport {
         if (!file || !GetFileInformationByHandle(file.get(), &info) ||
             (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
             info.nFileSizeHigh || info.nFileSizeLow > 100 * 1024 * 1024) return false;
-        wchar_t resolved[MAX_PATH+4]{};
+        wchar_t resolved[MAX_PATH + 4]{};
         const DWORD count = GetFinalPathNameByHandleW(file.get(), resolved, DWORD(std::size(resolved)), 0);
         if (!count || count >= std::size(resolved) || !std::wstring_view(resolved).starts_with(LR"(\\?\)") ||
-            _wcsicmp(path.c_str(), resolved+4) || !digest(file.get(), expected)) return false;
+            _wcsicmp(path.c_str(), resolved + 4) || !digest(file.get(), expected)) return false;
         held_.push_back(std::move(file));
         return true;
     }
+    static bool setBothCrts(const wchar_t* name, const wchar_t* value) noexcept {
+        using Put = int (__cdecl*)(const wchar_t*, const wchar_t*);
+        static const Put msvcrtPut = []() noexcept -> Put {
+            HMODULE crt = GetModuleHandleW(L"msvcrt.dll");
+            if (!crt) crt = LoadLibraryExW(L"msvcrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (!crt) return nullptr;
+            const FARPROC raw = GetProcAddress(crt, "_wputenv_s");
+            Put fn = nullptr;
+            if (raw) std::memcpy(&fn, &raw, sizeof(fn));
+            return fn;
+        }();
+        if (!msvcrtPut) return false;
+        return _wputenv_s(name, value) == 0 && msvcrtPut(name, value) == 0;
+    }
 public:
+    static bool envOptInEnabled() noexcept {
+        wchar_t value[8]{};
+        const DWORD len = GetEnvironmentVariableW(L"AXLE_ENABLE_BDJ_JAVA", value, DWORD(std::size(value)));
+        return len == 1 && value[0] == L'1';
+    }
+    void setOptIn(bool enabled) noexcept { explicitOptIn_ = enabled; }
+    bool optInEnabled() const noexcept { return explicitOptIn_ || envOptInEnabled(); }
+
+    static bool clearEnvironment() noexcept {
+        for (const auto* name : {L"BDJ_JVM_DEBUG", L"BDJ_JVM_TRACE", L"BDJ_JVM_DISABLE_JIT",
+                                 L"CLASSPATH", L"JAVA_TOOL_OPTIONS", L"_JAVA_OPTIONS", L"JDK_JAVA_OPTIONS",
+                                 L"LIBBLURAY_CP", L"JAVA_HOME"}) {
+            if (!setBothCrts(name, L"")) return false;
+        }
+        return true;
+    }
+
     static Path directory(const Path& executable) {
         if (!media::backend_runtime::localPath(executable)) return {};
         auto folder = executable.parent_path();
@@ -152,21 +158,19 @@ public:
     static bool environment(const Path& root) {
         // The VLC plugin imports getenv from MSVCRT, while this executable
         // uses UCRT. Update both private CRT snapshots before loading VLC.
-        using Put = int (__cdecl*)(const wchar_t*, const wchar_t*);
-        const auto crt = LoadLibraryExW(L"msvcrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        const auto put = crt ? reinterpret_cast<Put>(GetProcAddress(crt, "_wputenv_s")) : nullptr;
-        if (!put) return false;
-        const auto set = [put](const wchar_t* name, const wchar_t* value) {
-            return _wputenv_s(name, value) == 0 && put(name, value) == 0;
-        };
         for (const auto* name : {L"BDJ_JVM_DEBUG", L"BDJ_JVM_TRACE", L"BDJ_JVM_DISABLE_JIT",
                                  L"CLASSPATH", L"JAVA_TOOL_OPTIONS", L"_JAVA_OPTIONS", L"JDK_JAVA_OPTIONS"})
-            if (!set(name, L"")) return false;
+            if (!setBothCrts(name, L"")) return false;
         // _find_libbluray_jar1 derives the adjacent AWT filename from jar0.
-        return set(L"LIBBLURAY_CP", (root / L"libbluray-j2se-1.4.1.jar").c_str()) &&
-               set(L"JAVA_HOME", (root / L"jre").c_str());
+        return setBothCrts(L"LIBBLURAY_CP", (root / L"libbluray-j2se-1.4.1.jar").c_str()) &&
+               setBothCrts(L"JAVA_HOME", (root / L"jre").c_str());
     }
     bool prepare(std::wstring& message) {
+        if (!optInEnabled()) {
+            // Explicit opt-in required before loading BD-J Java (BUG-051).
+            (void)clearEnvironment();
+            return true;
+        }
         wchar_t exe[MAX_PATH]{};
         const auto count = GetModuleFileNameW(nullptr, exe, MAX_PATH);
         if (!count || count >= MAX_PATH) return false;
@@ -203,6 +207,7 @@ struct Arguments {
     HWND parentWindow{};
     wire::Session session;
     std::filesystem::path runtime;
+    bool allowBdjJava{};
 };
 bool decimal(std::wstring_view text, std::uint64_t &value) noexcept {
     if (text.empty()) return false;
@@ -217,14 +222,22 @@ bool decimal(std::wstring_view text, std::uint64_t &value) noexcept {
 }
 std::optional<Arguments> arguments() {
     int count{};
-    auto values = CommandLineToArgvW(GetCommandLineW(), &count);
+    media::win32::UniqueLocalMem<wchar_t*> values(CommandLineToArgvW(GetCommandLineW(), &count));
     if (!values) return {};
-    struct Free { wchar_t **value; ~Free() { LocalFree(value); } } free{values};
-    if (count != 12 || std::wstring_view(values[1]) != L"--vlc-worker") return {};
+    if ((count != 12 && count != 13) || std::wstring_view(values.get()[1]) != L"--vlc-worker") return {};
     Arguments result;
     unsigned seen{};
-    for (int i = 2; i + 1 < count; i += 2) {
-        const std::wstring_view key = values[i], value = values[i + 1];
+    for (int i = 2; i < count;) {
+        const std::wstring_view key = values.get()[i];
+        if (key == L"--allow-bdj-java") {
+            if (result.allowBdjJava) return {};
+            result.allowBdjJava = true;
+            ++i;
+            continue;
+        }
+        if (i + 1 >= count) return {};
+        const std::wstring_view value = values.get()[i + 1];
+        i += 2;
         std::uint64_t number{};
         unsigned bit{};
         if (key == L"--runtime") {
@@ -256,28 +269,33 @@ bool windowOwned(HWND window, DWORD pid) noexcept {
     DWORD actual{};
     return IsWindow(window) && GetWindowThreadProcessId(window, &actual) && actual == pid;
 }
-std::optional<std::vector<std::uint8_t>> tokenUser(HANDLE process) {
-    HANDLE raw{};
-    if (!OpenProcessToken(process, TOKEN_QUERY, &raw)) return {};
-    Handle token(raw);
+std::optional<std::vector<std::uint64_t>> tokenUser(HANDLE process) {
+    Handle token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, token.put())) return {};
     DWORD bytes{};
     GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
-    if (!bytes || bytes > 65536) return {};
-    std::vector<std::uint8_t> data(bytes);
+    if (bytes < sizeof(TOKEN_USER) || bytes > 65536) return {};
+    std::vector<std::uint64_t> data((bytes + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t), 0);
     if (!GetTokenInformation(token.get(), TokenUser, data.data(), bytes, &bytes)) return {};
     return data;
 }
 bool sameUser(HANDLE parent) {
     auto a = tokenUser(parent), b = tokenUser(GetCurrentProcess());
-    return a && b && EqualSid(reinterpret_cast<TOKEN_USER *>(a->data())->User.Sid,
-                             reinterpret_cast<TOKEN_USER *>(b->data())->User.Sid);
+    if (!a || !b) return false;
+    TOKEN_USER userA{}, userB{};
+    std::memcpy(&userA, a->data(), sizeof(userA));
+    std::memcpy(&userB, b->data(), sizeof(userB));
+    return userA.User.Sid && userB.User.Sid && EqualSid(userA.User.Sid, userB.User.Sid);
 }
 bool noEmbeddedNull(std::wstring_view value) noexcept { return value.find(L'\0') == value.npos; }
 
 class Worker {
     Arguments options_;
     HANDLE parent_{}; // Borrowed from wWinMain; remains valid through shutdown.
+    HANDLE parentWait_{};
+    Handle stateWakeEvent_;
     HWND window_{};
+    DWORD mainThreadId_{};
     Handle surface_, surfaceReady_, surfaceExtent_;
     BdjSupport bdj_;
     std::unique_ptr<media::VlcBackend> backend_;
@@ -291,11 +309,19 @@ class Worker {
     ULONGLONG replyShutdownAt_{};
     std::atomic<bool> replyDeliveryFailed_{false};
     bool posted_{}, busy_{}, heartbeat_{}, closing_{}, helloSent_{};
+    DWORD activeTimerIntervalMs_{0};
+    ULONGLONG settleUntil_{0};
+    media::Status lastPublishedStatus_{media::Status::stopped};
     std::optional<media::Snapshot> rejectedOpen_;
     bool equalizerOffered_{}, equalizerSupported_{};
     bool rendererRequested_{};
     std::uint32_t lastRendererStatus_{};
     std::atomic<bool> repeatRendererStatus_{false};
+
+    static VOID CALLBACK onParentExit(PVOID context, BOOLEAN) noexcept {
+        const auto threadId = static_cast<DWORD>(reinterpret_cast<UINT_PTR>(context));
+        if (threadId) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+    }
 
     bool liveParent() const noexcept {
         return parent_ && WaitForSingleObject(parent_, 0) == WAIT_TIMEOUT &&
@@ -303,7 +329,7 @@ class Worker {
                windowOwned(options_.parentWindow, options_.parentPid);
     }
     bool send(wire::Op op, std::uint64_t request, std::vector<std::uint8_t> payload) noexcept {
-        try {
+        return media::ffi::guard("vlc_worker::send", [&]() -> bool {
             std::lock_guard lock(replyMutex_);
             if (replyShutdownAt_ || replyDeliveryFailed_.load()) return false;
             // Only unsolicited observations can replace an older undelivered
@@ -319,14 +345,60 @@ class Worker {
             replies_.push_back({options_.session,request,op,std::move(payload)});
             replyReady_.notify_one();
             return true;
-        } catch (...) { return false; }
+        }, false);
     }
     bool replyCapacity() {
         std::lock_guard lock(replyMutex_);
         return replies_.size()<=replyAdmitLimit;
     }
+
+    // Event-driven adaptive heartbeat scheduler (BUG-021 / R07):
+    // Keeps a timer ONLY during active playback, startup/open, or brief
+    // post-command state transitions. Kills the timer completely while paused,
+    // stopped, ended, or idle so the worker sleeps at 0 Hz on
+    // MsgWaitForMultipleObjectsEx / RegisterWaitForSingleObject.
+    void syncHeartbeatTimer() noexcept {
+        if (!window_ || closing_) {
+            if (window_ && activeTimerIntervalMs_) {
+                KillTimer(window_, heartbeatTimer);
+                activeTimerIntervalMs_ = 0;
+            }
+            return;
+        }
+        const ULONGLONG now = GetTickCount64();
+        const bool opening = backend_ && backend_->openingNativePlayer();
+        const bool settling = settleUntil_ != 0 && now < settleUntil_;
+        constexpr std::uint32_t kRendererEnabledBit = 4u;
+        const bool awaitingVsr = rendererRequested_ &&
+            (lastPublishedStatus_ == media::Status::paused || lastPublishedStatus_ == media::Status::playing) &&
+            (lastRendererStatus_ & kRendererEnabledBit) == 0 &&
+            (settleUntil_ != 0 && now < settleUntil_ + 4000);
+        DWORD desiredMs = 0;
+        if (!helloSent_ || opening || lastPublishedStatus_ == media::Status::opening ||
+            repeatRendererStatus_.load(std::memory_order_acquire) || settling || awaitingVsr) {
+            desiredMs = settleTickMs;
+        } else if (lastPublishedStatus_ == media::Status::playing) {
+            desiredMs = playingTickMs;
+        } else {
+            // Paused / stopped / ended / idle / error -> 0 Hz sleep!
+            desiredMs = 0;
+        }
+        if (desiredMs == activeTimerIntervalMs_) return;
+        if (desiredMs == 0) {
+            KillTimer(window_, heartbeatTimer);
+            activeTimerIntervalMs_ = 0;
+        } else if (SetTimer(window_, heartbeatTimer, desiredMs, nullptr)) {
+            activeTimerIntervalMs_ = desiredMs;
+        }
+    }
+
+    void armSettleWindow() noexcept {
+        settleUntil_ = GetTickCount64() + commandSettleMs;
+        syncHeartbeatTimer();
+    }
+
     void deliverReplies() noexcept {
-        try {
+        const auto result = media::ffi::guardVoid("vlc_worker::deliverReplies", [&] {
             for (;;) {
                 std::unique_lock lock(replyMutex_);
                 replyReady_.wait(lock,[&]{return replyShutdownAt_ || !replies_.empty();});
@@ -367,9 +439,10 @@ class Worker {
                     // not hold the process for a full budget per queued reply.
                     if (replyShutdownAt_) break;
                     if (packet.op==wire::Op::rendererStatus) {
-                        // Retry the latest observation on the next heartbeat, not
+                        // Retry the latest observation on the next wake, not
                         // a potentially stale sample ahead of pending commands.
                         repeatRendererStatus_.store(true);
+                        if (stateWakeEvent_) SetEvent(stateWakeEvent_.get());
                         break;
                     }
                     if (!packet.request && (packet.op==wire::Op::status || packet.op==wire::Op::tracks)) break;
@@ -384,23 +457,25 @@ class Worker {
                     if (replyReady_.wait_for(state,std::chrono::milliseconds(40),[&]{return replyShutdownAt_!=0;})) break;
                 }
             }
-        } catch (...) {
+        });
+        if (!result) {
             replyDeliveryFailed_.store(true);
             PostThreadMessageW(GetWindowThreadProcessId(window_, nullptr), WM_QUIT, ERROR_GEN_FAILURE, 0);
         }
     }
     void error(std::uint64_t request, std::wstring text) noexcept {
-        try {
+        media::ffi::guardVoid("vlc_worker::error", [&] {
             text.resize(std::min<std::size_t>(text.size(), 2048));
             if (!text.empty() && text.back() >= 0xd800 && text.back() <= 0xdbff)
                 text.pop_back(); // Do not split a UTF-16 pair at the diagnostic bound.
             wire::Writer payload; payload.string(text);
             send(wire::Op::error, request, payload.take());
-        } catch (...) {}
+        });
     }
     void acknowledge(wire::Packet const &command, std::int32_t result) noexcept {
-        try { send(wire::Op::ack, command.request, wire::ackPayload({command.op, result})); }
-        catch (...) {}
+        media::ffi::guardVoid("vlc_worker::acknowledge", [&] {
+            send(wire::Op::ack, command.request, wire::ackPayload({command.op, result}));
+        });
     }
     bool postDrain() noexcept {
         if (posted_) return true;
@@ -408,7 +483,7 @@ class Worker {
         return posted_;
     }
     void hello() noexcept {
-        try {
+        media::ffi::guardVoid("vlc_worker::hello", [&] {
             wire::Writer payload; payload.u32(GetCurrentProcessId());
             helloSent_ = send(wire::Op::hello, 0, payload.take());
             // Negotiate the disc-aware catalog. Hosts that only recognize the
@@ -416,7 +491,7 @@ class Worker {
             // V3 accepts the Blu-ray popup action and navigation on overlaid
             // titles. Its catalog remains byte-compatible with V2.
             if (helloSent_) send(wire::Op::navigationAvailable, 0, {3});
-        } catch (...) {}
+        });
     }
     // Probe the opened adapter, not the pre-open player. A minimal test
     // adapter can omit the extension, and a legacy host never submits it.
@@ -427,20 +502,21 @@ class Worker {
         }) {
             if (equalizerOffered_) return;
             equalizerOffered_ = true;
-            try {
+            media::ffi::guardVoid("vlc_worker::offerEqualizer", [&] {
                 if (!client.equalizerSupported()) return;
                 wire::Writer out;
                 out.u32(wire::equalizerVersion);
                 equalizerSupported_ = send(wire::Op::equalizerAvailable, 0, out.take());
-            } catch (...) {}
+            });
         }
     }
     template<class Client>
     std::int32_t setEqualizer(Client& client, media::EqualizerSettings const& settings) const noexcept {
         if constexpr (requires { client.applyEqualizer(settings); }) {
             if (equalizerSupported_) {
-                try { return wire::equalizerAckResult(client.applyEqualizer(settings)); }
-                catch (...) { return wire::ackEqualizerUnknown; }
+                return media::ffi::guard("vlc_worker::setEqualizer", [&] {
+                    return wire::equalizerAckResult(client.applyEqualizer(settings));
+                }, wire::ackEqualizerUnknown);
             }
         }
         return wire::ackBooleanFalse;
@@ -452,11 +528,21 @@ class Worker {
         return false;
     }
     template<class Client>
+    static void wireStateWakeEvent(Client& client, HANDLE wakeEvent) noexcept {
+        if constexpr (requires { client.setStateWakeEvent(wakeEvent); }) {
+            client.setStateWakeEvent(wakeEvent);
+        }
+        (void)client;
+        (void)wakeEvent;
+    }
+    template<class Client>
     void publishRenderer(Client const& client, media::Status status) {
         if constexpr (requires { client.rtxStatus(); }) {
             std::uint32_t flags = 0;
             if (status == media::Status::playing || status == media::Status::paused) {
-                try { flags = client.rtxStatus(); } catch (...) { flags = 0; }
+                flags = media::ffi::guard("vlc_worker::publishRenderer", [&] {
+                    return client.rtxStatus();
+                }, std::uint32_t{0});
             }
             if (!wire::validRendererStatus(flags, rendererRequested_)) flags = 0;
             if (!repeatRendererStatus_.exchange(false) && flags == lastRendererStatus_) return;
@@ -469,6 +555,7 @@ class Worker {
     void publish(std::uint64_t request = 0, bool includeTracks = true) {
         if (!backend_ || !liveParent()) return;
         auto observed = rejectedOpen_.value_or(backend_->poll());
+        lastPublishedStatus_ = observed.status;
         send(wire::Op::status, request, wire::statusPayload(observed));
         publishRenderer(*backend_, observed.status);
         // An accepted open starts a background thread. Advertise the extension
@@ -479,10 +566,12 @@ class Worker {
             send(wire::Op::tracks, 0, wire::tracksPayload(false, backend_->audioTracks()));
             send(wire::Op::tracks, 0, wire::tracksPayload(true, backend_->subtitleTracks()));
         }
+        syncHeartbeatTimer();
     }
     void command(wire::Packet const &packet) {
         wire::Reader in(packet.payload);
         std::int32_t result = wire::ackSuccess;
+        bool needsSettle = false;
         switch (packet.op) {
         case wire::Op::open: {
             const auto raw = in.u64(); const auto pid = in.u32(); auto source = in.string();
@@ -531,35 +620,37 @@ class Worker {
             acknowledge(packet, result);
             // Serialization is a separate observation: once the actual Open
             // result was acknowledged, never emit a second ACK for that ID.
-            try { publish(0, false); }
-            catch (...) { error(0, L"The VLC worker could not serialize the opened state."); }
+            if (!media::ffi::guardVoid("vlc_worker::open::publish", [this] { publish(0, false); })) {
+                error(0, L"The VLC worker could not serialize the opened state.");
+            }
+            if (opened) armSettleWindow();
             return;
         }
         case wire::Op::poll:
             in.done(); publish(packet.request); break;
         case wire::Op::play:
-            in.done(); backend_->play(); break;
+            in.done(); backend_->play(); needsSettle = true; break;
         case wire::Op::pause:
-            in.done(); backend_->pause(); break;
+            in.done(); backend_->pause(); needsSettle = true; break;
         case wire::Op::stop:
-            in.done(); backend_->stop(); rejectedOpen_.reset(); break;
+            in.done(); backend_->stop(); rejectedOpen_.reset(); needsSettle = true; break;
         case wire::Op::seek: {
-            const auto value = in.f64(); in.done(); backend_->seek(value); break;
+            const auto value = in.f64(); in.done(); backend_->seek(value); needsSettle = true; break;
         }
         case wire::Op::volume: {
-            const auto value = in.i32(); in.done(); backend_->volume(value); break;
+            const auto value = in.i32(); in.done(); backend_->volume(value); needsSettle = true; break;
         }
         case wire::Op::mute: {
-            const auto value = in.boolean(); in.done(); backend_->mute(value); break;
+            const auto value = in.boolean(); in.done(); backend_->mute(value); needsSettle = true; break;
         }
         case wire::Op::rate: {
-            const auto value = in.f64(); in.done(); backend_->rate(value); break;
+            const auto value = in.f64(); in.done(); backend_->rate(value); needsSettle = true; break;
         }
         case wire::Op::audioTrack: {
-            const auto id = in.i32(); in.done(); backend_->audioTrack(id); break;
+            const auto id = in.i32(); in.done(); backend_->audioTrack(id); needsSettle = true; break;
         }
         case wire::Op::subtitleTrack: {
-            const auto id = in.i32(); in.done(); backend_->subtitleTrack(id); break;
+            const auto id = in.i32(); in.done(); backend_->subtitleTrack(id); needsSettle = true; break;
         }
         case wire::Op::audioTracks:
             in.done(); send(wire::Op::tracks, packet.request,
@@ -582,12 +673,14 @@ class Worker {
             result = kind <= static_cast<unsigned>(media::NavigationKind::discMenu) &&
                      backend_->selectNavigation(static_cast<media::NavigationKind>(kind), id, title)
                          ? wire::ackBooleanTrue : wire::ackBooleanFalse;
+            needsSettle = true;
             break;
         }
         case wire::Op::addSubtitle: {
             auto path = in.string(); in.done();
             if (path.empty() || !noEmbeddedNull(path)) throw std::runtime_error("Invalid subtitle path.");
             result = backend_->addSubtitle(path) ? wire::ackBooleanTrue : wire::ackBooleanFalse;
+            needsSettle = true;
             break;
         }
         case wire::Op::snapshot: {
@@ -597,9 +690,9 @@ class Worker {
             break;
         }
         case wire::Op::nextFrame:
-            in.done(); backend_->nextFrame(); break;
+            in.done(); backend_->nextFrame(); needsSettle = true; break;
         case wire::Op::chapter: {
-            const auto direction = in.i32(); in.done(); backend_->chapter(direction); break;
+            const auto direction = in.i32(); in.done(); backend_->chapter(direction); needsSettle = true; break;
         }
         case wire::Op::timing: {
             const auto target = in.u32(); const auto delay = in.i64(); in.done();
@@ -614,7 +707,9 @@ class Worker {
             backend_->resize(width, height); break;
         }
         case wire::Op::close:
-            in.done(); closing_ = true; KillTimer(window_, heartbeatTimer); commands_.clear();
+            in.done(); closing_ = true;
+            syncHeartbeatTimer();
+            commands_.clear();
             backend_->shutdown(); backend_.reset();
             // Close ACK follows actual adapter/player release. Stop never takes
             // this path. The parent separately verifies process exit.
@@ -623,25 +718,52 @@ class Worker {
             throw std::runtime_error("Unexpected operation at the worker command endpoint.");
         }
         acknowledge(packet, result); // Void result0 means invoked, not native acceptance.
+        if (needsSettle) {
+            armSettleWindow();
+            heartbeat_ = true;
+        }
     }
 
   public:
-    Worker(Arguments options, HANDLE parent) : options_(std::move(options)), parent_(parent),
-        backend_(std::make_unique<media::VlcBackend>(options_.runtime)) {}
+    Worker(Arguments options, HANDLE parent)
+        : options_(std::move(options)),
+          parent_(parent),
+          stateWakeEvent_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+          mainThreadId_(GetCurrentThreadId()),
+          backend_(std::make_unique<media::VlcBackend>(options_.runtime)) {
+        bdj_.setOptIn(options_.allowBdjJava);
+        if (stateWakeEvent_) {
+            wireStateWakeEvent(*backend_, stateWakeEvent_.get());
+        }
+    }
     ~Worker() { shutdown(); }
+    HANDLE stateWakeHandle() const noexcept { return stateWakeEvent_.get(); }
+
     bool start(HINSTANCE instance) {
         WNDCLASSW type{}; type.hInstance = instance; type.lpfnWndProc = windowProc;
         type.lpszClassName = L"MediaPlayer.VlcWorker.v1";
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         window_ = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0,
                                  HWND_MESSAGE, nullptr, instance, this);
-        if (!window_ || !SetTimer(window_, heartbeatTimer, 200, nullptr)) return false;
-        sender_=std::thread([this]{deliverReplies();});
+        if (!window_) return false;
+        // Event-driven parent exit notification via RegisterWaitForSingleObject
+        // (BUG-021 / R07) — eliminates polling for parent liveness.
+        (void)RegisterWaitForSingleObject(
+            &parentWait_, parent_, onParentExit,
+            reinterpret_cast<PVOID>(static_cast<UINT_PTR>(mainThreadId_)),
+            INFINITE, WT_EXECUTEONLYONCE);
+        sender_ = std::thread([this] { deliverReplies(); });
         hello();
+        syncHeartbeatTimer();
         return true;
     }
+    void onStateWakeSignal() noexcept {
+        if (closing_) return;
+        heartbeat_ = true;
+        postDrain();
+    }
     LRESULT receive(HWND sender, COPYDATASTRUCT const *data) noexcept {
-        try {
+        return media::ffi::guard("vlc_worker::receive", [&]() -> LRESULT {
             if (closing_ || !liveParent() || sender != options_.parentWindow ||
                 !windowOwned(sender, options_.parentPid) || !data || data->dwData != wire::magic ||
                 !data->lpData || data->cbData < wire::headerBytes || data->cbData > wire::maxPacketBytes) return FALSE;
@@ -662,7 +784,7 @@ class Worker {
             lastRequest_ = request;
             lastOperation_ = operation;
             return TRUE;
-        } catch (...) { return FALSE; }
+        }, LRESULT{FALSE});
     }
     void heartbeat() noexcept {
         if (!liveParent()) { closing_ = true; PostQuitMessage(0); return; }
@@ -673,7 +795,7 @@ class Worker {
         posted_ = false;
         if (busy_ || closing_) return;
         busy_ = true;
-        struct Reset { bool &flag; ~Reset() { flag = false; } } reset{busy_};
+        struct Reset { bool &flag; ~Reset() noexcept { flag = false; } } reset{busy_};
         unsigned dispatched{};
         bool waitingForOpen=false;
         while (!commands_.empty() && !closing_ && replyCapacity() && dispatched++ < 8) {
@@ -689,14 +811,16 @@ class Worker {
             auto packet = std::move(commands_.front()); commands_.pop_front();
             try { command(packet); }
             catch (...) {
+                media::ffi::classifyCurrentException("vlc_worker::drain::command");
                 media::debugCaughtBackendException("VLC worker command: ");
                 const bool optional = packet.op == wire::Op::addSubtitle ||
                     packet.op == wire::Op::snapshot || packet.op == wire::Op::timing ||
                     packet.op == wire::Op::getNavigation || packet.op == wire::Op::chooseNavigation ||
                     packet.op == wire::Op::setEqualizer;
                 if (packet.op == wire::Op::getNavigation) {
-                    try { send(wire::Op::navigation, packet.request, wire::navigationPayload({})); }
-                    catch (...) {}
+                    media::ffi::guardVoid("vlc_worker::drain::emptyNavigation", [&] {
+                        send(wire::Op::navigation, packet.request, wire::navigationPayload({}));
+                    });
                 }
                 // A failed optional action must not turn a healthy playing
                 // video into a fatal proxy error. Preserve operation outcomes.
@@ -710,18 +834,26 @@ class Worker {
         }
         if (heartbeat_ && !closing_ && replyCapacity()) {
             heartbeat_ = false;
-            try {
-                if (!helloSent_) hello();
-                publish();
-            } catch (...) { error(0, L"The VLC worker could not serialize the current native state."); }
+            if (!media::ffi::guardVoid("vlc_worker::drain::publish", [this] {
+                    if (!helloSent_) hello();
+                    publish();
+                })) {
+                error(0, L"The VLC worker could not serialize the current native state.");
+            }
         }
+        syncHeartbeatTimer();
         if (!closing_ && !waitingForOpen && (!commands_.empty() || heartbeat_) && replyCapacity()) postDrain();
     }
     void shutdown() noexcept {
         closing_ = true;
-        if (window_) KillTimer(window_, heartbeatTimer);
+        if (parentWait_) {
+            UnregisterWaitEx(std::exchange(parentWait_, nullptr), INVALID_HANDLE_VALUE);
+        }
+        syncHeartbeatTimer();
         commands_.clear();
-        try { if (backend_) backend_->shutdown(); } catch (...) {}
+        media::ffi::guardVoid("vlc_worker::shutdown::backend", [this] {
+            if (backend_) backend_->shutdown();
+        });
         backend_.reset();
         {
             std::lock_guard lock(replyMutex_);
@@ -742,6 +874,7 @@ class Worker {
         if (self) {
             if (message == WM_COPYDATA) return self->receive(reinterpret_cast<HWND>(wp), reinterpret_cast<COPYDATASTRUCT const *>(lp));
             if (message == drainMessage) { self->drain(); return 0; }
+            if (message == stateWakeMessage) { self->onStateWakeSignal(); return 0; }
             if (message == WM_TIMER && wp == heartbeatTimer) { self->heartbeat(); return 0; }
             if (message == WM_CLOSE) return 0; // Only authenticated typed Close owns native teardown.
             if (message == WM_NCDESTROY) SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -754,7 +887,11 @@ class Worker {
 
 #ifndef MEDIA_BDJ_HELPER_TEST
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    try {
+    return media::ffi::guard("vlc_worker::wWinMain", [&]() -> int {
+        // Apply OS process exploit mitigations at startup (BUG-003).
+        // Dynamic code remains permitted for D3D11/GPU shader compilers and opt-in BD-J JVM.
+        (void)media::win32::applyProcessMitigations(/*prohibitDynamicCode=*/false);
+
         auto options = arguments();
         if (!options) return ERROR_INVALID_PARAMETER;
         Handle parent(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, options->parentPid));
@@ -763,24 +900,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             return ERROR_ACCESS_DENIED;
         const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         if (FAILED(initialized)) return int(initialized);
-        struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } uninitialize;
+        struct Uninitialize { ~Uninitialize() noexcept { CoUninitialize(); } } uninitialize;
         // Only this worker's vout listens to the parent session's accepted-size event.
         SetEnvironmentVariableW(L"MEDIA_PLAYER_VLC_ACCEPTED_SIZE_EVENT",wire::resizeEventName(options->session).c_str());
         SetEnvironmentVariableW(media::vlc_composition::workerTarget,nullptr);
         Worker worker(std::move(*options), parent.get());
         if (!worker.start(instance)) return ERROR_OPEN_FAILED;
+        HANDLE waits[2]{parent.get(), worker.stateWakeHandle()};
+        const DWORD waitCount = waits[1] ? 2u : 1u;
         for (;;) {
-            const HANDLE process = parent.get();
-            const auto waited = MsgWaitForMultipleObjects(1, &process, FALSE, INFINITE, QS_ALLINPUT);
+            const auto waited = MsgWaitForMultipleObjectsEx(waitCount, waits, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (waited == WAIT_OBJECT_0) return 0; // RAII releases this worker's own native state.
+            if (waitCount == 2u && waited == WAIT_OBJECT_0 + 1) {
+                worker.onStateWakeSignal();
+                continue;
+            }
             if (waited == WAIT_FAILED) return ERROR_INVALID_HANDLE;
-            if (waited != WAIT_OBJECT_0 + 1) continue;
+            if (waited != WAIT_OBJECT_0 + waitCount) continue;
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_QUIT) return int(message.wParam);
                 TranslateMessage(&message); DispatchMessageW(&message);
             }
         }
-    } catch (...) { return ERROR_UNHANDLED_EXCEPTION; }
+    }, int{ERROR_UNHANDLED_EXCEPTION});
 }
 #endif

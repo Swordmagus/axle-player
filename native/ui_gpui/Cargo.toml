@@ -23,6 +23,16 @@ debug = 0
 incremental = false
 
 [profile.release]
+# BUG-045: Full LTO, single codegen unit, abort-on-panic, and full symbol
+# stripping minimize resident executable image pages (~20.68 MB baseline).
+# Note (BUG-044): Build.ps1 builds with --locked/--offline against
+# work/build-ver19/cargo-home, which does not currently cache the `mimalloc`
+# crate; once vendored/cached with a Cargo.lock refresh, wire a dedicated
+# unsafe-isolated allocator crate without relaxing `#![forbid(unsafe_code)]`.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 debug = 0
 incremental = false
-strip = "debuginfo"

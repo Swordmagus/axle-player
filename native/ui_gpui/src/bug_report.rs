@@ -184,6 +184,16 @@ pub(super) fn dialog(view: &MediaApp, height: f32, cx: &Context<MediaApp>) -> St
             format!("Checks run every 10 seconds. Last checked {:02}:{:02}:{:02} UTC.", seconds/3600%24, seconds/60%60, seconds%60)
         } else { "Checks run every 10 seconds.".to_owned() };
     let status_text = format!("{status_text} Session {}", status.session);
+    let cache = view.thumbnail_policy.telemetry();
+    let cache_text = format!(
+        "Thumbnail cache: {} items · {} KiB BGRA (~{} KiB atlas) · {} GPU textures · {} hits · {} evictions",
+        cache.resident_entries,
+        cache.resident_bgra_bytes / 1024,
+        cache.estimated_atlas_bytes / 1024,
+        cache.active_gpu_textures,
+        cache.cache_hits,
+        cache.evictions,
+    );
     let items = incidents(&status.recent).into_iter().enumerate().map(|(index, group)| {
         let entry = group[0];
         let source = entry.source.as_deref().unwrap_or("Source unavailable");
@@ -223,7 +233,14 @@ pub(super) fn dialog(view: &MediaApp, height: f32, cx: &Context<MediaApp>) -> St
     let open = status.latest.is_some() || status.directory.is_some();
     dialogs::layer("bug-reports-modal").child(dialogs::surface("bug-reports", "Bug reports", 600., height, p)
         .tab_group().overflow_hidden()
-        .child(div().flex_none().p(px(18.)).child(heading("Bug reports")).child(div().text_color(rgb(p.muted)).child(status_text)))
+        .child(
+            div()
+                .flex_none()
+                .p(px(18.))
+                .child(heading("Bug reports"))
+                .child(div().text_color(rgb(p.muted)).child(status_text))
+                .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(cache_text)),
+        )
         .child(div().id("bug-reports-list").min_h(px(0.)).overflow_y_scroll().px(px(18.))
             .when(status.recent.is_empty(), |el| el.child("No issues recorded.")).children(items))
         .child(div().flex().flex_none().justify_end().gap(px(8.)).p(px(12.))

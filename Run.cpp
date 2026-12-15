@@ -6,13 +6,17 @@
 #if __has_include("native/src/windows_file_path.h")
 #include "native/src/windows_file_path.h"
 #include "native/src/player_arguments.h"
+#include "native/src/win32_handle.h"
+#include "native/src/crypto_sha256.h"
+#include "native/src/ffi_guard.h"
 #else
 #include "../../native/src/windows_file_path.h"
 #include "../../native/src/player_arguments.h"
+#include "../../native/src/win32_handle.h"
+#include "../../native/src/crypto_sha256.h"
+#include "../../native/src/ffi_guard.h"
 #endif
-#include <bcrypt.h>
 #include <bit>
-#include <sddl.h>
 #ifdef MEDIA_RELEASE_LAUNCHER
 #include <shellapi.h>
 #endif
@@ -46,38 +50,20 @@ static void winCheck(BOOL ok, const char* action) {
 }
 
 class Sha256 {
-    BCRYPT_HASH_HANDLE hash_{};
-    static void check(NTSTATUS status,const char* action) {
-        if(status<0) throw std::runtime_error(action);
-    }
+    media::crypto::Sha256Hasher hasher_;
 public:
     Sha256() {
-        struct Provider {
-            BCRYPT_ALG_HANDLE value{};
-            Provider(){check(BCryptOpenAlgorithmProvider(&value,BCRYPT_SHA256_ALGORITHM,nullptr,0),"Open CNG SHA-256 provider");}
-            ~Provider(){BCryptCloseAlgorithmProvider(value,0);}
-        };
-        static const Provider provider;
-        check(BCryptCreateHash(provider.value,&hash_,nullptr,0,nullptr,0,0),"Create SHA-256 hash");
+        if (!hasher_) throw std::runtime_error("Create SHA-256 hash");
     }
     Sha256(const Sha256&) = delete;
-    ~Sha256() { BCryptDestroyHash(hash_); }
     void append(const char* data, size_t size) {
-        while (size) {
-            const auto chunk = static_cast<DWORD>(std::min<size_t>(size, MAXDWORD));
-            check(BCryptHashData(hash_,reinterpret_cast<PUCHAR>(const_cast<char*>(data)),chunk,0),"Update SHA-256 hash");
-            data += chunk;
-            size -= chunk;
-        }
+        if (!hasher_.update(data, size)) throw std::runtime_error("Update SHA-256 hash");
     }
     void field(const std::string& text) { append(text.c_str(), text.size() + 1); }
     std::string finish() {
-        std::array<BYTE, 32> bytes{};
-        check(BCryptFinishHash(hash_,bytes.data(),static_cast<ULONG>(bytes.size()),0),"Finish SHA-256 hash");
-        constexpr char digits[] = "0123456789abcdef";
-        std::string result;
-        for (auto b : bytes) { result += digits[b >> 4]; result += digits[b & 15]; }
-        return result;
+        const auto digest = hasher_.finish();
+        if (!digest) throw std::runtime_error("Finish SHA-256 hash");
+        return media::crypto::toHexLower(*digest);
     }
 };
 
@@ -153,8 +139,12 @@ static std::wstring quote(const std::wstring& arg) {
 }
 
 struct OwnedHandle {
-    HANDLE value{};
-    ~OwnedHandle(){if(value && value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+    HANDLE value{INVALID_HANDLE_VALUE};
+    media::win32::UniqueHandle owned;
+    OwnedHandle() noexcept = default;
+    explicit OwnedHandle(HANDLE h) noexcept : value(h), owned(h) {}
+    OwnedHandle(const OwnedHandle&) = delete;
+    OwnedHandle& operator=(const OwnedHandle&) = delete;
 };
 static DWORD run(const Path& program, const Args& args, const Path& cwd, DWORD timeout=INFINITE) {
     std::wstring command = quote(program.native());
@@ -163,31 +153,31 @@ static DWORD run(const Path& program, const Args& args, const Path& cwd, DWORD t
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    OwnedHandle job;
+    media::win32::UniqueHandle job;
     if(timeout!=INFINITE){
-        job.value=CreateJobObjectW(nullptr,nullptr);
-        winCheck(job.value!=nullptr,"create compiler job");
+        job.reset(CreateJobObjectW(nullptr,nullptr));
+        winCheck(static_cast<bool>(job),"create compiler job");
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        winCheck(SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"configure compiler job");
+        winCheck(SetInformationJobObject(job.get(),JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"configure compiler job");
     }
-    winCheck(CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, job.value?CREATE_SUSPENDED:0, nullptr,
+    winCheck(CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, job?CREATE_SUSPENDED:0, nullptr,
                             cwd.c_str(), &startup, &process), "start child process");
-    OwnedHandle child{process.hProcess}, thread{process.hThread};
-    if(job.value && !AssignProcessToJobObject(job.value,child.value)){
+    media::win32::UniqueHandle child{process.hProcess}, thread{process.hThread};
+    if(job && !AssignProcessToJobObject(job.get(),child.get())){
         const auto err=GetLastError();
-        TerminateProcess(child.value,1);WaitForSingleObject(child.value,5000);
-        throw std::system_error(err,std::system_category(),"contain compiler process");
+        TerminateProcess(child.get(),1);WaitForSingleObject(child.get(),5000);
+        throw std::system_error(static_cast<int>(err),std::system_category(),"contain compiler process");
     }
-    if(job.value)winCheck(ResumeThread(thread.value)!=DWORD(-1),"start contained compiler");
+    if(job)winCheck(ResumeThread(thread.get())!=DWORD(-1),"start contained compiler");
     DWORD code = 1;
-    auto waited = WaitForSingleObject(process.hProcess, timeout);
-    if(waited==WAIT_TIMEOUT && job.value){
-        winCheck(TerminateJobObject(job.value,ERROR_TIMEOUT),"cancel timed-out compiler job");
-        WaitForSingleObject(child.value,5000);
+    auto waited = WaitForSingleObject(child.get(), timeout);
+    if(waited==WAIT_TIMEOUT && job){
+        winCheck(TerminateJobObject(job.get(),ERROR_TIMEOUT),"cancel timed-out compiler job");
+        WaitForSingleObject(child.get(),5000);
         throw std::runtime_error("Compiler timed out: "+utf8(program.filename()));
     }
-    auto gotCode = GetExitCodeProcess(process.hProcess, &code);
+    auto gotCode = GetExitCodeProcess(child.get(), &code);
     if (waited != WAIT_OBJECT_0 || !gotCode) throw std::runtime_error("Could not wait for child process.");
     return code;
 }
@@ -204,8 +194,11 @@ static void compile(const Path& bin, const Path& root, bool titleChecks) {
     compileResource(src, L"vlc_worker.rc", L"worker-res.o");
     Args common{L"-std=c++20", L"-O2", L"-DNDEBUG", L"-DUNICODE", L"-D_UNICODE",
         L"-D_WIN32_WINNT=0x0A00", L"-DWINVER=0x0A00", L"-DNTDDI_VERSION=0x0A00000B",
-        L"-DMEDIA_LOCKED_VLC_PLUGIN_INDEX", L"-municode", L"-mwindows", L"-static", L"-Wl,--no-insert-timestamp", L"-Wall", L"-Wextra",
-        L"-Werror",L"-I", L"../../upstream/vlc/include"};
+        L"-D_FORTIFY_SOURCE=2", L"-fstack-protector-strong", L"-ftrivial-auto-var-init=zero",
+        L"-Wformat", L"-Wformat-security",
+        L"-DMEDIA_LOCKED_VLC_PLUGIN_INDEX", L"-municode", L"-mwindows", L"-static",
+        L"-Wl,--no-insert-timestamp", L"-Wl,--dynamicbase", L"-Wl,--high-entropy-va", L"-Wl,--nxcompat",
+        L"-Wall", L"-Wextra", L"-Werror", L"-I", L"../../upstream/vlc/include"};
     auto app = common;
     if (titleChecks) app.emplace_back(L"-DMEDIA_TEST_TITLE_MENUS");
     app.insert(app.end(), {L"-DMEDIA_ENABLE_ISOLATED_VLC", L"-Wno-unused-parameter",L"-Wno-error=deprecated-declarations", L"-fms-extensions",
@@ -214,12 +207,12 @@ static void compile(const Path& bin, const Path& root, bool titleChecks) {
         L"../src/vlc_backend.cpp", L"../src/isolated_vlc_backend.cpp", L"../src/mpc_backend.cpp",
         L"../src/directshow_backend.cpp", L"../src/media_probe.cpp", (out / "ui-res.o").native(),
         L"-lole32", L"-loleaut32", L"-lruntimeobject", L"-luuid", L"-luser32", L"-lgdi32",
-        L"-lshell32", L"-lcomdlg32", L"-lcomctl32", L"-ldwmapi", L"-ladvapi32", L"-lstrmiids",
+        L"-lshell32", L"-lcomdlg32", L"-lcomctl32", L"-ldwmapi", L"-ladvapi32", L"-lbcrypt", L"-lstrmiids",
         L"-lversion", L"-lwindowscodecs", L"-lshlwapi", L"-ld2d1", L"-ldwrite", L"-o", (out / shellName).native()});
     auto worker = common;
     worker.insert(worker.end(), {L"-I", L".", L"vlc_worker.cpp", L"vlc_backend.cpp",
         (out / "worker-res.o").native(), L"-lole32", L"-loleaut32", L"-lruntimeobject", L"-luuid",
-        L"-luser32", L"-lshell32", L"-ladvapi32", L"-o", (out / workerName).native()});
+        L"-luser32", L"-lshell32", L"-ladvapi32", L"-lbcrypt", L"-o", (out / workerName).native()});
     if (run(bin / "clang++.exe", app, ui,600000) || run(bin / "clang++.exe", worker, src,600000))
         throw std::runtime_error("Player build failed. See the compiler output above.");
 }
@@ -368,58 +361,57 @@ static Path buildDirectory(const Path& launcher, const Path& cache, const Path& 
 // Keep a shared lease throughout launch. Rebuilding takes an exclusive lease so
 // another launcher cannot move a directory while its player is still using it.
 class CacheLease {
-    HANDLE handle_;
+    media::win32::UniqueHandle handle_;
 public:
     CacheLease(const Path& target, bool exclusive) {
         fs::create_directories(target.parent_path());
         Path lock=target; lock+=L".lock";
-        handle_=CreateFileW(media::extendedFilePath(lock).c_str(),GENERIC_READ|GENERIC_WRITE,
-            exclusive?0:FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-        winCheck(handle_!=INVALID_HANDLE_VALUE,"open cache lease (close players using this build before rebuilding)");
+        handle_.reset(CreateFileW(media::extendedFilePath(lock).c_str(),GENERIC_READ|GENERIC_WRITE,
+            exclusive?0:FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+        winCheck(static_cast<bool>(handle_),"open cache lease (close players using this build before rebuilding)");
     }
     CacheLease(const CacheLease&)=delete;
-    ~CacheLease(){CloseHandle(handle_);}
 };
 
 // Serialize the transition from an absent or incomplete build to a verified
 // shared playback lease. Existing players keep their independent read leases.
 class PublicationLock {
-    HANDLE file_=INVALID_HANDLE_VALUE;
+    media::win32::UniqueHandle file_;
 public:
     explicit PublicationLock(const Path& target) {
         fs::create_directories(target.parent_path());
         Path name=target;name+=L".publication";
-        file_=CreateFileW(media::extendedFilePath(name).c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
-                          nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-        winCheck(file_!=INVALID_HANDLE_VALUE,"open build publication lock");
+        file_.reset(CreateFileW(media::extendedFilePath(name).c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                          nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+        winCheck(static_cast<bool>(file_),"open build publication lock");
         OVERLAPPED region{};
-        if(!LockFileEx(file_,LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&region)) {
-            const DWORD code=GetLastError();CloseHandle(file_);
-            throw std::system_error(code,std::system_category(),"lock build publication");
+        if(!LockFileEx(file_.get(),LOCKFILE_EXCLUSIVE_LOCK,0,1,0,&region)) {
+            const DWORD code=GetLastError();
+            file_.reset();
+            throw std::system_error(static_cast<int>(code),std::system_category(),"lock build publication");
         }
     }
     PublicationLock(const PublicationLock&)=delete;
-    ~PublicationLock(){CloseHandle(file_);}
 };
 
 // Keep verified modules read-only until the player closes, including lazy loads.
 struct PlaybackFiles {
-    std::vector<HANDLE> handles;
+    std::vector<media::win32::UniqueHandle> handles;
     std::set<Path> directories;
     PlaybackFiles()=default;
     PlaybackFiles(const PlaybackFiles&)=delete;
-    ~PlaybackFiles(){for(auto h:handles)CloseHandle(h);}
     HANDLE open(const Path& file,bool directory) {
         const DWORD flags=FILE_FLAG_OPEN_REPARSE_POINT|(directory?FILE_FLAG_BACKUP_SEMANTICS:FILE_FLAG_SEQUENTIAL_SCAN);
-        auto h=CreateFileW(media::extendedFilePath(file).c_str(),directory?FILE_READ_ATTRIBUTES:GENERIC_READ,
-                           FILE_SHARE_READ|(directory?FILE_SHARE_WRITE:0),nullptr,OPEN_EXISTING,flags,nullptr);
-        if(h==INVALID_HANDLE_VALUE) throw std::system_error(GetLastError(),std::system_category(),"Open "+utf8(file));
-        try { handles.push_back(h); } catch(...) {CloseHandle(h);throw;}
+        media::win32::UniqueHandle h(CreateFileW(media::extendedFilePath(file).c_str(),directory?FILE_READ_ATTRIBUTES:GENERIC_READ,
+                           FILE_SHARE_READ|(directory?FILE_SHARE_WRITE:0),nullptr,OPEN_EXISTING,flags,nullptr));
+        if(!h) throw std::system_error(static_cast<int>(GetLastError()),std::system_category(),"Open "+utf8(file));
         FILE_ATTRIBUTE_TAG_INFO info{};
-        winCheck(GetFileInformationByHandleEx(h,FileAttributeTagInfo,&info,sizeof(info)),"inspect cached playback file");
+        winCheck(GetFileInformationByHandleEx(h.get(),FileAttributeTagInfo,&info,sizeof(info)),"inspect cached playback file");
         if((info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || bool(info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=directory)
             throw std::runtime_error("Unexpected file type in cached playback tree: "+utf8(file));
-        return h;
+        HANDLE raw = h.get();
+        handles.push_back(std::move(h));
+        return raw;
     }
     void verify(const Path& root,const Path& relative,const std::string& expected) {
         Path directory=root;
@@ -441,26 +433,12 @@ struct PlaybackFiles {
     }
 };
 static void createPrivateDirectory(const Path& directory, bool allowExisting = false) {
-    HANDLE token{};
-    winCheck(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token),"open current token");
-    struct Token { HANDLE h; ~Token(){CloseHandle(h);} } close{token};
-    DWORD size{};
-    GetTokenInformation(token,TokenUser,nullptr,0,&size);
-    if(!size) winCheck(FALSE,"measure current user SID");
-    std::vector<BYTE> buffer(size);
-    winCheck(GetTokenInformation(token,TokenUser,buffer.data(),size,&size),"read current user SID");
-    LPWSTR sid{};
-    winCheck(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid,&sid),"format user SID");
-    struct Allocation { HLOCAL p; ~Allocation(){LocalFree(p);} } sidText{sid};
-    auto acl=std::wstring(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;")+sid+L")";
-    PSECURITY_DESCRIPTOR descriptor{};
-    winCheck(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(),SDDL_REVISION_1,&descriptor,nullptr),"create cache permissions");
-    Allocation permissions{descriptor};
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES),descriptor,FALSE};
-    if (!CreateDirectoryW(media::extendedFilePath(directory).c_str(),&attributes)) {
+    auto attributes = media::win32::OwnerSidSecurityAttributes::forPrivateDirectory(false);
+    winCheck(attributes.has_value(), "create cache permissions");
+    if (!CreateDirectoryW(media::extendedFilePath(directory).c_str(), attributes->get())) {
         const auto code=GetLastError();
         if (!allowExisting || code!=ERROR_ALREADY_EXISTS)
-            throw std::system_error(code,std::system_category(),"create private build directory");
+            throw std::system_error(static_cast<int>(code),std::system_category(),"create private build directory");
     }
 }
 
@@ -531,7 +509,10 @@ static void recordLocalOutputs(const Path& target,const OutputHashes& outputs) {
         std::ofstream out(Path(media::extendedFilePath(pending)));out.exceptions(std::ios::failbit|std::ios::badbit);
         out<<outputs[0]<<'\n'<<outputs[1]<<'\n';out.close();
         if(auto ec=recoverRename(pending,file,true))throw fs::filesystem_error("Publish output receipt",pending,file,ec);
-    } catch(...) {std::error_code ec;fs::remove(pending,ec);throw;}
+    } catch(...) {
+        media::ffi::classifyCurrentException("Run::recordLocalOutputs");
+        std::error_code ec;fs::remove(pending,ec);throw;
+    }
 }
 
 // The caller holds the cache's exclusive lease. Keep the old directory in
@@ -543,7 +524,7 @@ static std::error_code recoverRename(const Path& from,const Path& to,bool replac
                        MOVEFILE_WRITE_THROUGH|(replaceFile?MOVEFILE_REPLACE_EXISTING:0))) return {};
         ec=std::error_code(static_cast<int>(GetLastError()),std::system_category());
         if(ec.value()!=ERROR_SHARING_VIOLATION && ec.value()!=ERROR_LOCK_VIOLATION && ec.value()!=ERROR_ACCESS_DENIED) break;
-        Sleep(100);
+        media::win32::waitBackoff(attempt, 10, 100);
     }
     return ec;
 }
@@ -568,6 +549,7 @@ static Path replaceCache(const Path& stage,const Path& target,Validate validate,
         published=true;
         validate();
     } catch (...) {
+        media::ffi::classifyCurrentException("Run::replaceCache");
         if(published) recoverRename(target,stage);
         const auto restored=recoverRename(previous,target);
         if(restored) throw fs::filesystem_error("Could not restore the previous verified build. Its preserved directory is",previous,target,restored);
@@ -620,11 +602,13 @@ static Path build(const Path& target, const Path& bundle, const Path& deps, cons
             if(auto error=recoverRename(stage,target)) throw fs::filesystem_error("Publish build", stage, target, error);
             try {verifyPublished();}
             catch(...) {
+                media::ffi::classifyCurrentException("Run::build::verifyPublished");
                 if(auto ec=recoverRename(target,stage))throw fs::filesystem_error("Could not withdraw invalid new build",target,stage,ec);
                 throw;
             }
             return target/output/shellName;
         } catch (...) {
+            media::ffi::classifyCurrentException("Run::build::stage");
             std::error_code ignored;
             fs::remove_all(stage, ignored);
             throw;
@@ -637,16 +621,16 @@ static Path build(const Path& target, const Path& bundle, const Path& deps, cons
 // Pin each directory on entry. The opened object itself is inspected and
 // marked for deletion, so a replaced name cannot redirect removal.
 static void removeBackup(const Path& path) {
-    OwnedHandle entry{CreateFileW(media::extendedFilePath(path).c_str(),DELETE|FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,
+    media::win32::UniqueHandle entry{CreateFileW(media::extendedFilePath(path).c_str(),DELETE|FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,
         FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr)};
-    winCheck(entry.value!=INVALID_HANDLE_VALUE,"open backup entry for pruning");
+    winCheck(static_cast<bool>(entry),"open backup entry for pruning");
     FILE_ATTRIBUTE_TAG_INFO info{};
-    winCheck(GetFileInformationByHandleEx(entry.value,FileAttributeTagInfo,&info,sizeof(info)),"read backup entry attributes");
+    winCheck(GetFileInformationByHandleEx(entry.get(),FileAttributeTagInfo,&info,sizeof(info)),"read backup entry attributes");
     if(info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)throw std::runtime_error("Refusing linked backup entry: "+utf8(path));
     if(info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)
         for(const auto& child:fs::directory_iterator(Path(media::extendedFilePath(path))))removeBackup(child.path());
     FILE_DISPOSITION_INFO disposition{TRUE};
-    winCheck(SetFileInformationByHandle(entry.value,FileDispositionInfo,&disposition,sizeof(disposition)),"remove verified backup entry");
+    winCheck(SetFileInformationByHandle(entry.get(),FileDispositionInfo,&disposition,sizeof(disposition)),"remove verified backup entry");
 }
 static void prunePrevious(const Path& target) {
     std::vector<std::pair<fs::file_time_type,Path>> backups;
@@ -714,6 +698,7 @@ static void resolvePlayerPaths(Args& player) {
 static int launch(int argc, wchar_t** argv, bool packaged) {
     winCheck(SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32),"restrict launcher DLL search");
     winCheck(SetDllDirectoryW(L""),"remove caller directory from DLL search");
+    (void)media::win32::applyProcessMitigations(/*prohibitDynamicCode=*/true);
     std::array<wchar_t, 32768> executable{};
     auto len = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (!len || len == executable.size()) throw std::runtime_error("Cannot identify launcher location.");
@@ -805,7 +790,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         int argc{};
         const auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         winCheck(argv != nullptr, "read the launch command");
-        const std::unique_ptr<wchar_t*, decltype(&LocalFree)> arguments(argv, &LocalFree);
+        const media::win32::UniqueLocalMem<wchar_t*> arguments(argv);
         return launch(argc, argv, true);
     } catch (const std::exception& error) {
         const auto* text = error.what();
@@ -815,6 +800,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         MultiByteToWideChar(page, 0, text, -1, details.data(), std::max(1, count));
         MessageBoxW(nullptr, details.c_str(), L"Media Player could not start", MB_OK | MB_ICONERROR);
         return 1;
+    } catch (...) {
+        media::ffi::classifyCurrentException("Run::wWinMain");
+        MessageBoxW(nullptr, L"An unexpected launcher error occurred.", L"Media Player could not start", MB_OK | MB_ICONERROR);
+        return 1;
     }
 }
 #else
@@ -823,6 +812,10 @@ int wmain(int argc, wchar_t** argv) {
         return launch(argc, argv, false);
     } catch (const std::exception& error) {
         std::cerr << "Media Player source build: " << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        media::ffi::classifyCurrentException("Run::wmain");
+        std::cerr << "Media Player source build: unexpected internal error\n";
         return 1;
     }
 }

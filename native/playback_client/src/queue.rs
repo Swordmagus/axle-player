@@ -198,7 +198,8 @@ impl PlayQueue {
             *slot = if index < at { index } else { index + count };
         }
         let mut slots = remap.iter();
-        self.entries.retain(|_| slots.next().unwrap().is_some());
+        self.entries
+            .retain(|_| slots.next().is_some_and(Option::is_some));
         self.entries.splice(at..at, items);
         self.order.retain_mut(|slot| match remap[*slot] {
             Some(updated) => {

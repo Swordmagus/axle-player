@@ -1,7 +1,9 @@
 #pragma once
 #include "backend.h"
+#include "ffi_guard.h"
 #include "utf_conversion.h"
 #include "media_address.h"
+#include "win32_handle.h"
 #include "windows_file_path.h"
 #include <fstream>
 #include <charconv>
@@ -16,6 +18,8 @@
 #include <atomic>
 #include <cstring>
 #include <cstdint>
+#include <stdexcept>
+#include <vector>
 
 namespace media {
 inline std::wstring lower(std::wstring value) { for (auto& c : value) c = (wchar_t)towlower(c); return value; }
@@ -42,6 +46,170 @@ inline LibraryKind libraryKind(const std::filesystem::path& path) {
 }
 inline bool audioFile(const std::filesystem::path& p) { return libraryKind(p) == LibraryKind::audio; }
 inline bool mediaFile(const std::filesystem::path& p) { return libraryKind(p) != LibraryKind::other; }
+
+namespace detail {
+inline bool parseStampedTempPid(std::wstring_view filename,
+                                std::wstring_view prefix,
+                                DWORD& pidOut) noexcept {
+    if (!filename.starts_with(prefix) || !filename.ends_with(L".tmp")) return false;
+    auto rest = filename.substr(prefix.size());
+    rest.remove_suffix(4); // ".tmp"
+    const auto sep = rest.find_first_of(L".-");
+    if (sep == 0 || sep == rest.npos) return false;
+    const auto pidPart = rest.substr(0, sep);
+    if (pidPart.size() > 10) return false;
+    std::uint64_t parsed = 0;
+    for (wchar_t ch : pidPart) {
+        if (ch < L'0' || ch > L'9') return false;
+        parsed = parsed * 10 + static_cast<std::uint64_t>(ch - L'0');
+    }
+    if (!parsed || parsed > (std::numeric_limits<DWORD>::max)()) return false;
+    // Require a timestamp segment after the PID so arbitrary files are never matched.
+    const auto afterPid = rest.substr(sep + 1);
+    const auto sep2 = afterPid.find_first_of(L".-");
+    if (sep2 == 0 || sep2 == afterPid.npos) return false;
+    for (wchar_t ch : afterPid.substr(0, sep2)) {
+        if (ch < L'0' || ch > L'9') return false;
+    }
+    pidOut = static_cast<DWORD>(parsed);
+    return true;
+}
+
+inline bool isProcessConfirmedDead(DWORD pid) noexcept {
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    win32::UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    if (!proc) {
+        const DWORD err = GetLastError();
+        // ERROR_INVALID_PARAMETER indicates no process exists with this PID.
+        // ERROR_ACCESS_DENIED means a live process exists in another context.
+        return err == ERROR_INVALID_PARAMETER;
+    }
+    return WaitForSingleObject(proc.get(), 0) == WAIT_OBJECT_0;
+}
+
+inline std::uint64_t fnv1a64(std::wstring_view text) noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (wchar_t ch : text) {
+        hash ^= static_cast<std::uint16_t>(ch);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+} // namespace detail
+
+// Cleans orphaned PID+timestamp-stamped temp files (BUG-011 / P09) left behind
+// by hard-terminated writers. Never touches live-PID files, open handles, or
+// reparse points.
+inline std::uint64_t cleanupOrphanedTempFiles(const std::filesystem::path& directory,
+                                              std::wstring_view prefix = L"library.") noexcept {
+    std::uint64_t removed = 0;
+    ffi::guardVoid("library::cleanupOrphanedTempFiles", [&] {
+        std::wstring base = extendedFilePath(directory);
+        if (base.empty()) return;
+        if (base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+        std::wstring pattern = base;
+        pattern.append(prefix);
+        pattern.append(L"*.tmp");
+
+        WIN32_FIND_DATAW data{};
+        HANDLE raw = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (raw == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+            raw = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                   FindExSearchNameMatch, nullptr, 0);
+        }
+        win32::UniqueFindHandle find(raw);
+        if (!find) return;
+        do {
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            DWORD ownerPid = 0;
+            if (!detail::parseStampedTempPid(data.cFileName, prefix, ownerPid)) continue;
+            if (!detail::isProcessConfirmedDead(ownerPid)) continue;
+
+            // Open with shareMode = 0 so any concurrent writer/reader immediately
+            // prevents deletion, and delete strictly through the verified handle.
+            const std::wstring candidate = base + data.cFileName;
+            win32::UniqueHandle handle(CreateFileW(
+                candidate.c_str(), DELETE | FILE_READ_ATTRIBUTES, 0, nullptr,
+                OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!handle) continue;
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            if (!GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &tag, sizeof(tag))) continue;
+            if (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            FILE_DISPOSITION_INFO disp{TRUE};
+            if (SetFileInformationByHandle(handle.get(), FileDispositionInfo, &disp, sizeof(disp))) {
+                ++removed;
+            }
+        } while (FindNextFileW(find.get(), &data));
+    });
+    return removed;
+}
+
+// Event-backed cross-process profile write lease (BUG-018, BUG-011 / P09).
+// Replaces 200 ms synchronous Sleep(2) spin-waiting with WaitForSingleObject
+// on an Owner-SID-protected auto-reset event + bounded exponential backoff.
+class ProfileLease {
+    win32::UniqueHandle file_;
+    win32::UniqueHandle releaseEvent_;
+
+    static std::wstring eventNameFor(const std::wstring& canonicalDir) {
+        const auto folded = lower(canonicalDir);
+        wchar_t buf[80]{};
+        std::swprintf(buf, std::size(buf), L"Local\\AxlePlayer.ProfileLease.v1.%016llx",
+                      static_cast<unsigned long long>(detail::fnv1a64(folded)));
+        return buf;
+    }
+
+public:
+    explicit ProfileLease(const std::filesystem::path& root,
+                          bool writing = true,
+                          std::uint32_t timeoutMs = 200) {
+        if (!writing) return;
+        namespace fs = std::filesystem;
+        const auto normalized = fs::absolute(root / L"userdata").lexically_normal();
+        const auto directory = extendedFilePath(normalized);
+        fs::create_directories(directory);
+
+        if (auto ownerAcl = win32::OwnerSidSecurityAttributes::forKernelObject(false)) {
+            releaseEvent_.reset(CreateEventW(ownerAcl->get(), FALSE, FALSE, eventNameFor(normalized.wstring()).c_str()));
+        }
+
+        const auto lockPath = fs::path(directory) / L".library.lock";
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (unsigned attempt = 0;; ++attempt) {
+            file_.reset(CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                    OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (file_) {
+                (void)cleanupOrphanedTempFiles(normalized, L"library.");
+                return;
+            }
+            if (GetLastError() != ERROR_SHARING_VIOLATION) break;
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            const std::uint32_t remaining = static_cast<std::uint32_t>(deadline - now);
+            const std::uint32_t slice = std::min(remaining, win32::exponentialBackoffMs(attempt, 1, 32));
+            if (releaseEvent_) {
+                (void)WaitForSingleObject(releaseEvent_.get(), slice);
+            } else {
+                win32::waitBackoff(attempt, 1, std::min<std::uint32_t>(32, remaining));
+            }
+        }
+        throw std::runtime_error("Profile is busy or read-only");
+    }
+
+    ProfileLease(const ProfileLease&) = delete;
+    ProfileLease& operator=(const ProfileLease&) = delete;
+
+    ~ProfileLease() noexcept {
+        file_.reset();
+        if (releaseEvent_) {
+            SetEvent(releaseEvent_.get());
+        }
+    }
+
+    bool active() const noexcept { return static_cast<bool>(file_); }
+};
+
 struct ScanLimits {
     size_t maxFiles = 5000, maxVisited = 50000, maxFolders = 256;
 };
@@ -83,42 +251,43 @@ struct Store {
         return !value.empty() && value.size() <= 32767 &&
                value.find_first_of(L"\r\n\0", 0, 3) == std::wstring::npos;
     }
+    static std::uint64_t cleanupOrphanedTemps(const std::filesystem::path& profileRoot) noexcept {
+        return cleanupOrphanedTempFiles(profileRoot / L"userdata", L"library.");
+    }
 private:
     Load readSnapshot() {
         const auto path = extendedFilePath(root / L"userdata" / L"library.txt");
         // Share deletion so publishing a new snapshot cannot disrupt this reader.
-        struct Reader {
-            HANDLE h;
-            ~Reader() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
-        } reader{INVALID_HANDLE_VALUE};
+        win32::UniqueHandle reader;
         // There can be a short interval between an atomic rename and closing
-        // the writer handle. Retry only that sharing conflict. Never permit
-        // an in-place writer while reading a snapshot.
-        for (int attempt=0; ; ++attempt) {
-            reader.h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (reader.h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION || attempt == 5) break;
-            Sleep(1);
+        // the writer handle. Retry only that sharing conflict with bounded
+        // exponential backoff (BUG-022). Never permit an in-place writer while
+        // reading a snapshot.
+        for (unsigned attempt=0; ; ++attempt) {
+            reader.reset(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (reader || GetLastError() != ERROR_SHARING_VIOLATION || attempt == 5) break;
+            win32::waitBackoff(attempt, 1, 16);
         }
-        if (reader.h == INVALID_HANDLE_VALUE) {
+        if (!reader) {
             const auto error = GetLastError();
             return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
                 ? Load::Missing : Load::Unavailable;
         }
         BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(reader.h, &info) ||
+        if (!GetFileInformationByHandle(reader.get(), &info) ||
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return Load::Unavailable;
         if (info.nFileSizeHigh || info.nFileSizeLow > maxProfileBytes) return Load::TooLarge;
         std::string bytes(info.nFileSizeLow, '\0');
         for (DWORD offset = 0; offset < bytes.size();) {
             DWORD count{};
-            if (!ReadFile(reader.h, bytes.data()+offset, info.nFileSizeLow-offset, &count, nullptr) || !count)
+            if (!ReadFile(reader.get(), bytes.data()+offset, info.nFileSizeLow-offset, &count, nullptr) || !count)
                 return Load::Unavailable;
             offset += count;
         }
         char tail{};
         DWORD extra{};
-        if (!ReadFile(reader.h, &tail, 1, &extra, nullptr) || extra) return Load::Unavailable;
+        if (!ReadFile(reader.get(), &tail, 1, &extra, nullptr) || extra) return Load::Unavailable;
         if (bytes.empty() || bytes.back() != '\n') return Load::Invalid;
         bool historySet=false, volumeSet=false, backendSet=false;
         size_t records=0;
@@ -165,9 +334,11 @@ public:
         std::error_code ec;
         const auto absolute=std::filesystem::absolute(root/L"userdata",ec);
         if(ec) return false;
-        const std::filesystem::path dir=extendedFilePath(absolute.lexically_normal());
+        const auto normalizedDir = absolute.lexically_normal();
+        const std::filesystem::path dir=extendedFilePath(normalizedDir);
         std::filesystem::create_directories(dir,ec);
         if(ec) return false;
+        (void)cleanupOrphanedTempFiles(normalizedDir, L"library.");
         std::ostringstream f;
         f << "B\t" << utf8(backend) << "\nV\t" << volume << '\n';
         size_t records=3;
@@ -199,43 +370,41 @@ public:
         // CREATE_NEW isolates concurrent saves, including writers in the same
         // process. Publish or discard through that same retained handle.
         struct PendingFile {
-            HANDLE handle{INVALID_HANDLE_VALUE};
+            win32::UniqueHandle handle;
             bool published{};
             bool discardOnClose{};
-            bool setDiscardOnClose(bool discard) {
+            bool setDiscardOnClose(bool discard) noexcept {
                 FILE_DISPOSITION_INFO info{};
                 info.DeleteFile=discard;
-                if(!SetFileInformationByHandle(handle,FileDispositionInfo,&info,sizeof(info))) return false;
+                if(!SetFileInformationByHandle(handle.get(),FileDispositionInfo,&info,sizeof(info))) return false;
                 discardOnClose=discard;
                 return true;
             }
-            ~PendingFile(){
-                if(handle==INVALID_HANDLE_VALUE) return;
+            ~PendingFile() noexcept {
+                if(!handle) return;
                 if(!published && !discardOnClose) setDiscardOnClose(true);
-                CloseHandle(handle);
             }
         } file;
         static std::atomic<std::uint64_t> serial{};
         for (unsigned attempt=0;attempt<32;++attempt) {
             auto name=L"library."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64())+
                 L"."+std::to_wstring(serial.fetch_add(1,std::memory_order_relaxed))+L".tmp";
-            file.handle=CreateFileW((dir/name).c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
-                CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-            if(file.handle!=INVALID_HANDLE_VALUE) break;
+            file.handle.reset(CreateFileW((dir/name).c_str(),GENERIC_WRITE|DELETE,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
+                CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if(file.handle) break;
             if(GetLastError()!=ERROR_FILE_EXISTS) return false;
         }
         // A killed writer never runs the destructor. Arm kernel cleanup on
-        // this exact CREATE_NEW file before writing any private data. Never
-        // sweep other writers' files based on a name, PID or age.
-        if(file.handle==INVALID_HANDLE_VALUE || !file.setDiscardOnClose(true)) return false;
+        // this exact CREATE_NEW file before writing any private data.
+        if(!file.handle || !file.setDiscardOnClose(true)) return false;
         size_t offset=0;
         while(offset<bytes.size()) {
             const auto count=static_cast<DWORD>(std::min<size_t>(bytes.size()-offset,1u<<20));
             DWORD wrote{};
-            if(!WriteFile(file.handle,bytes.data()+offset,count,&wrote,nullptr) || !wrote) return false;
+            if(!WriteFile(file.handle.get(),bytes.data()+offset,count,&wrote,nullptr) || !wrote) return false;
             offset+=wrote;
         }
-        if(!FlushFileBuffers(file.handle)) return false;
+        if(!FlushFileBuffers(file.handle.get())) return false;
         // A concurrent save may still hold its just-published file open for
         // delete sharing. POSIX replacement permits the second publication.
         constexpr auto renameInfoEx=static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
@@ -244,14 +413,14 @@ public:
         // Keep cancellation immediately adjacent to publication. A normal
         // rename failure re-arms cleanup in the destructor.
         if(!file.setDiscardOnClose(false)) return false;
-        file.published=SetFileInformationByHandle(file.handle,renameInfoEx,rename,static_cast<DWORD>(length))!=FALSE;
+        file.published=SetFileInformationByHandle(file.handle.get(),renameInfoEx,rename,static_cast<DWORD>(length))!=FALSE;
         if(!file.published){
             const DWORD error=GetLastError();
             if(error==ERROR_INVALID_FUNCTION || error==ERROR_NOT_SUPPORTED || error==ERROR_INVALID_PARAMETER ||
                error==ERROR_CALL_NOT_IMPLEMENTED){
                 rename->Flags=0;
                 rename->ReplaceIfExists=TRUE;
-                file.published=SetFileInformationByHandle(file.handle,FileRenameInfo,rename,static_cast<DWORD>(length))!=FALSE;
+                file.published=SetFileInformationByHandle(file.handle.get(),FileRenameInfo,rename,static_cast<DWORD>(length))!=FALSE;
             }
         }
         return file.published;
@@ -312,7 +481,11 @@ public:
         auto cancelled = [&] {
             if (!cancel) return false;
             try { result.cancelled = cancel(); }
-            catch (...) { ++result.errorCount; result.cancelled = true; }
+            catch (...) {
+                ffi::classifyCurrentException("library::Store::scanDetailed::cancel");
+                ++result.errorCount;
+                result.cancelled = true;
+            }
             return result.cancelled;
         };
         if (cancelled()) return result;
@@ -321,15 +494,17 @@ public:
             result.truncated = !folders.empty() || !typed.empty();
             return result;
         }
-        // Iterate the stored records lazily. Building foldersFor() first would
-        // do unbounded work on an oversized profile before applying the limit.
-        // The folder bound counts records considered, including duplicates and
-        // invalid paths, so repeated aliases cannot bypass the work bound.
+        // Iterate the stored records lazily using FindFirstFileExW with
+        // FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH, reusing WIN32_FIND_DATAW
+        // attributes and timestamps without per-file GetFileAttributesExW stat
+        // calls (BUG-048 / R11).
         size_t folderRecords = 0;
         bool stop = false;
         std::set<std::wstring> seenFolders, seenFiles, coveredRoots;
         using Entry = std::tuple<std::wstring, std::wstring, std::wstring, std::uint64_t>;
         std::vector<Entry> selected; // cached name/key/path; no lowercase work in sort
+        const LibraryKind wantedKind = audio ? LibraryKind::audio : LibraryKind::video;
+
         for (const auto* paths : {&folders, &typed}) {
             for (const auto& dir : *paths) {
                 if (cancelled()) { stop = true; break; }
@@ -355,48 +530,106 @@ public:
                         }
                     }
                     if (covered) {
-                        if (!std::filesystem::is_directory(directory, pathError)) ++result.errorCount;
+                        const DWORD attrs = GetFileAttributesW(extendedFilePath(directory).c_str());
+                        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                            ++result.errorCount;
+                        }
                         continue;
                     }
                 }
-                std::error_code openError;
-                auto it = std::filesystem::recursive_directory_iterator(directory, openError);
-                if (openError) { ++result.errorCount; continue; }
+                const DWORD rootAttrs = GetFileAttributesW(extendedFilePath(directory).c_str());
+                if (rootAttrs == INVALID_FILE_ATTRIBUTES || !(rootAttrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    ++result.errorCount;
+                    continue;
+                }
                 const auto priorErrors = result.errorCount;
                 bool recursive = !audio;
-                while (it != std::filesystem::recursive_directory_iterator()) {
-                    if (cancelled()) { stop = true; break; }
-                    if (result.visited >= limits.maxVisited) { result.truncated = true; stop = true; break; }
-                    ++result.visited;
-                    // Existing music roots represent albums. Video roots include
-                    // nested folders. Both obey identical quotas and skip junctions.
-                    WIN32_FILE_ATTRIBUTE_DATA info{};
-                    const auto attr = GetFileAttributesExW(extendedFilePath(it->path()).c_str(),
-                        GetFileExInfoStandard, &info) ? info.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
-                    if (audio || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                        it.disable_recursion_pending();
-                        recursive = false;
-                    } else if ((attr & FILE_ATTRIBUTE_DIRECTORY) && !coveredRoots.empty() &&
-                               coveredRoots.contains(lower(it->path().wstring()))) {
-                        it.disable_recursion_pending();
+                std::vector<std::filesystem::path> pendingDirs;
+                pendingDirs.push_back(directory);
+
+                while (!pendingDirs.empty() && !stop) {
+                    auto current = std::move(pendingDirs.back());
+                    pendingDirs.pop_back();
+
+                    std::wstring pattern = extendedFilePath(current);
+                    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') {
+                        pattern.push_back(L'\\');
                     }
-                    if (attr == INVALID_FILE_ATTRIBUTES) ++result.errorCount;
-                    else if (!(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) &&
-                             libraryKind(it->path()) == (audio ? LibraryKind::audio : LibraryKind::video)) {
-                        const auto& path = it->path(); // the root was already normalized
-                        auto key = lower(path.wstring());
-                        if (seenFiles.insert(key).second) {
-                            const auto& time = info.ftLastWriteTime;
-                            const auto modified = (std::uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
-                            selected.emplace_back(lower(path.filename().wstring()), std::move(key), path.wstring(), modified);
-                            if (selected.size() >= limits.maxFiles) { result.truncated = true; stop = true; break; }
+                    pattern.push_back(L'*');
+
+                    WIN32_FIND_DATAW findData{};
+                    HANDLE rawFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                    if (rawFind == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+                        rawFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                                   FindExSearchNameMatch, nullptr, 0);
+                    }
+                    win32::UniqueFindHandle findHandle(rawFind);
+                    if (!findHandle) {
+                        const DWORD err = GetLastError();
+                        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
+                            ++result.errorCount;
+                        }
+                        continue;
+                    }
+
+                    std::vector<std::filesystem::path> childDirs;
+                    bool loopStopped = false;
+                    for (;;) {
+                        const wchar_t* name = findData.cFileName;
+                        const bool isDot = name[0] == L'.' &&
+                            (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'));
+                        if (!isDot) {
+                            if (cancelled()) { stop = true; loopStopped = true; break; }
+                            if (result.visited >= limits.maxVisited) {
+                                result.truncated = true;
+                                stop = true;
+                                loopStopped = true;
+                                break;
+                            }
+                            ++result.visited;
+
+                            const DWORD attr = findData.dwFileAttributes;
+                            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+                                recursive = false;
+                            } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+                                if (audio) {
+                                    recursive = false;
+                                } else {
+                                    auto childPath = current / name;
+                                    if (coveredRoots.empty() || !coveredRoots.contains(lower(childPath.wstring()))) {
+                                        childDirs.push_back(std::move(childPath));
+                                    }
+                                }
+                            } else if (!(attr & FILE_ATTRIBUTE_DEVICE) &&
+                                       libraryKind(std::filesystem::path(name)) == wantedKind) {
+                                const auto entryPath = current / name;
+                                auto key = lower(entryPath.wstring());
+                                if (seenFiles.insert(key).second) {
+                                    const auto& time = findData.ftLastWriteTime;
+                                    const auto modified = (std::uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+                                    selected.emplace_back(lower(std::wstring(name)), std::move(key),
+                                                          entryPath.wstring(), modified);
+                                    if (selected.size() >= limits.maxFiles) {
+                                        result.truncated = true;
+                                        stop = true;
+                                        loopStopped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!FindNextFileW(findHandle.get(), &findData)) {
+                            const DWORD err = GetLastError();
+                            if (err != ERROR_NO_MORE_FILES) ++result.errorCount;
+                            break;
                         }
                     }
-                    // An entry's metadata error must not poison iteration of
-                    // the remaining directory. An actual increment failure can.
-                    std::error_code iterationError;
-                    it.increment(iterationError);
-                    if (iterationError) { ++result.errorCount; break; }
+                    if (!loopStopped && !childDirs.empty()) {
+                        for (auto it = childDirs.rbegin(); it != childDirs.rend(); ++it) {
+                            pendingDirs.push_back(std::move(*it));
+                        }
+                    }
                 }
                 if (stop) break;
                 if (recursive && result.errorCount == priorErrors) coveredRoots.insert(rootKey);
@@ -451,9 +684,9 @@ inline bool readPlaylist(const std::filesystem::path& original,std::vector<std::
             firstLine=false;
             if(line.empty()||line[0]=='#')continue;
             auto v=utf16(line);if(v.empty()){error=L"A playlist entry is not valid UTF-8.";return false;}
-            if(isNetworkOrDevicePath(v)){error=L"Open network-share paths directly instead of through a playlist.";return false;}
+            if(isRemoteUncOrNtlmLeakPath(v)){error=L"Open network-share paths directly instead of through a playlist.";return false;}
             if(v.find(L"://")!=std::wstring::npos){
-                if(!isNetworkMediaUrl(v)){error=L"This playlist contains an unsupported media address.";return false;}
+                if(!isPlaylistNetworkUrl(v)){error=L"This playlist contains an unsupported media address.";return false;}
             } else {
                 auto entry=std::filesystem::path(v);
                 const bool relative=entry.is_relative();

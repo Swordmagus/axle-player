@@ -1,4 +1,5 @@
 use crate::Engine;
+use std::mem::{align_of, offset_of, size_of};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeDiagnostic {
@@ -32,7 +33,14 @@ pub(crate) struct Raw {
     code: u32,
     function: [u8; 64],
 }
-const _: () = assert!(std::mem::size_of::<Raw>() == 128);
+
+// Compile-time ABI checks matching `NativeDiagnosticRecord` in `ui_gpui/bridge.h` (`BUG-005`).
+const _: () = {
+    assert!(size_of::<Raw>() == 128);
+    assert!(align_of::<Raw>() == 8);
+    assert!(offset_of!(Raw, engine) == 32);
+    assert!(offset_of!(Raw, function) == 60);
+};
 
 impl Raw {
     pub(crate) fn decode(self) -> Option<NativeDiagnostic> {
@@ -44,6 +52,7 @@ impl Raw {
             "native/src/vlc_backend.cpp",
             "native/src/mpc_backend.cpp",
             "native/ui_gpui/bridge.cpp",
+            "native/src/mpv_backend.cpp",
         ];
         const CAUSES: &[&str] = &[
             "",
@@ -92,6 +101,7 @@ impl Raw {
                 1 => Engine::Vlc,
                 2 => Engine::MpcNative,
                 3 => Engine::Mpc,
+                4 => Engine::Mpv,
                 _ => return None,
             },
             severity: match self.severity {

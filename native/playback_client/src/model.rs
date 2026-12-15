@@ -1,23 +1,93 @@
-use crate::ffi::{mp_layout, mp_ring_palette};
-use std::path::Path;
+use crate::ffi::{mp_compiled_adapters, mp_layout, mp_ring_palette};
+use axle_core::{EngineKind, RtxPolicy, RtxStatusFlags, RtxToggleState};
+use std::{
+    mem::{align_of, offset_of, size_of},
+    path::Path,
+};
 
 #[cfg(test)]
 #[path = "contract_tests.rs"]
 mod contract_tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Bitmask of backend adapters compiled into `MediaPlayer.PlaybackBridge.dll` (`BUG-039 / A11`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompiledAdapters(pub u32);
+
+impl CompiledAdapters {
+    pub const DIRECTSHOW: u32 = 1 << 0;
+    pub const VLC: u32 = 1 << 1;
+    pub const MPV: u32 = 1 << 2;
+    pub const MPC_COMPAT: u32 = 1 << 3;
+
+    pub const fn directshow(self) -> bool {
+        (self.0 & Self::DIRECTSHOW) != 0
+    }
+
+    pub const fn vlc(self) -> bool {
+        (self.0 & Self::VLC) != 0
+    }
+
+    pub const fn mpv(self) -> bool {
+        (self.0 & Self::MPV) != 0
+    }
+
+    pub const fn mpc_compat(self) -> bool {
+        (self.0 & Self::MPC_COMPAT) != 0
+    }
+
+    pub const fn contains(self, engine: Engine) -> bool {
+        match engine {
+            Engine::MpcNative => self.directshow(),
+            Engine::Vlc => self.vlc(),
+            Engine::Mpv => self.mpv(),
+            Engine::Mpc => self.mpc_compat(),
+        }
+    }
+}
+
+/// Query which backend adapters were compiled into the linked bridge DLL.
+pub fn compiled_adapters() -> CompiledAdapters {
+    // SAFETY: mp_compiled_adapters reads only compile-time constants and takes no pointers.
+    CompiledAdapters(unsafe { mp_compiled_adapters() })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Engine {
+    Mpv,
     Vlc,
     Mpc,
     MpcNative,
 }
 
+impl From<Engine> for EngineKind {
+    fn from(value: Engine) -> Self {
+        match value {
+            Engine::Mpv => Self::Mpv,
+            Engine::Vlc => Self::Vlc,
+            Engine::Mpc => Self::MpcCompat,
+            Engine::MpcNative => Self::MpcNative,
+        }
+    }
+}
+
+impl From<EngineKind> for Engine {
+    fn from(value: EngineKind) -> Self {
+        match value {
+            EngineKind::Mpv => Self::Mpv,
+            EngineKind::Vlc => Self::Vlc,
+            EngineKind::MpcCompat => Self::Mpc,
+            EngineKind::MpcNative => Self::MpcNative,
+        }
+    }
+}
+
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::Vlc, Self::MpcNative, Self::Mpc];
+    pub const ALL: [Self; 4] = [Self::Mpv, Self::Vlc, Self::MpcNative, Self::Mpc];
 
     /// The command-line spelling for the in-process graph differs from the controller id.
     pub fn from_cli(id: &str) -> Option<Self> {
         match id {
+            "mpv" => Some(Self::Mpv),
             "vlc" => Some(Self::Vlc),
             "mpc-native" => Some(Self::MpcNative),
             "mpc" => Some(Self::Mpc),
@@ -29,6 +99,7 @@ impl Engine {
         let runtimes = runtime.join("runtimes");
         let mpc = runtimes.join("mpc-hc-x64");
         match self {
+            Self::Mpv => runtimes.join("mpv-x64/libmpv-2.dll").is_file(),
             Self::Vlc => worker.is_file() && runtimes.join("vlc-x64/libvlc.dll").is_file(),
             Self::Mpc => mpc.join("mpc-hc64.exe").is_file(),
             Self::MpcNative => [
@@ -44,6 +115,7 @@ impl Engine {
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Mpv => "mpv",
             Self::Vlc => "vlc",
             Self::Mpc => "mpc",
             Self::MpcNative => "directshow",
@@ -52,10 +124,15 @@ impl Engine {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Mpv => "libmpv (gpu-next)",
             Self::Vlc => "VLC",
             Self::Mpc => "MPC-HC",
             Self::MpcNative => "MPC (LAV + MPC Video Renderer)",
         }
+    }
+
+    pub fn supports_rtx_vsr(self) -> bool {
+        RtxPolicy::engine_supported(self.into())
     }
 }
 
@@ -84,6 +161,8 @@ pub enum Action {
     RtxSuperResolution = 19,
 }
 
+const _: () = assert!(size_of::<Action>() == 4);
+
 #[derive(Clone, Debug, PartialEq)]
 #[repr(C)]
 pub struct PlaybackState {
@@ -101,6 +180,16 @@ pub struct PlaybackState {
     retired: i32,
     error: [u16; 512],
 }
+
+// Compile-time ABI layout checks matching `ui_gpui/bridge.h` (`BUG-005`).
+const _: () = {
+    assert!(size_of::<PlaybackState>() == 1096);
+    assert!(align_of::<PlaybackState>() == 8);
+    assert!(offset_of!(PlaybackState, position) == 24);
+    assert!(offset_of!(PlaybackState, extent) == 48);
+    assert!(offset_of!(PlaybackState, volume) == 60);
+    assert!(offset_of!(PlaybackState, error) == 72);
+};
 
 impl Default for PlaybackState {
     fn default() -> Self {
@@ -180,10 +269,24 @@ impl PlaybackState {
         self.capabilities & feature as u32 != 0
     }
 
+    /// Unified toggle-only RTX VSR state shared by `Mpv`, `MpcNative`, and `Vlc`.
+    /// Returns `RtxToggleState::Hidden` whenever unsupported or driver VSR is disabled.
+    pub fn rtx_toggle_state(&self, engine: Engine) -> RtxToggleState {
+        let flags = RtxStatusFlags((self.capabilities >> 7) & 7);
+        let active_video = self.ready()
+            && !self.retired()
+            && (self.video_source().is_some() || engine == Engine::Mpv);
+        RtxPolicy::evaluate(engine.into(), flags, active_video)
+    }
+
     pub fn video_source(&self) -> Option<Surface> {
         let width = self.extent >> 16;
         let height = self.extent & 0xffff;
-        ((self.ready() || self.opening()) && !self.retired() && self.surface != 0 && width != 0 && height != 0)
+        ((self.ready() || self.opening())
+            && !self.retired()
+            && self.surface != 0
+            && width != 0
+            && height != 0)
             .then_some(Surface {
                 handle: self.surface,
                 generation: self.surface_generation,
@@ -271,6 +374,12 @@ pub(crate) struct NavigationState {
     interactive: i32,
 }
 
+const _: () = {
+    assert!(size_of::<NavigationState>() == 16);
+    assert!(align_of::<NavigationState>() == 8);
+    assert!(offset_of!(NavigationState, title) == 8);
+};
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Navigation {
     pub(crate) state: NavigationState,
@@ -284,6 +393,12 @@ pub struct ChromeFrame {
     interactive: u32,
     animating: u32,
 }
+
+const _: () = {
+    assert!(size_of::<ChromeFrame>() == 12);
+    assert!(align_of::<ChromeFrame>() == 4);
+    assert!(offset_of!(ChromeFrame, interactive) == 4);
+};
 
 impl Default for ChromeFrame {
     fn default() -> Self {
@@ -313,6 +428,12 @@ pub struct LoopMarkers {
     active: u32,
 }
 
+const _: () = {
+    assert!(size_of::<LoopMarkers>() == 24);
+    assert!(align_of::<LoopMarkers>() == 8);
+    assert!(offset_of!(LoopMarkers, has_start) == 16);
+};
+
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct SubtitlePicture {
@@ -320,6 +441,12 @@ pub(crate) struct SubtitlePicture {
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
+
+const _: () = {
+    assert!(size_of::<SubtitlePicture>() == 16);
+    assert!(align_of::<SubtitlePicture>() == 8);
+    assert!(offset_of!(SubtitlePicture, width) == 8);
+};
 
 /// Native subtitle and thumbnail pixels are tightly packed BGRA.
 pub struct BitmapRegion {
@@ -373,6 +500,12 @@ pub struct EqualizerConfig {
     pub bands: [i32; 10],
 }
 
+const _: () = {
+    assert!(size_of::<EqualizerConfig>() == 48);
+    assert!(align_of::<EqualizerConfig>() == 4);
+    assert!(offset_of!(EqualizerConfig, bands) == 8);
+};
+
 impl Navigation {
     pub fn tracks(&self, kind: NavigationKind) -> &[Track] {
         self.tracks.get(kind as usize).map_or(&[], Vec::as_slice)
@@ -402,6 +535,12 @@ pub struct TransportLayout {
     pub center_width: f64,
     visible: u32,
 }
+
+const _: () = {
+    assert!(size_of::<TransportLayout>() == 88);
+    assert!(align_of::<TransportLayout>() == 8);
+    assert!(offset_of!(TransportLayout, visible) == 80);
+};
 
 impl TransportLayout {
     pub const TITLE: u32 = 1;
@@ -457,6 +596,13 @@ pub struct RingPalette {
     pub count: u32,
     pub background: u32,
 }
+
+const _: () = {
+    assert!(size_of::<RingPalette>() == 72);
+    assert!(align_of::<RingPalette>() == 4);
+    assert!(offset_of!(RingPalette, offsets) == 28);
+    assert!(offset_of!(RingPalette, count) == 64);
+};
 
 impl RingPalette {
     pub fn reference(state: usize) -> Self {

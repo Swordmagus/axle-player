@@ -1,9 +1,18 @@
 //! File picker, direct files and drop share one ordered, bounded expansion.
 //! Library and playlist selection still own their original playback slots.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use gpui::Context;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const MAX_FILES: usize = 10_000;
 const MAX_VISITED: usize = 50_000;

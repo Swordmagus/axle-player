@@ -1,4 +1,5 @@
 #pragma once
+#include "win32_handle.h"
 #include <windows.h>
 #include <cwchar>
 #include <cmath>
@@ -44,21 +45,20 @@ static_assert(sizeof(Clock)==48);
 constexpr LONG abi=3;
 constexpr LONG64 unknown=-1;
 class Mapping {
-    HANDLE handle_{}, wake_{};
-    Clock* clock_{};
+    win32::UniqueHandle handle_, wake_;
+    win32::UniqueMappedView<Clock> clock_;
 public:
     Mapping()=default;
     Mapping(Mapping const&)=delete;
     Mapping& operator=(Mapping const&)=delete;
-    ~Mapping() { reset(); }
+    ~Mapping() = default;
     void reset() {
-        if (clock_) UnmapViewOfFile(clock_);
-        if (handle_) CloseHandle(handle_);
-        if (wake_) CloseHandle(wake_);
-        clock_=nullptr; handle_=nullptr; wake_=nullptr;
+        clock_.reset();
+        handle_.reset();
+        wake_.reset();
     }
-    HANDLE wake() const { return wake_; }
-    Clock* get() const { return clock_; }
+    HANDLE wake() const { return wake_.get(); }
+    Clock* get() const { return clock_.get(); }
     void attach(DWORD child,bool create,const wchar_t* session=nullptr) {
         reset();
         wchar_t inherited[39]{};
@@ -70,17 +70,23 @@ public:
             std::wcsspn(session+1,L"0123456789abcdefABCDEF-")!=36) return;
         wchar_t name[100]{};
         std::swprintf(name,100,L"Local\\MediaPlayer.MpcPicture.v4.%lu.%ls",static_cast<unsigned long>(child),session);
+        std::optional<win32::OwnerSidSecurityAttributes> ownerAcl;
         if (create) {
-            handle_=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Clock),name);
+            // Explicit User-SID SDDL DACL prevents same-session tampering (BUG-009).
+            ownerAcl = win32::OwnerSidSecurityAttributes::forKernelObject(false);
+            if (!ownerAcl) return;
+            handle_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE,ownerAcl->get(),PAGE_READWRITE,0,sizeof(Clock),name));
             if (!handle_ || GetLastError()==ERROR_ALREADY_EXISTS) {reset();return;}
-        } else handle_=OpenFileMappingW(FILE_MAP_WRITE|FILE_MAP_READ,FALSE,name);
+        } else {
+            handle_.reset(OpenFileMappingW(FILE_MAP_WRITE|FILE_MAP_READ,FALSE,name));
+        }
         if (!handle_) return;
         wchar_t eventName[112]{};
         std::swprintf(eventName,112,L"%ls.Advance",name);
-        wake_=create ? CreateEventW(nullptr,FALSE,FALSE,eventName)
-                     : OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE,FALSE,eventName);
+        wake_.reset(create ? CreateEventW(ownerAcl->get(),FALSE,FALSE,eventName)
+                           : OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE,FALSE,eventName));
         if (!wake_ || (create && GetLastError()==ERROR_ALREADY_EXISTS)) {reset();return;}
-        clock_=static_cast<Clock*>(MapViewOfFile(handle_,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Clock)));
+        clock_.reset(static_cast<Clock*>(MapViewOfFile(handle_.get(),FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(Clock))));
         if (!clock_) {reset();return;}
         if (create) {
             clock_->child=child;

@@ -14,6 +14,7 @@ use gpui::{Context, SharedString, Window, prelude::*};
 
 use crate::{Action, Capability, Command, MediaApp, Menu, Options};
 
+use crate::commands::{CommandContext, CommandRegistry};
 use crate::controls::MenuEntry;
 
 #[derive(Clone, Copy, Debug)]
@@ -51,10 +52,13 @@ impl Tool {
         let local = settings.join("local");
         fs::create_dir_all(&roaming)?;
         fs::create_dir_all(&local)?;
+        let source_dir = source
+            .parent()
+            .ok_or_else(|| io::Error::other("Tool executable has no parent directory"))?;
         let mut program = match self {
             Self::Vlc => {
                 let mut p = Process::new(&source);
-                p.current_dir(source.parent().unwrap())
+                p.current_dir(source_dir)
                     .args([
                         "--no-one-instance",
                         "--no-qt-privacy-ask",
@@ -68,7 +72,7 @@ impl Tool {
                 // MPC uses an INI beside its executable. Its private portable tree
                 // keeps original-tool changes separate from the active player runtime.
                 let portable = settings.join("portable");
-                private_runtime(source.parent().unwrap(), &portable)?;
+                private_runtime(source_dir, &portable)?;
                 let ini = portable.join("mpc-hc64.ini");
                 match fs::OpenOptions::new()
                     .write(true)
@@ -194,18 +198,14 @@ fn private_runtime(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
+pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool, ctx: &CommandContext) -> Vec<MenuEntry> {
     let row = |label: &'static str, key, command, enabled| MenuEntry::new(menu, label, key, command, enabled);
+    let reg = |command: Command, enabled: bool| MenuEntry::from_registry(menu, command, ctx, enabled);
     match menu {
         Menu::Languages => {
             let has = |audio| view.menu_tracks.iter().any(|(kind, _)| *kind == audio);
             let mut rows = vec![
-                row(
-                    "Audio track",
-                    "",
-                    Command::Submenu(Menu::AudioTracks),
-                    has(true),
-                ),
+                reg(Command::Submenu(Menu::AudioTracks), has(true)),
                 row(
                     "Subtitles",
                     "",
@@ -213,7 +213,7 @@ pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
                     has(false),
                 ),
             ];
-            if view.state.supports(Capability::ExternalSubtitles) {
+            if ctx.supports(Capability::ExternalSubtitles) {
                 rows.push(row("Open subtitle file…", "", Command::SubtitleFile, true));
             }
             rows
@@ -241,20 +241,17 @@ pub(super) fn rows(view: &MediaApp, menu: Menu, full: bool) -> Vec<MenuEntry> {
                 .collect()
         }
         Menu::Overflow => {
-            let mut rows = vec![
-                row("Properties", "", Command::Properties, true),
-                row("Equalizer", "", Command::Equalizer, true),
-                row("Speed", "", Command::Submenu(Menu::Speed), true),
-                row("Cast to device", "", Command::CastUnavailable, false),
-                row("Video settings", "", Command::Native(Action::RendererSettings, 0.0), true),
-                row("Advanced controls", "", Command::Submenu(Menu::TransportAdvanced), true),
-            ];
-            if full && view.now_playing {
+            let mut rows: Vec<MenuEntry> = CommandRegistry::OVERFLOW_SLOTS
+                .iter()
+                .copied()
+                .map(|slot| MenuEntry::from_slot(menu, slot, ctx, true))
+                .collect();
+            if full && ctx.now_playing {
                 rows.push(row("Menus", "", Command::Submenu(Menu::TitleOverflow), true));
             }
             rows
         }
-        Menu::TransportAdvanced => vec![row("Original player tools (separate window)", "", Command::Submenu(Menu::OriginalTools), true)],
+        Menu::TransportAdvanced => vec![reg(Command::Submenu(Menu::OriginalTools), true)],
         Menu::OriginalTools => vec![
             row(
                 "VLC tools",
@@ -423,11 +420,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Panel {
+pub(crate) struct Panel {
     pub group: Menu,
     pub depth: usize,
     pub selected: Option<usize>,
     pub generation: u64,
+    pub media_generation: u64,
     pub opened_at: Instant,
     pub below: bool,
     pub back: bool,
@@ -656,10 +654,10 @@ impl Windows {
         // An in-client fallback still belongs to this activation session.
         self.panes.is_empty() && self.failed.is_none()
     }
-    pub(super) fn command_source(&self, window: &Window) -> Option<(WindowHandle<MediaApp>, Menu, u64)> {
+    pub(super) fn command_source(&self, window: &Window) -> Option<(WindowHandle<MediaApp>, Menu, u64, u64)> {
         let handle = window.window_handle().downcast::<Pane>()?;
         let pane = self.panes.iter().find(|pane| pane.handle == handle)?;
-        Some((self.owner?, pane.spec.group, pane.spec.generation))
+        Some((self.owner?, pane.spec.group, pane.spec.generation, pane.spec.media_generation))
     }
     pub(super) fn owner_for(&self, window: &Window) -> Option<WindowHandle<MediaApp>> {
         (window.window_handle().downcast::<Pane>().is_some())
@@ -713,6 +711,270 @@ impl MediaApp {
         cx.notify();
     }
 
+    fn compute_popup_work_area(
+        &self,
+        root: Menu,
+        window: &Window,
+    ) -> Option<(Rect, Rect, i32)> {
+        let trigger = crate::controls::menu_anchor_bounds(self, root, window)?;
+        let scale = window.scale_factor();
+        let dp = |dip: f32| (dip * scale).round() as i32;
+        let (_, anchor) = client_to_monitor(self.hwnd, trigger, scale)?;
+        let mut work = anchor.work_for()?;
+        let gap = dp(4.0).max(1);
+        work.left += gap;
+        work.right -= gap;
+        work.top += gap;
+        work.bottom -= gap;
+        (work.right > work.left && work.bottom > work.top).then_some((anchor, work, gap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_hosted_pane(
+        &mut self,
+        depth: usize,
+        pane: crate::OpenPane,
+        anchor: Rect,
+        work: Rect,
+        gap: i32,
+        previous: Rect,
+        row_top: i32,
+        prefer_right: &mut bool,
+        window: &Window,
+    ) -> (Rect, Panel, i32) {
+        let crate::OpenPane { menu: current, selected, generation, opened_at } = pane;
+        let scale = window.scale_factor();
+        let dp = |dip: f32| (dip * scale).round() as i32;
+        let track = matches!(current, Menu::AudioTracks | Menu::SubtitleTracks);
+        // Layout needs only the number of tracks. Avoid formatting every
+        // label in a long list on the owner window's playback updates.
+        let rows = if track {
+            Vec::new()
+        } else {
+            crate::controls::menu_rows(self, current, window.is_fullscreen())
+        };
+        let row_count = if track {
+            self.menu_tracks
+                .iter()
+                .filter(|(audio, _)| *audio == (current == Menu::AudioTracks))
+                .count()
+        } else {
+            rows.len()
+        };
+        let measured = self
+            .transport_windows
+            .measured
+            .filter(|&(g, m, _)| track && g == generation && m == current);
+        let width_dip = measured
+            .map(|(_, _, w)| w)
+            .unwrap_or_else(|| width(self, current, window));
+        if track {
+            self.transport_windows.measured = Some((generation, current, width_dip));
+        }
+        let w = dp(width_dip).clamp(1, work.right - work.left);
+        let count_dividers = |n: usize| rows.iter().take(n).filter(|item| item.separator).count();
+        let h = dp(4.0 + row_count.max(1) as f32 * 32.0 + count_dividers(rows.len()) as f32 * 3.0)
+            .clamp(1, work.bottom - work.top);
+        let (x, y, below) = if depth == 0 {
+            let above = anchor.top - gap - h;
+            let below = anchor.bottom + gap;
+            let opens_below = above < work.top && work.bottom - below > anchor.top - work.top;
+            (
+                (anchor.left + anchor.right - w) / 2,
+                if opens_below { below } else { above },
+                opens_below,
+            )
+        } else {
+            let right = previous.right;
+            let left = previous.left - w;
+            let fits_right = right + w <= work.right;
+            let fits_left = left >= work.left;
+            if (*prefer_right && !fits_right && fits_left)
+                || (!*prefer_right && !fits_left && fits_right)
+            {
+                *prefer_right = !*prefer_right;
+            }
+            if !fits_right && !fits_left {
+                *prefer_right = work.right - previous.right >= previous.left - work.left;
+            }
+            (if *prefer_right { right } else { left }, row_top, true)
+        };
+        let x = x.clamp(work.left, work.right - w);
+        let y = y.clamp(work.top, work.bottom - h);
+        // A long track list can grow above its selected row at the bottom
+        // of the monitor. Keep the stationary reveal edge nearest that row.
+        let below = if depth == 0 { below } else { y + h / 2 >= row_top + dp(16.0) };
+        let rect = Rect { left: x, top: y, right: x + w, bottom: y + h };
+        let spec = Panel {
+            group: current,
+            depth,
+            selected,
+            generation,
+            media_generation: self.menu_session,
+            opened_at,
+            below,
+            back: false,
+            full: window.is_fullscreen(),
+        };
+        let selected_idx = selected.unwrap_or(0);
+        let next_row_top = (y + dp(2.0
+            + selected_idx as f32 * 32.0
+            + count_dividers(selected_idx + 1) as f32 * 3.0
+            + f32::from(self.menu_scroll(current).offset().y)))
+        .clamp(y, (y + h - dp(32.0)).max(y));
+        (rect, spec, next_row_top)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_hosted_pane(
+        &mut self,
+        depth: usize,
+        rect: Rect,
+        spec: Panel,
+        extent: gpui::Size<gpui::Pixels>,
+        hot: Option<(Menu, usize)>,
+        owner: WindowHandle<MediaApp>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.transport_windows.panes.get_mut(depth) else {
+            return false;
+        };
+        let moved = pane.rect != rect;
+        let replacing = (pane.spec.group, pane.spec.opened_at) != (spec.group, spec.opened_at);
+        if replacing && moved {
+            native::hide(pane.hwnd);
+        }
+        if moved {
+            if !rect.reposition(pane.hwnd) {
+                self.options.record("transport-popup native placement failed; using in-client menus");
+                self.fallback_transport_windows(cx);
+                return false;
+            }
+            pane.rect = rect;
+        }
+        if moved || pane.spec != spec || pane.hot != hot {
+            pane.spec = spec;
+            pane.hot = hot;
+            let updated = pane.handle.update(cx, |pane, popup, cx| {
+                pane.spec = spec;
+                pane.extent = extent;
+                if replacing {
+                    pane.first_paint = None;
+                    if moved {
+                        pane.shown = false;
+                    }
+                }
+                if moved {
+                    popup.bounds_changed(cx);
+                }
+                cx.notify();
+            });
+            if updated.is_err() || (replacing && !native::request_paint(pane.hwnd)) {
+                self.options.record("transport-popup native update failed; using in-client menus");
+                self.fallback_transport_windows(cx);
+                return false;
+            }
+            if replacing {
+                if self.options.trace.is_some() {
+                    self.options.record(&format!(
+                        "transport-popup-reuse {depth} hwnd {:x} generation {}",
+                        pane.hwnd, spec.generation
+                    ));
+                }
+                await_first_paint(pane.handle, spec, owner, cx);
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_hosted_pane(
+        &mut self,
+        depth: usize,
+        rect: Rect,
+        spec: Panel,
+        extent: gpui::Size<gpui::Pixels>,
+        hot: Option<(Menu, usize)>,
+        owner: WindowHandle<MediaApp>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let app = cx.weak_entity();
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            // An owned nonactivating menu is always "inactive" to GPUI.
+            // Let its brief reveal and hover follow the display clock.
+            inactive_frame_interval: None,
+            show: false,
+            focus: false,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            display_id: window.display(cx).map(|d| d.id()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                extent,
+            ))),
+            ..Default::default()
+        };
+        let creation = Instant::now();
+        let pane = cx.open_window(options, |_, cx| {
+            cx.new(|_| Pane {
+                view: app,
+                spec,
+                ready: false,
+                shown: false,
+                first_paint: None,
+                extent,
+                reported_viewport: None,
+            })
+        });
+        let attached = pane.ok().and_then(|handle| {
+            let result = handle.update(cx, |pane, popup, cx| {
+                let id = hwnd(popup)?;
+                if !try_attach(self.options.test_popup_failure, || native::attach(id, self.hwnd as isize, rect)) {
+                    return None;
+                }
+                // Only the rounded exterior is transparent. The shared
+                // palette supplies an opaque interior on SDR, HDR and HC.
+                gpui_windows::set_video_scene(id as usize, Some(gpui_windows::VideoScene::transparent_popup()));
+                // Placement sends WM_SIZE while the popup root is being
+                // updated. Synchronize its GPUI viewport after Win32 returns.
+                popup.bounds_changed(cx);
+                pane.ready = true;
+                cx.notify();
+                let posted = native::request_paint(id);
+                if !posted {
+                    gpui_windows::set_video_scene(id as usize, None);
+                }
+                posted.then_some(id)
+            });
+            if let Ok(Some(id)) = result {
+                Some((handle, id))
+            } else {
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
+                None
+            }
+        });
+        let Some((handle, id)) = attached else {
+            self.options.record("transport-popup native attachment failed; using in-client menus");
+            self.fallback_transport_windows(cx);
+            return false;
+        };
+        self.options.record(&format!("transport-popup {depth} hwnd {id:x} owner {:x}", self.hwnd));
+        if self.options.trace.is_some() {
+            self.options.record(&format!(
+                "transport-popup-create {depth} hwnd {id:x} generation {} create-attach-us {}",
+                spec.generation,
+                creation.elapsed().as_micros()
+            ));
+        }
+        await_first_paint(handle, spec, owner, cx);
+        self.transport_windows.panes.push(Hosted { handle, hwnd: id, rect, spec, hot });
+        true
+    }
+
     pub(super) fn sync_transport_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.menu_anchor().filter(|root| is_root(*root)) else {
             self.transport_windows.close(cx);
@@ -727,32 +989,13 @@ impl MediaApp {
             return;
         }
         self.transport_windows.failed = None;
-        let Some(trigger) = crate::controls::menu_anchor_bounds(self, root, window) else {
-            self.fallback_transport_windows(cx);
-            return;
-        };
         let Some(owner) = Window::window_handle(window).downcast::<MediaApp>() else {
             return;
         };
-        let scale = window.scale_factor();
-        let dp = |dip: f32| (dip * scale).round() as i32;
-        let Some((_, anchor)) = client_to_monitor(self.hwnd, trigger, scale) else {
+        let Some((anchor, work, gap)) = self.compute_popup_work_area(root, window) else {
             self.fallback_transport_windows(cx);
             return;
         };
-        let Some(mut work) = anchor.work_for() else {
-            self.fallback_transport_windows(cx);
-            return;
-        };
-        let gap = dp(4.0).max(1);
-        work.left += gap;
-        work.right -= gap;
-        work.top += gap;
-        work.bottom -= gap;
-        if work.right <= work.left || work.bottom <= work.top {
-            self.fallback_transport_windows(cx);
-            return;
-        }
         let stack: Vec<_> = self.open_panes().collect();
         self.transport_windows.owner = Some(owner);
         if self.transport_windows.lost_activation(self.hwnd as isize) {
@@ -762,224 +1005,30 @@ impl MediaApp {
             cx.notify();
             return;
         }
+        let scale = window.scale_factor();
         let mut previous = anchor;
         let mut row_top = anchor.top;
         let mut prefer_right = true;
         let mut changed = false;
-        for (depth, crate::OpenPane { menu: current, selected, generation, opened_at }) in stack.iter().copied().enumerate()
-        {
-            let track = matches!(current, Menu::AudioTracks | Menu::SubtitleTracks);
-            // Layout needs only the number of tracks. Avoid formatting every
-            // label in a long list on the owner window's playback updates.
-            let rows = if track { Vec::new() } else {
-                crate::controls::menu_rows(self, current, window.is_fullscreen())
-            };
-            let row_count = if track {
-                self.menu_tracks.iter().filter(|(audio, _)| *audio == (current == Menu::AudioTracks)).count()
-            } else { rows.len() };
-            let measured = self
-                .transport_windows
-                .measured
-                .filter(|&(g, m, _)| track && g == generation && m == current);
-            let width_dip = measured
-                .map(|(_, _, w)| w)
-                .unwrap_or_else(|| width(self, current, window));
-            if track {
-                self.transport_windows.measured = Some((generation, current, width_dip));
-            }
-            let w = dp(width_dip).clamp(1, work.right - work.left);
-            let count_dividers = |n: usize| {
-                rows.iter()
-                    .take(n)
-                    .filter(|item| item.separator)
-                    .count()
-            };
-            let h =
-                dp(4.0 + row_count.max(1) as f32 * 32.0 + count_dividers(rows.len()) as f32 * 3.0)
-                    .clamp(1, work.bottom - work.top);
-            let (x, y, below) = if depth == 0 {
-                let above = anchor.top - gap - h;
-                let below = anchor.bottom + gap;
-                let opens_below = above < work.top && work.bottom - below > anchor.top - work.top;
-                (
-                    (anchor.left + anchor.right - w) / 2,
-                    if opens_below { below } else { above },
-                    opens_below,
-                )
-            } else {
-                let right = previous.right;
-                let left = previous.left - w;
-                let fits_right = right + w <= work.right;
-                let fits_left = left >= work.left;
-                if (prefer_right && !fits_right && fits_left)
-                    || (!prefer_right && !fits_left && fits_right)
-                {
-                    prefer_right = !prefer_right;
-                }
-                if !fits_right && !fits_left {
-                    prefer_right = work.right - previous.right >= previous.left - work.left;
-                }
-                (if prefer_right { right } else { left }, row_top, true)
-            };
-            let x = x.clamp(work.left, work.right - w);
-            let y = y.clamp(work.top, work.bottom - h);
-            // A long track list can grow above its selected row at the bottom
-            // of the monitor. Keep the stationary reveal edge nearest that row.
-            let below = if depth == 0 { below } else { y + h / 2 >= row_top + dp(16.0) };
-            let rect = Rect {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            };
-            let spec = Panel {
-                group: current,
-                depth,
-                selected,
-                generation,
-                opened_at,
-                below,
-                back: false,
-                full: window.is_fullscreen(),
-            };
+        for (depth, pane) in stack.iter().copied().enumerate() {
+            let (rect, spec, next_row_top) = self.layout_hosted_pane(
+                depth, pane, anchor, work, gap, previous, row_top, &mut prefer_right, window,
+            );
             previous = rect;
-            let selected = selected.unwrap_or(0);
-            row_top = (y + dp(2.0
-                + selected as f32 * 32.0
-                + count_dividers(selected + 1) as f32 * 3.0
-                + f32::from(self.menu_scroll(current).offset().y)))
-            .clamp(y, (y + h - dp(32.0)).max(y));
-            let extent = size(px(w as f32 / scale), px(h as f32 / scale));
-            let hot = self.menu_bar.hot_row.filter(|(menu, _)| *menu == current);
-            if let Some(pane) = self.transport_windows.panes.get_mut(depth) {
-                let moved = pane.rect != rect;
-                let replacing = (pane.spec.group, pane.spec.opened_at) != (spec.group, spec.opened_at);
-                if replacing && moved {
-                    native::hide(pane.hwnd);
-                }
-                if moved {
-                    if !rect.reposition(pane.hwnd) {
-                        self.options.record("transport-popup native placement failed; using in-client menus");
-                        self.fallback_transport_windows(cx);
-                        return;
-                    }
-                    pane.rect = rect;
-                }
-                if moved || pane.spec != spec || pane.hot != hot {
-                    pane.spec = spec;
-                    pane.hot = hot;
-                    let updated = pane.handle.update(cx, |pane, popup, cx| {
-                        pane.spec = spec;
-                        pane.extent = extent;
-                        if replacing {
-                            pane.first_paint = None;
-                            if moved {
-                                pane.shown = false;
-                            }
-                        }
-                        if moved {
-                            popup.bounds_changed(cx);
-                        }
-                        cx.notify();
-                    });
-                    if updated.is_err() || (replacing && !native::request_paint(pane.hwnd)) {
-                        self.options.record("transport-popup native update failed; using in-client menus");
-                        self.fallback_transport_windows(cx);
-                        return;
-                    }
-                    if replacing {
-                        if self.options.trace.is_some() {
-                            self.options.record(&format!(
-                                "transport-popup-reuse {depth} hwnd {:x} generation {generation}",
-                                pane.hwnd
-                            ));
-                        }
-                        await_first_paint(pane.handle, spec, owner, cx);
-                    }
+            row_top = next_row_top;
+            let extent = size(
+                px((rect.right - rect.left) as f32 / scale),
+                px((rect.bottom - rect.top) as f32 / scale),
+            );
+            let hot = self.menu_bar.hot_row.filter(|(menu, _)| *menu == spec.group);
+            if depth < self.transport_windows.panes.len() {
+                if !self.update_hosted_pane(depth, rect, spec, extent, hot, owner, cx) {
+                    return;
                 }
             } else {
-                let app = cx.weak_entity();
-                let options = WindowOptions {
-                    kind: WindowKind::PopUp,
-                    // An owned nonactivating menu is always "inactive" to GPUI.
-                    // Let its brief reveal and hover follow the display clock.
-                    inactive_frame_interval: None,
-                    show: false,
-                    focus: false,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    display_id: window.display(cx).map(|d| d.id()),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    window_bounds: Some(gpui::WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(w as f32 / scale), px(h as f32 / scale)),
-                    ))),
-                    ..Default::default()
-                };
-                let creation = Instant::now();
-                let pane = cx.open_window(options, |_, cx| {
-                    cx.new(|_| Pane {
-                        view: app,
-                        spec,
-                        ready: false,
-                        shown: false,
-                        first_paint: None,
-                        extent,
-                        reported_viewport: None,
-                    })
-                });
-                let attached = pane.ok().and_then(|handle| {
-                    let result = handle.update(cx, |pane, popup, cx| {
-                        let id = hwnd(popup)?;
-                        if !try_attach(self.options.test_popup_failure, || native::attach(id, self.hwnd as isize, rect)) {
-                            return None;
-                        }
-                        // Only the rounded exterior is transparent. The shared
-                        // palette supplies an opaque interior on SDR, HDR and HC.
-                        gpui_windows::set_video_scene(id as usize, Some(gpui_windows::VideoScene::transparent_popup()));
-                        // Placement sends WM_SIZE while the popup root is being
-                        // updated. Synchronize its GPUI viewport after Win32 returns.
-                        popup.bounds_changed(cx);
-                        pane.ready = true;
-                        cx.notify();
-                        let posted = native::request_paint(id);
-                        if !posted {
-                            gpui_windows::set_video_scene(id as usize, None);
-                        }
-                        posted.then_some(id)
-                    });
-                    if let Ok(Some(id)) = result {
-                        Some((handle, id))
-                    } else {
-                        let _ = handle.update(cx, |_, w, _| w.remove_window());
-                        None
-                    }
-                });
-                let Some((handle, id)) = attached else {
-                    self.options
-                        .record("transport-popup native attachment failed; using in-client menus");
-                    self.fallback_transport_windows(cx);
+                if !self.create_hosted_pane(depth, rect, spec, extent, hot, owner, window, cx) {
                     return;
-                };
-                self.options.record(&format!(
-                    "transport-popup {depth} hwnd {id:x} owner {:x}",
-                    self.hwnd
-                ));
-                if self.options.trace.is_some() {
-                    self.options.record(&format!(
-                        "transport-popup-create {depth} hwnd {id:x} generation {generation} create-attach-us {}",
-                        creation.elapsed().as_micros()
-                    ));
                 }
-                await_first_paint(handle, spec, owner, cx);
-                self.transport_windows.panes.push(Hosted {
-                    handle,
-                    hwnd: id,
-                    rect,
-                    spec,
-                    hot,
-                });
                 changed = true;
             }
         }
@@ -1028,10 +1077,10 @@ mod popup_tests {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct TrackChange {
+pub(crate) struct TrackChange {
     media: u64,
     id: i32,
-    next: Instant,
+    pub(crate) next: Instant,
     expires: Instant,
     navigated_menu: Option<u64>,
 }

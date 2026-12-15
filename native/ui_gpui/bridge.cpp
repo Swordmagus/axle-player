@@ -6,8 +6,12 @@
 #include "directshow_backend.h"
 #include "directshow_bitmap_subtitles.h"
 #include "disc_folder.h"
+#include "ffi_guard.h"
 #include "library.h"
 #include "media_probe.h"
+#if AXLE_ENABLE_MPV
+#include "mpv_backend.h"
+#endif
 #include "playback_controller.h"
 #include "playback_time.h"
 #include "playlist_creation.h"
@@ -16,8 +20,10 @@
 #include "scrub_preview.h"
 #include "transport_visibility.h"
 #include "vlc_composition_contract.h"
+#include "win32_handle.h"
 #include <commctrl.h>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <dcomp.h>
@@ -28,45 +34,18 @@
 #include <stdexcept>
 
 namespace {
-// Serialize the entire read/modify/replace transaction across player processes.
-// The handle (never a pid or a stale sentinel) owns the lease. Read-only calls
-// see one atomic snapshot and do not create files in a read-only profile.
-struct ProfileLease {
-    HANDLE file = INVALID_HANDLE_VALUE;
-    explicit ProfileLease(const wchar_t* root, bool writing = true) {
-        if (!writing) return;
-        namespace fs = std::filesystem;
-        auto directory = media::extendedFilePath(fs::absolute(fs::path(root) / L"userdata").lexically_normal());
-        fs::create_directories(directory);
-        const auto path = fs::path(directory) / L".library.lock";
-        for (int attempt = 0; attempt != 100; ++attempt) {
-            file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (file != INVALID_HANDLE_VALUE) return;
-            if (GetLastError() != ERROR_SHARING_VIOLATION) break;
-            Sleep(2);
-        }
-        throw std::runtime_error("Profile is busy or read-only");
-    }
-    ProfileLease(const ProfileLease&) = delete;
-    ~ProfileLease() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
-};
-struct CloseHandleDeleter {
-    void operator()(void* value) const noexcept { CloseHandle(value); }
-};
-struct UnmapDeleter {
-    void operator()(const LONG* value) const noexcept { UnmapViewOfFile(value); }
-};
+// Reuse the shared event-driven ProfileLease from library.h (BUG-011 / BUG-018).
+using media::ProfileLease;
+
 struct DestroyWindowDeleter {
     void operator()(HWND value) const noexcept { DestroyWindow(value); }
 };
-using OwnedHandle = std::unique_ptr<void, CloseHandleDeleter>;
 using OwnedWindow = std::unique_ptr<HWND__, DestroyWindowDeleter>;
 
 class PlaybackSurface final {
     HWND anchor_;
-    OwnedHandle handle_, ready_, section_;
-    std::unique_ptr<const LONG, UnmapDeleter> extent_;
+    media::win32::UniqueHandle handle_, ready_, section_;
+    media::win32::UniqueMappedView<const LONG> extent_;
 
     void withdraw() const noexcept {
         using namespace media::vlc_composition;
@@ -80,12 +59,14 @@ class PlaybackSurface final {
 public:
     explicit PlaybackSurface(HWND anchor) : anchor_(anchor) {
         using namespace media::vlc_composition;
+        auto ownerSecurity = media::win32::OwnerSidSecurityAttributes::forKernelObject(false);
+        SECURITY_ATTRIBUTES* sa = ownerSecurity ? ownerSecurity->get() : nullptr;
         HANDLE handle{};
-        if (FAILED(DCompositionCreateSurfaceHandle(GENERIC_ALL, nullptr, &handle)))
+        if (FAILED(DCompositionCreateSurfaceHandle(GENERIC_ALL, sa, &handle)))
             throw std::runtime_error("Could not create the playback surface");
         handle_.reset(handle);
-        ready_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        section_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LONG), nullptr));
+        ready_.reset(CreateEventW(sa, TRUE, FALSE, nullptr));
+        section_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, sizeof(LONG), nullptr));
         if (section_)
             extent_.reset(static_cast<const LONG*>(MapViewOfFile(section_.get(), FILE_MAP_READ, 0, 0, sizeof(LONG))));
         if (!ready_ || !extent_ || !SetPropW(anchor_, surfaceProperty, handle_.get()) ||
@@ -130,7 +111,7 @@ struct GeometryTrace {
     }
 
     ~GeometryTrace() {
-        try {
+        media::ffi::guardVoid("GeometryTrace::~GeometryTrace", [&] {
             std::ofstream file(path, std::ios::app);
             for (std::size_t i = 0; i < count; ++i) {
                 const auto& r = records[i];
@@ -139,7 +120,7 @@ struct GeometryTrace {
                      << r.bounds.right << ' ' << r.bounds.bottom << ' ' << r.width << ' ' << r.height
                      << ' ' << r.held << ' ' << r.full << '\n';
             }
-        } catch (...) {}
+        });
     }
 };
 
@@ -218,23 +199,56 @@ struct Playback {
     ChromeAnimation chrome;
     media::AbRepeat loop;
     media::AbRestart loopRestart;
+    UINT compositionChangedMsg{};
+    std::mutex stateCallbackMutex;
+    StateChangedCallback stateCallback{};
+    void* stateCallbackContext{};
+    std::atomic<bool> wakeRequested{false};
     bool closing{};
+
+    void notifyStateChanged() noexcept {
+        StateChangedCallback cb = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard lock(stateCallbackMutex);
+            cb = stateCallback;
+            ctx = stateCallbackContext;
+            if (cb) {
+                cb(ctx);
+            }
+        }
+    }
 
     Playback(HWND owner, const wchar_t* runtimeRoot, const wchar_t* worker)
         : window(owner), anchor(CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_DISABLED,
                                                0, 0, 1, 1, owner, nullptr, nullptr, nullptr)),
-          controller(runtimeRoot, worker) {
+          controller(runtimeRoot, worker),
+          compositionChangedMsg(RegisterWindowMessageW(media::vlc_composition::changedMessage)) {
         if (!anchor) throw std::runtime_error("Could not create the playback message endpoint");
+#if AXLE_ENABLE_MPV
+        if (!media::registeredMpvFactory()) {
+            media::registerMpvFactory(&media::makeMpv);
+        }
+#endif
         controller.setPrepareVideo([this](HWND target) {
             surface.reset();
             surface = std::make_unique<PlaybackSurface>(target);
             ++surfaceGeneration;
+        });
+        controller.setStateChangedCallback([this]() noexcept {
+            notifyStateChanged();
         });
         if (!SetWindowSubclass(window, receive, 1, reinterpret_cast<DWORD_PTR>(this)))
             throw std::runtime_error("Could not receive playback messages");
     }
 
     ~Playback() {
+        {
+            std::lock_guard lock(stateCallbackMutex);
+            stateCallback = nullptr;
+            stateCallbackContext = nullptr;
+        }
+        controller.setStateChangedCallback({});
         if (window) RemoveWindowSubclass(window, receive, 1);
         controller.shutdown();
     }
@@ -251,52 +265,104 @@ struct Playback {
             // The parent will destroy the child HWND.
             player.anchor.release();
             player.window = nullptr;
+        } else if (player.compositionChangedMsg && msg == player.compositionChangedMsg) {
+            if (HANDLE ev = player.controller.stateChangedEvent()) SetEvent(ev);
+            player.notifyStateChanged();
         } else if (msg == WM_COPYDATA && l) {
-            try {
-                if (player.controller.copyData(reinterpret_cast<HWND>(w), *reinterpret_cast<const COPYDATASTRUCT*>(l)))
-                    return TRUE;
-            } catch (...) { return FALSE; }
+            const bool handled = media::ffi::guard("Playback::receive.WM_COPYDATA", [&]() -> bool {
+                return player.controller.copyData(reinterpret_cast<HWND>(w),
+                                                  *reinterpret_cast<const COPYDATASTRUCT*>(l));
+            }, false);
+            if (handled) {
+                if (HANDLE ev = player.controller.stateChangedEvent()) SetEvent(ev);
+                player.notifyStateChanged();
+                return TRUE;
+            }
+            return FALSE;
         }
         return DefSubclassProc(window, msg, w, l);
     }
 };
 
+std::uint32_t mp_compiled_adapters() noexcept {
+    return media::PlaybackController::compiledAdaptersMask();
+}
+
 Playback* mp_create(void* owner, const wchar_t* runtimeRoot, const wchar_t* worker) noexcept {
-    try {
+    return media::ffi::guard("mp_create", [&]() -> Playback* {
         if (!owner || !runtimeRoot || !worker) return nullptr;
         return new Playback(static_cast<HWND>(owner), runtimeRoot, worker);
-    } catch (...) { return nullptr; }
+    }, nullptr);
 }
 
 void mp_destroy(Playback* player) noexcept { delete player; }
 
+std::uint64_t mp_dirty_sequence(Playback* player) noexcept {
+    return player ? player->controller.dirtySequence() : 0;
+}
+
+std::uintptr_t mp_state_event(Playback* player) noexcept {
+    if (!player) return 0;
+    return reinterpret_cast<std::uintptr_t>(player->controller.stateChangedEvent());
+}
+
+bool mp_wait_dirty(Playback* player, std::uint64_t seenSequence, std::uint32_t timeoutMs) noexcept {
+    if (!player) return false;
+    if (player->closing || player->wakeRequested.exchange(false, std::memory_order_acq_rel) ||
+        player->controller.dirtySequence() != seenSequence) {
+        return true;
+    }
+    HANDLE ev = player->controller.stateChangedEvent();
+    if (!ev) return false;
+    const DWORD waitMs = (timeoutMs == UINT32_MAX) ? INFINITE : timeoutMs;
+    const DWORD result = WaitForSingleObject(ev, waitMs);
+    return result == WAIT_OBJECT_0 || player->closing ||
+           player->wakeRequested.exchange(false, std::memory_order_acq_rel) ||
+           player->controller.dirtySequence() != seenSequence;
+}
+
+void mp_set_state_callback(Playback* player, StateChangedCallback callback, void* context) noexcept {
+    if (!player) return;
+    std::lock_guard lock(player->stateCallbackMutex);
+    player->stateCallback = callback;
+    player->stateCallbackContext = callback ? context : nullptr;
+}
+
+void mp_wake_waiters(Playback* player) noexcept {
+    if (!player) return;
+    player->wakeRequested.store(true, std::memory_order_release);
+    if (HANDLE ev = player->controller.stateChangedEvent()) SetEvent(ev);
+    player->notifyStateChanged();
+}
+
 bool mp_native_diagnostic(Playback* player, bool current, std::uint64_t after, NativeDiagnosticRecord* out) noexcept {
     if (!out) return false;
-    *out={};
+    *out = {};
     if (!player) return false;
-    const auto& history=player->controller.diagnostics();
-    const auto event=current ? history.current(player->controller.generation()) : history.next(after,out->missed);
+    const auto& history = player->controller.diagnostics();
+    const auto event = current ? history.current(player->controller.generation()) : history.next(after, out->missed);
     if (!event) return false;
-    const auto& origin=event->origin;
-    out->generation=event->generation;
-    out->ageMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-event->observed).count();
-    out->sequence=event->sequence;
-    out->engine=event->engine;
-    out->cause=static_cast<std::uint32_t>(origin.cause);
-    out->severity=static_cast<std::uint32_t>(origin.severity);
-    out->file=static_cast<std::uint32_t>(origin.file);
-    out->line=origin.line;
-    out->domain=static_cast<std::uint32_t>(origin.domain);
-    out->code=origin.code;
-    for (std::size_t i=0;i+1<sizeof(out->function) && origin.function[i];++i)
-        out->function[i]=origin.function[i];
+    const auto& origin = event->origin;
+    out->generation = event->generation;
+    out->ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - event->observed).count();
+    out->sequence = event->sequence;
+    out->engine = event->engine;
+    out->cause = static_cast<std::uint32_t>(origin.cause);
+    out->severity = static_cast<std::uint32_t>(origin.severity);
+    out->file = static_cast<std::uint32_t>(origin.file);
+    out->line = origin.line;
+    out->domain = static_cast<std::uint32_t>(origin.domain);
+    out->code = origin.code;
+    for (std::size_t i = 0; i + 1 < sizeof(out->function) && origin.function[i]; ++i)
+        out->function[i] = origin.function[i];
     return true;
 }
 
 bool mp_set_mpc_runtime(Playback* player, const wchar_t* directory) noexcept {
-    try {
+    return media::ffi::guard("mp_set_mpc_runtime", [&]() -> bool {
         return player && !player->closing && directory && player->controller.setMpcRuntime(directory);
-    } catch (...) { return false; }
+    }, false);
 }
 
 static bool openSource(Playback* player, const wchar_t* path, const wchar_t* engine) {
@@ -307,18 +373,18 @@ static bool openSource(Playback* player, const wchar_t* path, const wchar_t* eng
 }
 
 bool mp_open(Playback* player, const wchar_t* path, const wchar_t* engine) noexcept {
-    try {
+    return media::ffi::guard("mp_open", [&]() -> bool {
         if (!player || player->closing || !path || !engine) return false;
         if (!media::disc::ordinarySource(path)) {
             player->error = L"Choose a file or supported network address. Use the disc or capture command for other sources.";
             return false;
         }
         return openSource(player, path, engine);
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_open_disc(Playback* player, const wchar_t* folder, const wchar_t* engine) noexcept {
-    try {
+    return media::ffi::guard("mp_open_disc", [&]() -> bool {
         if (!player || player->closing || !folder || !engine) return false;
         const std::wstring_view source(folder);
         const bool vlc = !_wcsicmp(engine, L"vlc");
@@ -352,11 +418,11 @@ bool mp_open_disc(Playback* player, const wchar_t* folder, const wchar_t* engine
             return false;
         }
         return openSource(player, address.c_str(), engine);
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_preview_capture(Playback* player, std::uint32_t kind) noexcept {
-    try {
+    return media::ffi::guard("mp_preview_capture", [&]() -> bool {
         if (!player || player->closing) return false;
         const auto source = media::disc::previewLocation(kind);
         if (!source) {
@@ -364,21 +430,21 @@ bool mp_preview_capture(Playback* player, std::uint32_t kind) noexcept {
             return false;
         }
         return openSource(player, source, L"vlc");
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_switch(Playback* player, const wchar_t* engine) noexcept {
-    try {
+    return media::ffi::guard("mp_switch", [&]() -> bool {
         if (!player || player->closing || !engine || !player->controller.switchBackend(engine, player->error)) return false;
         player->scrubTargets = {};
         player->scrubCues.select(player->controller.generation(), player->state.path);
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_poll(Playback* player, PlaybackState* out) noexcept {
     if (!player || !out) return false;
-    try {
+    return media::ffi::guard("mp_poll", [&]() -> bool {
         player->state = player->controller.poll();
         const auto& state = player->state;
         const auto* backend = player->controller.backend();
@@ -392,7 +458,8 @@ bool mp_poll(Playback* player, PlaybackState* out) noexcept {
         // LibVLC reports Opening while it buffers a seek. Keep the last
         // published picture on the same surface until the decoder replaces it.
         const bool hasPicture = active && (ready || (extent && player->displayedGeneration == generation));
-        const auto rtx = ready && hasPicture && extent ? backend->rtxStatus() & 7u : 0u;
+        const bool isMpv = backend && std::wstring_view(backend->id()) == L"mpv";
+        const auto rtx = ready && ((hasPicture && extent) || isMpv) ? (backend->rtxStatus() & 7u) : 0u;
         *out = {generation, player->surfaceGeneration,
                 hasPicture ? player->surface->handle() : 0, state.position, state.duration, state.rate,
                 hasPicture ? extent : 0, static_cast<std::uint32_t>(state.status),
@@ -404,12 +471,12 @@ bool mp_poll(Playback* player, PlaybackState* out) noexcept {
         const auto& error = state.error.empty() ? player->error : state.error;
         error.copy(out->error, std::size(out->error) - 1);
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_action(Playback* player, PlaybackAction action, double value, const wchar_t* path) noexcept {
     if (!player || player->closing || !std::isfinite(value)) return false;
-    try {
+    return media::ffi::guard("mp_action", [&]() -> bool {
         auto& controller = player->controller;
         const auto& state = player->state;
         auto* backend = controller.backend();
@@ -493,7 +560,7 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
         }
         default: return false;
         }
-    } catch (...) { return false; }
+    }, false);
 }
 
 // The final packet seals the worker's replaceable preview and arms the same
@@ -501,7 +568,7 @@ bool mp_action(Playback* player, PlaybackAction action, double value, const wcha
 enum class ScrubMode { moving, settled, release };
 static bool submitScrub(Playback* player, std::uint64_t generation, double seconds, ScrubMode mode, bool* busy = nullptr) noexcept {
     if (!player || player->closing || !std::isfinite(seconds)) return false;
-    try {
+    return media::ffi::guard("submitScrub", [&]() -> bool {
         auto& controller = player->controller;
         auto* backend = controller.backend();
         const auto& state = player->state;
@@ -535,7 +602,7 @@ static bool submitScrub(Playback* player, std::uint64_t generation, double secon
         else
             acknowledgement.reset();
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool final) noexcept {
@@ -546,14 +613,14 @@ bool mp_scrub(Playback* player, std::uint64_t generation, double seconds, bool f
 int mp_finish_scrub(Playback* player, std::uint64_t generation, double target, bool resume) noexcept {
     if (!player || player->closing || player->controller.generation() != generation ||
         player->controller.retiring() || !player->controller.backend()) return -1;
-    try {
+    return media::ffi::guard("mp_finish_scrub", [&]() -> int {
         if (resume) {
             auto result = player->controller.play();
             return result ? 1 : result.status == media::Admission::busy ? 0 : -1;
         }
         bool busy = false;
         return submitScrub(player, generation, target, ScrubMode::release, &busy) ? 1 : busy ? 0 : -1;
-    } catch (...) { return -1; }
+    }, -1);
 }
 
 bool mp_host_startup_failed(Playback* player, std::uint64_t generation) noexcept {
@@ -587,9 +654,14 @@ bool mp_active_formats(Playback* player, std::uint64_t generation, PlaybackForma
         generation != player->controller.generation() || !player->controller.backend() ||
         (player->state.status != media::Status::playing &&
          player->state.status != media::Status::paused)) return false;
-    try {
+    return media::ffi::guard("mp_active_formats", [&]() -> bool {
         auto* backend = player->controller.backend();
-        const auto current = media::directShowActiveFormats(*backend);
+        media::directshow_detail::ActiveFormats current = media::directShowActiveFormats(*backend);
+#if AXLE_ENABLE_MPV
+        if (current.decoder[0] == '\0' && std::wstring_view(backend->id()) == L"mpv") {
+            current = media::mpvActiveFormats(*backend);
+        }
+#endif
         *out = {};
         static_assert(sizeof(current.decoder) == sizeof(out->decoder) && sizeof(current.codec) == sizeof(out->codec));
         std::copy_n(current.decoder, sizeof(out->decoder), out->decoder);
@@ -603,50 +675,52 @@ bool mp_active_formats(Playback* player, std::uint64_t generation, PlaybackForma
             if (track.selected) { out->selectedAudio = track.id; break; }
         }
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 void mp_tracks(Playback* player, bool audio, TrackVisitor visit, void* output) noexcept {
     if (!player || !visit || !player->controller.backend() || player->controller.retiring()) return;
-    try {
+    media::ffi::guardVoid("mp_tracks", [&] {
         auto* backend = player->controller.backend();
         for (const auto& track : audio ? backend->audioTracks() : backend->subtitleTracks())
             visit(output, track.id, track.name.data(), track.name.size(), track.selected);
-    } catch (...) {}
+    });
 }
 
 bool mp_subtitle_update(Playback* player, std::uint64_t* cursor, wchar_t* text, std::size_t capacity,
                         std::size_t* length) noexcept {
     if (!player || !cursor || !text || !capacity || !length) return false;
     *length = 0;
-    try {
+    const auto status = media::ffi::guard("mp_subtitle_update", [&]() -> int {
         if (!player->closing && !player->controller.retiring() &&
             (player->state.status == media::Status::playing || player->state.status == media::Status::paused)) {
             if (const auto* backend = player->controller.backend()) {
                 auto update = media::directShowSubtitleUpdate(*backend, player->state.position, *cursor);
-                if (!update) return false;
+                if (!update) return 0;
                 *length = update->copy(text, capacity);
-                return true;
+                return 1;
             }
         }
-    } catch (...) {}
+        return -1;
+    }, -1);
+    if (status >= 0) return status == 1;
     return std::exchange(*cursor, 0) != 0;
 }
 
 std::size_t mp_subtitle(Playback* player, wchar_t* text, std::size_t capacity) noexcept {
     if (!player || !text || !capacity || player->closing || player->controller.retiring()) return 0;
-    try {
+    return media::ffi::guard("mp_subtitle", [&]() -> std::size_t {
         const auto* backend = player->controller.backend();
         if (!backend || (player->state.status != media::Status::playing &&
                          player->state.status != media::Status::paused)) return 0;
         const auto subtitle = media::directShowSubtitleAt(*backend, player->state.position);
         return subtitle.copy(text, capacity);
-    } catch (...) { return 0; }
+    }, std::size_t{0});
 }
 
 bool mp_navigation(Playback* player, NavigationState* state, NavigationVisitor visit, void* output) noexcept {
     if (!player || !state || !visit || player->closing || player->controller.retiring()) return false;
-    try {
+    return media::ffi::guard("mp_navigation", [&]() -> bool {
         auto* backend = player->controller.backend();
         if (!backend) return false;
         const auto generation = player->controller.generation();
@@ -687,14 +761,14 @@ bool mp_navigation(Playback* player, NavigationState* state, NavigationVisitor v
             for (const auto& track : *groups[group])
                 visit(output, group, track.id, track.name.data(), track.name.size(), track.selected);
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_navigate(Playback* player, std::uint64_t generation, std::uint32_t kind, int id, int title) noexcept {
     if (!player || player->closing || player->controller.retiring() ||
         generation != player->controller.generation() ||
         kind > static_cast<std::uint32_t>(media::NavigationKind::discMenu)) return false;
-    try {
+    return media::ffi::guard("mp_navigate", [&]() -> bool {
         auto* backend = player->controller.backend();
         if (!backend) return false;
         if (player->navigationGeneration != generation || !player->navigation ||
@@ -716,7 +790,7 @@ bool mp_navigate(Playback* player, std::uint64_t generation, std::uint32_t kind,
         }
         player->nextNavigationRequest = 0;
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 void mp_subtitle_picture(Playback* player, std::uint64_t current, SubtitlePicture* out,
@@ -724,7 +798,7 @@ void mp_subtitle_picture(Playback* player, std::uint64_t current, SubtitlePictur
     if (!out) return;
     *out = {};
     if (!player || player->closing || !visit || player->controller.retiring()) return;
-    try {
+    const auto res = media::ffi::guardVoid("mp_subtitle_picture", [&] {
         const auto* backend = player->controller.backend();
         if (!backend) return;
         const auto picture = media::directShowBitmapAt(*backend, player->state.position, current);
@@ -735,7 +809,8 @@ void mp_subtitle_picture(Playback* player, std::uint64_t current, SubtitlePictur
             visit(context, region.x, region.y, region.width, region.height,
                   reinterpret_cast<const std::uint8_t*>(region.bgra.data()),
                   region.bgra.size() * sizeof(std::uint32_t));
-    } catch (...) { *out = {}; }
+    });
+    if (!res) *out = {};
 }
 
 void mp_chrome(Playback* player, bool eligible, bool protect, bool pointerOver,
@@ -753,7 +828,7 @@ bool mp_set_window_pin(Playback* player, bool pinned) noexcept {
 bool mp_apply_equalizer(Playback* player, std::uint64_t generation, const EqualizerConfig* input) noexcept {
     if (!player || player->closing || player->controller.retiring() || !input ||
         generation != player->controller.generation()) return false;
-    try {
+    return media::ffi::guard("mp_apply_equalizer", [&]() -> bool {
         auto* backend = player->controller.backend();
         if (!backend || !backend->equalizerSupported() ||
             (player->equalizerSubmission.valid() && player->equalizerGeneration == generation))
@@ -766,24 +841,24 @@ bool mp_apply_equalizer(Playback* player, std::uint64_t generation, const Equali
         player->equalizerSubmission = backend->applyEqualizer(settings);
         player->equalizerGeneration = generation;
         return player->equalizerSubmission.valid();
-    } catch (...) { return false; }
+    }, false);
 }
 
 int mp_poll_equalizer(Playback* player, std::uint64_t generation) noexcept {
     if (!player || player->closing || generation != player->controller.generation() ||
         generation != player->equalizerGeneration || !player->equalizerSubmission.valid()) return -1;
-    try {
+    return media::ffi::guard("mp_poll_equalizer", [&]() -> int {
         if (player->equalizerSubmission.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return 0;
         auto result = std::exchange(player->equalizerSubmission, {});
         return result.get() == media::SubmissionResult::submitted ? 1 : -1;
-    } catch (...) { return -1; }
+    }, -1);
 }
 
 bool mp_recent_media(const wchar_t* root, const wchar_t* opened, HistoryVisitor visit,
                       void* output) noexcept {
     if (!root || !*root || !visit) return false;
-    try {
+    return media::ffi::guard("mp_recent_media", [&]() -> bool {
         std::vector<std::wstring> recent;
         {
             const ProfileLease lease(root, opened && *opened);
@@ -795,13 +870,13 @@ bool mp_recent_media(const wchar_t* root, const wchar_t* opened, HistoryVisitor 
         for (std::size_t i = 0; i < (std::min)(std::size_t{30}, recent.size()); ++i)
             visit(output, recent[i].data(), recent[i].size());
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 static bool readLibrarySnapshot(const wchar_t* root, LibraryVisitor visit, LibraryVisitorV2 visitV2,
                                 void* output, std::size_t* unavailable, bool* truncated) noexcept {
     if (!root || !*root || (!visit && !visitV2) || !unavailable || !truncated) return false;
-    try {
+    return media::ffi::guard("readLibrarySnapshot", [&]() -> bool {
         const media::Store store(root);
         if (!store.complete()) return false;
         auto music = store.scanDetailed(true);
@@ -823,7 +898,7 @@ static bool readLibrarySnapshot(const wchar_t* root, LibraryVisitor visit, Libra
         send(LibraryList::video, videos.files, videos.modified.data());
         if (playlists.ok) send(LibraryList::playlists, playlists.paths);
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_library_snapshot(const wchar_t* root, LibraryVisitor visit, void* output,
@@ -838,7 +913,7 @@ bool mp_library_snapshot_v2(const wchar_t* root, LibraryVisitorV2 visit, void* o
 
 bool mp_library_list(const wchar_t* root, LibraryList kind, HistoryVisitor visit, void* output) noexcept {
     if (!root || !*root || !visit) return false;
-    try {
+    return media::ffi::guard("mp_library_list", [&]() -> bool {
         media::Store store(root);
         if (kind != LibraryList::playlists && !store.complete()) return false;
         std::vector<std::wstring> paths;
@@ -858,7 +933,7 @@ bool mp_library_list(const wchar_t* root, LibraryList kind, HistoryVisitor visit
         }
         for (const auto& path : paths) visit(output, path.data(), path.size());
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 static std::shared_ptr<media::MediaProbe> mediaProbe(const wchar_t* runtime) {
@@ -875,75 +950,76 @@ static std::shared_ptr<media::MediaProbe> mediaProbe(const wchar_t* runtime) {
 }
 
 void mp_probe_source(const wchar_t* runtime, const wchar_t* path, SourceProbe* out) noexcept {
-    mp_probe_open_source(runtime,path,nullptr,out);
+    mp_probe_open_source(runtime, path, nullptr, out);
 }
 
 void mp_probe_open_source(const wchar_t* runtime, const wchar_t* path, void* file, SourceProbe* out) noexcept {
     if (!out) return;
-    *out={};
+    *out = {};
     if (!runtime || !*runtime || !path || !*path) return;
-    try {
+    const auto status = media::ffi::guardVoid("mp_probe_open_source", [&] {
         media::ProbeBudget budget;
-        const auto details=mediaProbe(runtime)->inspect(path,false,&budget,false,file);
-        out->bytesRead=budget.bytesRead; out->reads=budget.reads; out->limited=budget.limited;
-        out->available=details.available;
-        out->encrypted=details.encrypted;
-        auto count=[](std::size_t n){return static_cast<std::uint32_t>((std::min)(n,std::size_t{UINT32_MAX}));};
-        out->videos=count(details.videoStreams); out->audios=count(details.audioStreams);
-        out->subtitles=count(details.subtitleStreams);
-        auto label=[](auto& dest,const std::wstring& value) {
-            std::size_t n=0;
-            for (auto c:value) {
-                if (n+1==sizeof(dest)) break;
-                dest[n++]=c>=32 && c<127 ? static_cast<char>(c) : '_';
+        const auto details = mediaProbe(runtime)->inspect(path, false, &budget, false, file);
+        out->bytesRead = budget.bytesRead; out->reads = budget.reads; out->limited = budget.limited;
+        out->available = details.available;
+        out->encrypted = details.encrypted;
+        auto count = [](std::size_t n) { return static_cast<std::uint32_t>((std::min)(n, std::size_t{UINT32_MAX})); };
+        out->videos = count(details.videoStreams); out->audios = count(details.audioStreams);
+        out->subtitles = count(details.subtitleStreams);
+        auto label = [](auto& dest, const std::wstring& value) {
+            std::size_t n = 0;
+            for (auto c : value) {
+                if (n + 1 == sizeof(dest)) break;
+                dest[n++] = c >= 32 && c < 127 ? static_cast<char>(c) : '_';
             }
-            dest[n]='\0';
+            dest[n] = '\0';
         };
-        label(out->container,details.container); label(out->audioCodec,details.audioCodec);
-        const media::VideoStreamDetails* selected=nullptr;
-        if (details.videoStreams==1 && !details.videoDetails.empty()) selected=&details.videoDetails.front();
+        label(out->container, details.container); label(out->audioCodec, details.audioCodec);
+        const media::VideoStreamDetails* selected = nullptr;
+        if (details.videoStreams == 1 && !details.videoDetails.empty()) selected = &details.videoDetails.front();
         else if (!details.videoDetailsTruncated) {
-            for (const auto& video:details.videoDetails) if (video.defaultTrack) {
-                if (selected) { selected=nullptr; break; }
-                selected=&video;
+            for (const auto& video : details.videoDetails) if (video.defaultTrack) {
+                if (selected) { selected = nullptr; break; }
+                selected = &video;
             }
         }
         // A BDAV transport stream can expose both the UHD picture and a
         // smaller auxiliary stream with no default flag. Prefer stream zero
         // for routing only when every stream agrees on the video contract.
         // Never infer Dolby Vision from the presence of a second HEVC PID.
-        if (!selected && details.container==L"BDAV" && details.videoStreams>1 &&
+        if (!selected && details.container == L"BDAV" && details.videoStreams > 1 &&
             !details.videoDetailsTruncated && !details.videoDetails.empty()) {
-            const auto& first=details.videoDetails.front();
-            const bool consensus=std::all_of(details.videoDetails.begin(),details.videoDetails.end(),
+            const auto& first = details.videoDetails.front();
+            const bool consensus = std::all_of(details.videoDetails.begin(), details.videoDetails.end(),
                 [&](const auto& v) {
-                    return !v.defaultTrack && v.codec==first.codec && v.bitDepth==first.bitDepth &&
-                        v.transfer==first.transfer && v.primaries==first.primaries &&
-                        v.hdrFormat==first.hdrFormat && v.hdrCompatibility==first.hdrCompatibility &&
-                        v.dolbyVisionProfile==first.dolbyVisionProfile && v.encrypted==first.encrypted;
+                    return !v.defaultTrack && v.codec == first.codec && v.bitDepth == first.bitDepth &&
+                        v.transfer == first.transfer && v.primaries == first.primaries &&
+                        v.hdrFormat == first.hdrFormat && v.hdrCompatibility == first.hdrCompatibility &&
+                        v.dolbyVisionProfile == first.dolbyVisionProfile && v.encrypted == first.encrypted;
                 });
-            if (consensus) selected=&first;
+            if (consensus) selected = &first;
         }
         if (!selected) return;
-        auto numeric=[](const std::wstring& value)->std::uint32_t {
-            if (value.empty() || value.size()>8) return 0;
-            std::uint32_t n=0;
-            for (auto c:value) { if (c<L'0' || c>L'9') return 0; n=n*10+static_cast<unsigned>(c-L'0'); }
+        auto numeric = [](const std::wstring& value) -> std::uint32_t {
+            if (value.empty() || value.size() > 8) return 0;
+            std::uint32_t n = 0;
+            for (auto c : value) { if (c < L'0' || c > L'9') return 0; n = n * 10 + static_cast<unsigned>(c - L'0'); }
             return n;
         };
-        out->selected=count(selected->index+1); out->depth=numeric(selected->bitDepth);
-        out->width=numeric(selected->width); out->height=numeric(selected->height);
-        out->pq=selected->pq;out->hlg=selected->hlg;out->dolbyVision=selected->dolbyVision;
-        out->encrypted|=selected->encrypted;
-        label(out->codec,selected->codec);label(out->transfer,selected->transfer);
-        label(out->primaries,selected->primaries);label(out->hdrFormat,selected->hdrFormat);
-        label(out->hdrProfile,selected->dolbyVisionProfile);label(out->hdrCompatibility,selected->hdrCompatibility);
-    } catch (...) { *out={}; }
+        out->selected = count(selected->index + 1); out->depth = numeric(selected->bitDepth);
+        out->width = numeric(selected->width); out->height = numeric(selected->height);
+        out->pq = selected->pq; out->hlg = selected->hlg; out->dolbyVision = selected->dolbyVision;
+        out->encrypted |= selected->encrypted;
+        label(out->codec, selected->codec); label(out->transfer, selected->transfer);
+        label(out->primaries, selected->primaries); label(out->hdrFormat, selected->hdrFormat);
+        label(out->hdrProfile, selected->dolbyVisionProfile); label(out->hdrCompatibility, selected->hdrCompatibility);
+    });
+    if (!status) *out = {};
 }
 
 std::uint64_t mp_file_duration(const wchar_t* runtime, const wchar_t* path) noexcept {
     if (!runtime || !*runtime || !path || !*path) return 0;
-    try {
+    return media::ffi::guard("mp_file_duration", [&]() -> std::uint64_t {
         media::ProbeBudget budget;
         const auto text = media::utf8(mediaProbe(runtime)->inspect(path, false, &budget, true).durationMilliseconds);
         double ms = 0;
@@ -951,12 +1027,12 @@ std::uint64_t mp_file_duration(const wchar_t* runtime, const wchar_t* path) noex
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
             !std::isfinite(ms) || ms < 1 || ms >= static_cast<double>(INT64_MAX)) return 0;
         return static_cast<std::uint64_t>(ms);
-    } catch (...) { return 0; }
+    }, std::uint64_t{0});
 }
 
 bool mp_library_folder(const wchar_t* root, bool audio, bool add, const wchar_t* path) noexcept {
     if (!root || !*root || !path || !*path) return false;
-    try {
+    return media::ffi::guard("mp_library_folder", [&]() -> bool {
         std::error_code error;
         if (add && !std::filesystem::is_directory(path, error)) return false;
         const ProfileLease lease(root);
@@ -965,14 +1041,14 @@ bool mp_library_folder(const wchar_t* root, bool audio, bool add, const wchar_t*
         if (add) store.addFolder(audio, path);
         else store.removeFolder(audio, path);
         return store.save();
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_commit_playback(const wchar_t* root, const wchar_t* opened, bool replaceQueue,
                         const wchar_t* const* paths, std::size_t count, bool* remembered) noexcept {
     if (!root || !*root || (opened && !*opened) || (count && (!paths || !replaceQueue)) ||
         count > media::Store::maxQueue) return false;
-    try {
+    return media::ffi::guard("mp_commit_playback", [&]() -> bool {
         const ProfileLease lease(root);
         media::Store store(root);
         if (!store.complete()) return false;
@@ -988,7 +1064,7 @@ bool mp_commit_playback(const wchar_t* root, const wchar_t* opened, bool replace
         if ((replaceQueue || add) && !store.save()) return false;
         if (remembered) *remembered = add;
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_write_queue(const wchar_t* root, const wchar_t* const* paths, std::size_t count) noexcept {
@@ -997,40 +1073,40 @@ bool mp_write_queue(const wchar_t* root, const wchar_t* const* paths, std::size_
 
 int mp_remember_recent(const wchar_t* root, int enabled) noexcept {
     if (!root || !*root || enabled < -1 || enabled > 1) return -1;
-    try {
+    return media::ffi::guard("mp_remember_recent", [&]() -> int {
         const ProfileLease lease(root, enabled != -1);
         media::Store store(root);
         if (!store.complete()) return -1;
         if (enabled != -1 && !store.setRememberRecent(enabled != 0)) return -1;
         return store.rememberRecent ? 1 : 0;
-    } catch (...) { return -1; }
+    }, -1);
 }
 
 bool mp_read_playlist(const wchar_t* file, HistoryVisitor visit, void* output) noexcept {
     if (!file || !*file || !visit) return false;
-    try {
+    return media::ffi::guard("mp_read_playlist", [&]() -> bool {
         std::vector<std::wstring> paths;
         std::wstring error;
         if (!media::readPlaylist(file, paths, error)) return false;
         for (const auto& path : paths) visit(output, path.data(), path.size());
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_create_playlist(const wchar_t* root, const wchar_t* title, HistoryVisitor visit, void* output) noexcept {
     if (!root || !*root || !title || !visit) return false;
-    try {
+    return media::ffi::guard("mp_create_playlist", [&]() -> bool {
         auto result = media::playlist_creation::createEmptyPlaylist(root, title);
         const auto text = result.ok ? result.path.wstring() : result.error;
         visit(output, text.data(), text.size());
         return result.ok;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_edit_playlist(const wchar_t* root, const wchar_t* path, const wchar_t* const* files,
                       std::size_t count, HistoryVisitor visit, void* output) noexcept {
     if (!root || !*root || !path || !*path || !files || !count || count > 10000 || !visit) return false;
-    try {
+    return media::ffi::guard("mp_edit_playlist", [&]() -> bool {
         using namespace media::playlist_creation;
         auto current = loadForEditing(root, path);
         if (!current.ok) {
@@ -1047,13 +1123,13 @@ bool mp_edit_playlist(const wchar_t* root, const wchar_t* path, const wchar_t* c
         auto saved = saveEntries(root, path, current.entries, current.revision);
         if (!saved.ok) visit(output, saved.error.data(), saved.error.size());
         return saved.ok;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_thumbnail(const wchar_t* file, std::uint32_t size,
                    BitmapRegionVisitor visit, void* output) noexcept {
     if (!file || !*file || size < 16 || size > 512 || !visit) return false;
-    try {
+    return media::ffi::guard("mp_thumbnail", [&]() -> bool {
         std::error_code error;
         if (!std::filesystem::is_regular_file(file, error)) return false;
         const auto result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1062,13 +1138,13 @@ bool mp_thumbnail(const wchar_t* file, std::uint32_t size,
             bool owned;
             ~Apartment() { if (owned) CoUninitialize(); }
         } apartment{SUCCEEDED(result)};
-        IShellItemImageFactory* factory = nullptr;
-        if (FAILED(SHCreateItemFromParsingName(file, nullptr, IID_PPV_ARGS(&factory)))) return false;
+        media::win32::ComPtr<IShellItemImageFactory> factory;
+        if (FAILED(SHCreateItemFromParsingName(file, nullptr, IID_PPV_ARGS(factory.put())))) return false;
         HBITMAP image = nullptr;
         const auto flags = static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT);
         const auto dimension = static_cast<LONG>(size);
         const auto status = factory->GetImage({dimension, dimension}, flags, &image);
-        factory->Release();
+        factory.reset();
         if (FAILED(status) || !image) return false;
         struct Bitmap {
             HBITMAP value;
@@ -1101,7 +1177,7 @@ bool mp_thumbnail(const wchar_t* file, std::uint32_t size,
         }
         visit(output, 0, 0, width, height, pixels.data(), pixels.size());
         return true;
-    } catch (...) { return false; }
+    }, false);
 }
 
 bool mp_parse_time(const wchar_t* text, double duration, double* seconds) noexcept {
@@ -1114,7 +1190,7 @@ bool mp_parse_time(const wchar_t* text, double duration, double* seconds) noexce
 
 bool mp_loop(Playback* player, std::uint32_t action, LoopMarkers* result) noexcept {
     if (!player || !result || player->closing) return false;
-    try {
+    return media::ffi::guard("mp_loop", [&]() -> bool {
         auto& loop = player->loop;
         auto& controller = player->controller;
         const auto generation = controller.generation();
@@ -1163,23 +1239,24 @@ bool mp_loop(Playback* player, std::uint32_t action, LoopMarkers* result) noexce
         }
         *result = {loop.start(), loop.end(), loop.hasA(), loop.active()};
         return accepted;
-    } catch (...) { return false; }
+    }, false);
 }
 
 void mp_shutdown(Playback* player) noexcept {
     if (player && !player->closing) {
         player->closing = true;
         player->controller.requestShutdown();
+        mp_wake_waiters(player);
     }
 }
 
 void mp_trace(Playback* player, const wchar_t* path) noexcept {
     if (!player || !path) return;
-    try {
+    media::ffi::guardVoid("mp_trace", [&] {
         auto trace = std::make_unique<GeometryTrace>();
         trace->path = path;
         player->trace = std::move(trace);
-    } catch (...) {}
+    });
 }
 
 void mp_trace_f11(Playback* player) noexcept {

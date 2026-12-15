@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace media::owned_cleanup {
 enum class WaitState { signaled, pending, failed };
@@ -11,6 +12,16 @@ constexpr WaitObservation classifyProcessWait(std::uint32_t status, std::uint32_
     if (status==0) return {WaitState::signaled,0};
     if (status==258) return {WaitState::pending,0};
     return {WaitState::failed,status==0xffffffffu?lastError:13u};
+}
+constexpr std::uint64_t saturatingAdd(std::uint64_t base, std::uint64_t delta) noexcept {
+    constexpr auto maxVal = (std::numeric_limits<std::uint64_t>::max)();
+    return delta > maxVal - base ? maxVal : base + delta;
+}
+constexpr std::uint32_t boundedBackoffMs(unsigned attempt, std::uint32_t baseMs = 1, std::uint32_t maxMs = 32) noexcept {
+    const unsigned shift = attempt > 10u ? 10u : attempt;
+    const std::uint64_t raw = std::uint64_t{baseMs ? baseMs : 1u} << shift;
+    const std::uint64_t cap = maxMs ? maxMs : 1u;
+    return static_cast<std::uint32_t>(raw > cap ? cap : raw);
 }
 struct TerminationObservation { bool accepted{}; std::uint32_t error{}; };
 enum class Reason { none, waitFailed, terminationFailed, exitPending };
@@ -42,7 +53,7 @@ Result step(State& state, Operations& operations, Budget budget = {}) {
     // cleanup must defer without terminating/releasing under the outer call.
     if (state.running) return {false, Reason::exitPending, 0};
     state.running=true;
-    struct RunningGuard { State& state; ~RunningGuard() { state.running=false; } } running{state};
+    struct RunningGuard { State& state; ~RunningGuard() noexcept { state.running=false; } } running{state};
     auto finish = [&](WaitObservation observed) -> Result {
         if (observed.state == WaitState::signaled) {
             operations.releaseOwnership();
@@ -57,7 +68,7 @@ Result step(State& state, Operations& operations, Budget budget = {}) {
         // Mark before native IPC, which may synchronously notify the controller.
         state.closeRequested = true;
         operations.requestClose();
-        observed = waitUntil(operations, operations.now() + budget.gracefulMs, budget.sliceMs);
+        observed = waitUntil(operations, saturatingAdd(operations.now(), budget.gracefulMs), budget.sliceMs);
         if (observed.state != WaitState::pending) return finish(observed);
     }
     TerminationObservation termination{true, 0};
@@ -65,7 +76,7 @@ Result step(State& state, Operations& operations, Budget budget = {}) {
         termination = operations.terminate();
         state.terminationAccepted = termination.accepted;
     }
-    observed = waitUntil(operations, operations.now() + (first ? budget.forcedMs : budget.retryMs), budget.sliceMs);
+    observed = waitUntil(operations, saturatingAdd(operations.now(), first ? budget.forcedMs : budget.retryMs), budget.sliceMs);
     if (observed.state != WaitState::pending) return finish(observed);
     return {false, termination.accepted ? Reason::exitPending : Reason::terminationFailed, termination.error};
 }

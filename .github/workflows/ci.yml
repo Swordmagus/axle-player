@@ -1,0 +1,129 @@
+name: Axle Player CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-core-cross-platform:
+    name: Rust axle_core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check axle_core
+        working-directory: native/axle_core
+        run: |
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+
+  rust-windows-checks:
+    name: Rust checks & clippy (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check playback_client
+        if: hashFiles('native/playback_client/Cargo.toml') != ''
+        working-directory: native/playback_client
+        run: |
+          cargo check --lib
+          cargo clippy --lib -- -D warnings
+      - name: Check ui_gpui unit tests
+        if: hashFiles('native/ui_gpui/Cargo.toml') != ''
+        working-directory: native/ui_gpui
+        run: |
+          cargo check --tests
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib
+
+  cpp-native-tests:
+    name: C++20 native unit & security tests (Windows LLVM-MinGW)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM-MinGW toolchain
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20250402/llvm-mingw-20250402-ucrt-x86_64.zip"
+          Invoke-WebRequest -Uri $url -OutFile llvm-mingw.zip
+          Expand-Archive -Path llvm-mingw.zip -DestinationPath C:\llvm-mingw-root
+          $bin = (Get-ChildItem C:\llvm-mingw-root -Directory | Select-Object -First 1).FullName + "\bin"
+          echo $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Run Test-NativeSources.ps1
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "native-tests-results"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File Test-NativeSources.ps1 -ResultsDirectory $results
+      - name: Verify PE exploit mitigations on compiled native binaries
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP "native-tests-results"
+          $exe = Join-Path $results "security_hardening_tests.exe"
+          $headers = llvm-readobj --file-headers $exe | Out-String
+          Write-Host $headers
+          foreach ($flag in @("IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE", "IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA", "IMAGE_DLL_CHARACTERISTICS_NX_COMPAT")) {
+            if ($headers -notmatch $flag) {
+              throw "Missing required PE mitigation flag: $flag"
+            }
+          }
+
+  python-tests:
+    name: Python test suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Discover and run Python tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s native/ui_gpui/tests -p "test_*.py" -v
+
+  security-audit-and-sbom:
+    name: Dependency vulnerability audit & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      - name: Run cargo audit across Rust crates
+        run: |
+          for lock in native/axle_core/Cargo.lock native/playback_client/Cargo.lock native/ui_gpui/Cargo.lock; do
+            if [ -f "$lock" ]; then
+              echo "Auditing $lock"
+              cargo audit --file "$lock"
+            fi
+          done
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: axle-player-sbom.cdx.json
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axle-player-sbom
+          path: axle-player-sbom.cdx.json
+          retention-days: 30

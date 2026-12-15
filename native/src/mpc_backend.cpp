@@ -3,10 +3,12 @@
 #endif
 #include "mpc_backend.h"
 #include "audio_reference.h"
+#include "ffi_guard.h"
 #include "mpc_backend_composition.h"
 #include "mpc_picture_clock.h"
 #include "mpc_video_tracks.h"
 #include "mpc_viewport_schedule.h"
+#include "win32_handle.h"
 #include <dwmapi.h>
 #include <objbase.h>
 #include "owned_process_cleanup.h"
@@ -132,11 +134,11 @@ std::vector<Track> tracks(const std::wstring& text,bool subtitles) {
     return result;
 }
 std::wstring windowsError(const wchar_t* context,DWORD code=GetLastError()) {
-    wchar_t* message=nullptr;
+    win32::UniqueLocalMem<wchar_t> message;
     FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER|FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr,code,0,reinterpret_cast<wchar_t*>(&message),0,nullptr);
+        nullptr,code,0,reinterpret_cast<wchar_t*>(message.put()),0,nullptr);
     std::wstring result=std::wstring(context)+L" ("+std::to_wstring(code)+L")";
-    if (message) { result+=L": "; result+=message; LocalFree(message); }
+    if (message) { result+=L": "; result+=message.get(); }
     return result;
 }
 
@@ -216,7 +218,7 @@ private:
     LayoutResult completedLayout_{};
     bool stopped_=false;
     std::atomic<std::uint64_t> seekEpoch_{1},positionEpoch_{0};
-    std::unique_ptr<void,decltype(&CloseHandle)> scrubIdle_{CreateEventW(nullptr,TRUE,TRUE,nullptr),&CloseHandle};
+    win32::UniqueHandle scrubIdle_{CreateEventW(nullptr,TRUE,TRUE,nullptr)};
     std::optional<std::wstring> scrubTarget_;
     std::thread thread_;
 
@@ -401,13 +403,13 @@ public:
 };
 
 class MpcProjectionTrace {
-    HANDLE file_=INVALID_HANDLE_VALUE;
+    win32::UniqueHandle file_;
     LARGE_INTEGER frequency_{};
     std::array<ULONGLONG,5> lastSample_{};
     unsigned count_=0;
 public:
     static std::unique_ptr<MpcProjectionTrace> fromEnvironment() noexcept {
-        try {
+        return ffi::guard("MpcProjectionTrace::fromEnvironment", [&]() -> std::unique_ptr<MpcProjectionTrace> {
             constexpr auto var=L"MEDIA_PLAYER_MPC_PROJECTION_TRACE_DIR";
             const DWORD length=GetEnvironmentVariableW(var,nullptr,0);
             if (!length || length>32768) return {};
@@ -420,19 +422,19 @@ public:
             LARGE_INTEGER start{};
             if (!QueryPerformanceCounter(&start) || !QueryPerformanceFrequency(&trace->frequency_)) return {};
             const auto path=directory/(L"mpc-projection-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(start.QuadPart)+L".jsonl");
-            trace->file_=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
-            if (trace->file_==INVALID_HANDLE_VALUE) return {};
+            trace->file_.reset(CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if (!trace->file_) return {};
             return trace;
-        } catch (...) { return {}; }
+        }, std::unique_ptr<MpcProjectionTrace>{});
     }
-    ~MpcProjectionTrace() { if (file_!=INVALID_HANDLE_VALUE) CloseHandle(file_); }
+    ~MpcProjectionTrace() = default;
     void sample(size_t slot,HWND controller,HWND player,HTHUMBNAIL handle,const RECT& dest,const RECT& source,
                 bool cropSource,bool visible,bool republish,DWORD flags,HRESULT hr,const char* event,bool cached=false) noexcept {
         if (count_>=512 || slot>=lastSample_.size()) return;
         const auto now=GetTickCount64();
         if (cached && now-lastSample_[slot]<1000) return;
         lastSample_[slot]=now;
-        try {
+        if (!ffi::guardVoid("MpcProjectionTrace::sample", [&] {
             FILETIME utc{};
             LARGE_INTEGER begin{},end{};
             QueryPerformanceCounter(&begin);
@@ -467,9 +469,9 @@ public:
             line<<"}\n";
             const auto payload=line.str();
             DWORD written=0;
-            if (!WriteFile(file_,payload.data(),static_cast<DWORD>(payload.size()),&written,nullptr) || written!=payload.size())
+            if (!WriteFile(file_.get(),payload.data(),static_cast<DWORD>(payload.size()),&written,nullptr) || written!=payload.size())
                 count_=512;
-        } catch (...) { count_=512; }
+        })) { count_=512; }
     }
 };
 
@@ -492,7 +494,8 @@ class MpcBackend final:public Backend {
         confirmedVideoTracks_.clear();
     }
     std::vector<Track> audio_,subtitles_;
-    HANDLE process_=nullptr,job_=nullptr;
+    HANDLE process_=nullptr;
+    win32::UniqueHandle job_;
     DWORD pid_=0;
     wchar_t pictureSession_[39]{};
     mpc_picture::Mapping pictureClock_;
@@ -554,7 +557,10 @@ class MpcBackend final:public Backend {
         if (!SetEvent(pictureClock_.wake())) cancelSteps(false);
     }
     HWND player_=nullptr,video_=nullptr,controller_=nullptr,cloakOwner_=nullptr,dialogOwner_=nullptr;
-    HWINEVENTHOOK dialogHook_=nullptr;
+    win32::UniqueWinEventHook dialogHook_;
+    win32::UniqueWinEventHook locationHook_;
+    bool layoutTimerArmed_=false;
+    bool layoutPostPending_=false;
     static constexpr wchar_t dialogContext[]=L"MediaPlayerProject.PrivateMpcDialogController";
     struct Projection {
         HTHUMBNAIL handle=nullptr;
@@ -734,13 +740,13 @@ class MpcBackend final:public Backend {
         if (FAILED(CoCreateGuid(&nonce)) || !StringFromGUID2(nonce,pictureSession_,39)) {
             error=L"Cannot create the MPC-HC session identity."; return false;
         }
-        LPWCH inherited=GetEnvironmentStringsW();
+        win32::UniqueEnvironmentBlock inherited(GetEnvironmentStringsW());
         if (!inherited) {error=windowsError(L"Cannot read the MPC-HC environment");return false;}
-        struct ReleaseEnvironment { LPWCH data; ~ReleaseEnvironment(){FreeEnvironmentStringsW(data);} } release{inherited};
         const std::wstring prefix=std::wstring(mpc_picture::sessionVariable)+L"=";
         std::vector<std::wstring> variables;
-        for (auto v=inherited; *v; v+=std::wcslen(v)+1)
+        for (auto v=inherited.get(); *v; v+=std::wcslen(v)+1)
             if (_wcsnicmp(v,prefix.c_str(),prefix.size())!=0) variables.emplace_back(v);
+        inherited.reset();
         variables.emplace_back(prefix+pictureSession_);
         std::sort(variables.begin(),variables.end(),[](auto const& a,auto const& b) {
             return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;
@@ -753,14 +759,15 @@ class MpcBackend final:public Backend {
             error=windowsError(L"Cannot start portable MPC-HC"); return false;
         }
         process_=process.hProcess;
+        win32::UniqueHandle childThread(process.hThread);
         pid_=process.dwProcessId;
         pictureClock_.attach(pid_,true,pictureSession_);
         if (!pictureClock_.get())
             OutputDebugStringW(L"MPC-HC picture clock is unavailable. Playback and native frame stepping remain available.\n");
         cleanup_={};
-        job_=CreateJobObjectW(nullptr,nullptr);
+        job_.reset(CreateJobObjectW(nullptr,nullptr));
         const auto abandonLaunch=[&](const wchar_t* operation,DWORD code) {
-            CloseHandle(process.hThread);
+            childThread.reset();
             TerminateProcess(process_,ERROR_PROCESS_ABORTED);
             if (WaitForSingleObject(process_,1000)==WAIT_OBJECT_0) releaseHandles();
             error=windowsError(operation,code);
@@ -769,16 +776,15 @@ class MpcBackend final:public Backend {
         if (!job_) return abandonLaunch(L"Cannot create the private MPC-HC process job",GetLastError());
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job_,JobObjectExtendedLimitInformation,&limits,sizeof(limits)) ||
-            !AssignProcessToJobObject(job_,process_)) {
+        if (!SetInformationJobObject(job_.get(),JobObjectExtendedLimitInformation,&limits,sizeof(limits)) ||
+            !AssignProcessToJobObject(job_.get(),process_)) {
             const auto reason=GetLastError();
-            CloseHandle(job_);
-            job_=nullptr;
+            job_.reset();
             return abandonLaunch(L"Cannot bind the MPC-HC process to its private job",reason);
         }
-        if (ResumeThread(process.hThread)==DWORD(-1))
+        if (ResumeThread(childThread.get())==DWORD(-1))
             return abandonLaunch(L"Cannot resume the owned MPC-HC process",GetLastError());
-        CloseHandle(process.hThread);
+        childThread.reset();
         started_=GetTickCount64();
         shuttingDown_=false;
         return true;
@@ -795,7 +801,7 @@ class MpcBackend final:public Backend {
         const HWND anchor=pid==GetCurrentProcessId()?frame:GetWindow(frame,GW_OWNER);
         if (!anchor || !GetWindowThreadProcessId(anchor,&pid) || pid!=GetCurrentProcessId()) return;
         auto* self=static_cast<MpcBackend*>(GetPropW(anchor,dialogContext));
-        if (!self || self->dialogHook_!=hook || self->shuttingDown_ || self->state_.status==Status::error ||
+        if (!self || self->dialogHook_.get()!=hook || self->shuttingDown_ || self->state_.status==Status::error ||
             (frame!=self->player_ && frame!=self->cloakOwner_) ||
             !self->ownFrame()) return;
         if (!GetWindowThreadProcessId(dialog,&pid) || pid!=self->pid_ || !IsWindow(self->controller_)) return;
@@ -1048,16 +1054,38 @@ class MpcBackend final:public Backend {
         }
         return true;
     }
+    static void CALLBACK locationChanged(HWINEVENTHOOK hook,DWORD,HWND hwnd,LONG object,LONG child,DWORD,DWORD) {
+        if (object!=OBJID_WINDOW || child!=CHILDID_SELF || !hwnd) return;
+        const HWND owner=GetWindow(hwnd,GW_OWNER);
+        if (!owner) return;
+        auto* self=static_cast<MpcBackend*>(GetPropW(owner,dialogContext));
+        if (!self || self->locationHook_.get()!=hook || hwnd!=self->player_ ||
+            self->shuttingDown_ || !self->observingLayout_ || !self->cloakOwner_) return;
+        if (!self->layoutPostPending_) {
+            self->layoutPostPending_=true;
+            if (!PostMessageW(self->cloakOwner_,sourceLayoutCompleteMessage,0,0)) {
+                self->layoutPostPending_=false;
+            }
+        }
+    }
+    void cancelOneShotLayoutTimer() noexcept {
+        if (layoutTimerArmed_ && cloakOwner_) KillTimer(cloakOwner_,layoutTimer);
+        layoutTimerArmed_=false;
+    }
+    void armOneShotLayoutDeadline(DWORD delayMs) noexcept {
+        if (!cloakOwner_ || !observingLayout_) return;
+        cancelOneShotLayoutTimer();
+        layoutTimerArmed_=SetTimer(cloakOwner_,layoutTimer,std::max<DWORD>(16u,delayMs),observeLayout)!=0;
+    }
     void stopObservingLayout() {
-        if (observingLayout_) KillTimer(cloakOwner_,layoutTimer);
+        cancelOneShotLayoutTimer();
         observingLayout_=false;
+        layoutPostPending_=false;
     }
     void detachPresentationOwner() noexcept {
         stopObservingLayout();
-        if (dialogHook_) {
-            UnhookWinEvent(dialogHook_);
-            dialogHook_=nullptr;
-        }
+        locationHook_.reset();
+        dialogHook_.reset();
         if (dialogOwner_) {
             DestroyWindow(dialogOwner_);
             dialogOwner_=nullptr;
@@ -1069,10 +1097,30 @@ class MpcBackend final:public Backend {
         }
     }
     void observeNextLayout() {
-        if (observingLayout_) return;
-        layoutStarted_=GetTickCount64();
-        observingLayout_=SetTimer(cloakOwner_,layoutTimer,40,observeLayout)!=0;
-        if (!observingLayout_) fail(windowsError(L"Cannot observe the MPC-HC video viewport"));
+        if (!cloakOwner_) return;
+        if (!observingLayout_) {
+            layoutStarted_=GetTickCount64();
+            observingLayout_=true;
+        }
+        // Event-driven layout sync via SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)
+        // (BUG-020). Replaces continuous 40 ms SetTimer polling; only arms a
+        // single one-shot deadline timer when a settle/startup timeout is pending.
+        if (!locationHook_ && ownFrame()) {
+            locationHook_.reset(SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,locationChanged,
+                pid_,GetWindowThreadProcessId(player_,nullptr),WINEVENT_OUTOFCONTEXT));
+        }
+        const auto now=GetTickCount64();
+        if (viewportSchedule_.settling(now)) {
+            armOneShotLayoutDeadline(90);
+        } else if (firstPresentation_) {
+            const ULONGLONG elapsed=now-*firstPresentation_;
+            armOneShotLayoutDeadline(elapsed>=1500 ? 16u : static_cast<DWORD>(1500-elapsed));
+        } else if (!embedded_ || !locationHook_) {
+            armOneShotLayoutDeadline(200);
+        } else {
+            cancelOneShotLayoutTimer();
+        }
     }
     void clearPresentation() {
         stopObservingLayout();
@@ -1088,9 +1136,11 @@ class MpcBackend final:public Backend {
             part={};
         }
     }
-    static void CALLBACK observeLayout(HWND anchor,UINT,UINT_PTR,DWORD) {
+    static void CALLBACK observeLayout(HWND anchor,UINT,UINT_PTR timerId,DWORD) {
         auto* self=static_cast<MpcBackend*>(GetPropW(anchor,dialogContext));
         if (!self || anchor!=self->cloakOwner_ || !self->observingLayout_ || self->shuttingDown_) return;
+        if (timerId==layoutTimer) self->cancelOneShotLayoutTimer();
+        self->layoutPostPending_=false;
         bool ready=false;
         const auto now=GetTickCount64();
         const bool republish=self->viewportSchedule_.takePublication(now);
@@ -1108,8 +1158,11 @@ class MpcBackend final:public Backend {
                 }
             }
             if ((!republish && !newSource) || self->projectViewport(self->sourceClient_,republish)) {
-                if (self->viewportSchedule_.holdingSource() && !self->viewportSchedule_.settling(now))
+                if (self->viewportSchedule_.holdingSource() && !self->viewportSchedule_.settling(now)) {
                     self->stopObservingLayout();
+                } else if (self->viewportSchedule_.settling(now)) {
+                    self->armOneShotLayoutDeadline(90);
+                }
                 return;
             }
         } else {
@@ -1222,9 +1275,11 @@ class MpcBackend final:public Backend {
             fail(windowsError(L"Cannot bind the MPC-HC presentation owner",code));
             return false;
         }
-        dialogHook_=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,showDialog,
-            pid_,GetWindowThreadProcessId(player_,nullptr),WINEVENT_OUTOFCONTEXT);
+        dialogHook_.reset(SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,showDialog,
+            pid_,GetWindowThreadProcessId(player_,nullptr),WINEVENT_OUTOFCONTEXT));
         if (!dialogHook_) OutputDebugStringW(L"Cannot observe private MPC-HC settings dialogs.\n");
+        locationHook_.reset(SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,locationChanged,
+            pid_,GetWindowThreadProcessId(player_,nullptr),WINEVENT_OUTOFCONTEXT));
         const BOOL cloak=TRUE;
         const auto cloakResult=DwmSetWindowAttribute(cloakOwner_,DWMWA_CLOAK,&cloak,sizeof(cloak));
         if (FAILED(cloakResult)) {
@@ -1306,8 +1361,8 @@ class MpcBackend final:public Backend {
         detachPresentationOwner();
         statusChannel_.reset();
         if (process_) CloseHandle(process_);
-        if (job_) CloseHandle(job_);
-        process_=job_=nullptr;
+        process_=nullptr;
+        job_.reset();
         cancelSteps(); pictureClock_.reset();
         if (compositionReady_) CloseHandle(compositionReady_);
         compositionReady_=nullptr;
@@ -1326,7 +1381,7 @@ class MpcBackend final:public Backend {
             if (owner.ownFrame()) PostMessageW(owner.player_,WM_CLOSE,0,0);
         }
         owned_cleanup::TerminationObservation terminate() const {
-            const BOOL accepted=owner.job_?TerminateJobObject(owner.job_,0):TerminateProcess(owner.process_,0);
+            const BOOL accepted=owner.job_?TerminateJobObject(owner.job_.get(),0):TerminateProcess(owner.process_,0);
             return {accepted!=FALSE,accepted?0:GetLastError()};
         }
         owned_cleanup::WaitObservation serviceSynchronousMessages(std::uint32_t milliseconds) const {
@@ -1350,17 +1405,17 @@ public:
     MpcBackend(std::filesystem::path runtime,std::filesystem::path config)
         :runtime_(std::move(runtime)),config_(std::move(config)),executable_(runtime_/L"mpc-hc64.exe") {}
     ~MpcBackend() override {
-        try { shutdown(); }
-        catch (...) { OutputDebugStringW(L"MPC-HC needed final termination after a cleanup exception.\n"); }
+        if (!ffi::guardVoid("MpcBackend::~MpcBackend", [this] { shutdown(); })) {
+            OutputDebugStringW(L"MPC-HC needed final termination after a cleanup exception.\n");
+        }
         // Explicit shutdown retains an unconfirmed process for retry. A
         // destructor has no next poll, so retire the exact child and detach
         // callbacks before this object and its status channel are destroyed.
         shuttingDown_=true;
         if (statusChannel_) statusChannel_->stop();
         if (job_) {
-            TerminateJobObject(job_,ERROR_PROCESS_ABORTED);
-            CloseHandle(job_);
-            job_=nullptr;
+            TerminateJobObject(job_.get(),ERROR_PROCESS_ABORTED);
+            job_.reset();
         }
         if (process_ && WaitForSingleObject(process_,0)!=WAIT_OBJECT_0)
             TerminateProcess(process_,ERROR_PROCESS_ABORTED);

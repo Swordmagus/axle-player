@@ -199,6 +199,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "axle_core"
+version = "0.1.0"
+
+[[package]]
 name = "backtrace"
 version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1416,6 +1420,9 @@ dependencies = [
 [[package]]
 name = "media-player-client"
 version = "0.1.0"
+dependencies = [
+ "axle_core",
+]
 
 [[package]]
 name = "media-player-gpui"

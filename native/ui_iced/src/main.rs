@@ -284,7 +284,12 @@ impl Probe {
             Message::Handle(Some(hwnd)) => {
                 if self.session.is_none() {
                     match Session::open(hwnd, &self.options) {
-                        Ok(session) => self.session = Some(Rc::new(session)),
+                        Ok(session) => {
+                            self.session = Some(Rc::new(session));
+                            if let Err(e) = self.refresh() {
+                                self.fail(e);
+                            }
+                        }
                         Err(e) => self.fail(e),
                     }
                 }
@@ -372,6 +377,8 @@ impl Probe {
             }
             if !accepted {
                 self.fail(format!("Playback rejected {action:?}"));
+            } else if let Err(e) = self.refresh() {
+                self.fail(e);
             }
         }
     }
@@ -416,8 +423,50 @@ impl Probe {
     }
 }
 
-fn timer(animating: &bool) -> impl iced::futures::Stream<Item = Message> + use<> {
-    let interval = Duration::from_millis(if *animating { 12 } else { 33 });
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum PollMode {
+    Suspended,
+    HiddenPlaying,
+    Active,
+    Animating,
+}
+
+fn poll_mode(
+    has_session: bool,
+    playback: &PlaybackState,
+    chrome: &ChromeFrame,
+    scrubbing: bool,
+    needs_captions: bool,
+) -> PollMode {
+    if !has_session || playback.retired() {
+        return PollMode::Suspended;
+    }
+    if chrome.animating() {
+        return PollMode::Animating;
+    }
+    if playback.opening() || scrubbing {
+        return PollMode::Active;
+    }
+    if playback.playing() {
+        if chrome.opacity > 0.0 || needs_captions {
+            PollMode::Active
+        } else {
+            PollMode::HiddenPlaying
+        }
+    } else {
+        // Paused, ended, failed, or idle with settled controls: suspend timer to 0 Hz.
+        // User input (keyboard, pointer, resize) immediately wakes update() via iced::event.
+        PollMode::Suspended
+    }
+}
+
+fn timer(mode: &PollMode) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let interval = match mode {
+        PollMode::Animating => Duration::from_millis(12),
+        PollMode::Active => Duration::from_millis(33),
+        PollMode::HiddenPlaying => Duration::from_millis(250),
+        PollMode::Suspended => Duration::from_secs(3600),
+    };
     let (mut tx, rx) = iced::futures::channel::mpsc::channel(1);
     thread::spawn(move || {
         loop {
@@ -471,11 +520,15 @@ fn subscription(probe: &Probe) -> Subscription<Message> {
         }
         _ => None,
     });
-    if probe.session.is_some() {
-        Subscription::batch([
-            events,
-            Subscription::run_with(probe.chrome.animating(), timer),
-        ])
+    let mode = poll_mode(
+        probe.session.is_some(),
+        &probe.playback,
+        &probe.chrome,
+        probe.scrub.is_some(),
+        probe.options.engine == Engine::MpcNative,
+    );
+    if mode != PollMode::Suspended {
+        Subscription::batch([events, Subscription::run_with(mode, timer)])
     } else {
         events
     }
@@ -564,4 +617,18 @@ fn shortcuts_honor_repeat_and_widget_capture() {
         Some(Message::Forward)
     );
     assert!(shortcut(Key::Named(Named::ArrowDown), true, Captured).is_none());
+}
+
+#[test]
+fn idle_and_paused_iced_sessions_suspend_polling() {
+    let idle = PlaybackState::default();
+    let settled = ChromeFrame::default();
+    assert_eq!(
+        poll_mode(false, &idle, &settled, false, false),
+        PollMode::Suspended
+    );
+    assert_eq!(
+        poll_mode(true, &idle, &settled, false, false),
+        PollMode::Suspended
+    );
 }

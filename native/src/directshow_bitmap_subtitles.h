@@ -21,6 +21,7 @@ extern "C" {
 namespace media::bitmap_subtitles {
 inline constexpr GUID pgs{0x04eba53e,0x9330,0x436c,{0x91,0x33,0x55,0x3e,0xc8,0x70,0x31,0xdc}};
 inline constexpr GUID vobSub{0xf7239e31,0x9599,0x4e43,{0x8d,0xd5,0xfb,0xaf,0x75,0xcf,0x37,0xf1}};
+inline constexpr GUID dvbSub{0x34ffcbc3,0xd5b3,0x4171,{0x90,0x02,0xd4,0xc6,0x03,0xa1,0x69,0x7f}};
 inline constexpr GUID subtitleInfo{0xa33d2f7d,0x96bc,0x4337,{0xb2,0x3b,0xa8,0xb9,0xfb,0xc2,0x95,0xe9}};
 
 struct Region {
@@ -34,26 +35,32 @@ struct Picture {
     std::vector<Region> regions;
 };
 
-// Keep the decoder's one-byte palette indices in the timeline. Only a newly
-// visible picture needs BGRA. The bridge consumes the expanded copy immediately.
+// Keep the decoder's one-byte palette indices tightly cropped to the visible
+// non-transparent dirty rect in the timeline. Only a newly visible picture
+// expands to BGRA, and the bridge consumes that transient copy immediately.
 class IndexedPicture {
     struct IndexedRegion {
         std::uint32_t x, y, width, height;
-        std::array<std::uint32_t, 256> palette{};
+        std::vector<std::uint32_t> palette;
         std::vector<std::uint8_t> indices;
     };
     std::vector<IndexedRegion> regions_;
     std::size_t pixels_{};
+    std::size_t bytes_{};
 
 public:
     Picture header;
-    static constexpr std::size_t maxPixels = 4096u * 2304u;
+    // Cap total cropped visible pixels per cue to 2 MiB indexed (8 MiB max BGRA
+    // transient expansion) instead of allowing 37.7 MB full-frame 4K expansion.
+    static constexpr std::size_t maxPixels = 2u * 1024u * 1024u;
     static constexpr std::size_t maxRegions = 32;
 
     IndexedPicture(std::uint32_t width, std::uint32_t height)
         : header{0, width, height, {}} {}
 
     std::size_t pixels() const noexcept { return pixels_; }
+    std::size_t memoryBytes() const noexcept { return bytes_; }
+    bool empty() const noexcept { return pixels_ == 0; }
     bool append(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
                 const std::uint8_t* indices, std::size_t stride,
                 const std::uint8_t* palette, unsigned colors) {
@@ -63,14 +70,43 @@ public:
             width > header.width - x || height > header.height - y ||
             regions_.size() >= maxRegions ||
             stride > static_cast<std::size_t>(PTRDIFF_MAX) / height) return false;
-        const auto count = static_cast<std::size_t>(width) * height;
+
+        // Palette bytes include alpha (BGRA little-endian: alpha in bits 24..31).
+        // Unused slots stay 0 (transparent), matching invalid index handling.
+        std::array<std::uint32_t, 256> fullPalette{};
+        std::memcpy(fullPalette.data(), palette, colors * sizeof(std::uint32_t));
+
+        // Crop strictly to the tight non-transparent bounding box before allocating
+        // so full-frame 1080p/4K PGS/DVD/DVB bitmaps never waste megabytes on empty margin.
+        std::uint32_t minX = width, maxX = 0;
+        std::uint32_t minY = height, maxY = 0;
+        for (std::uint32_t row = 0; row < height; ++row) {
+            const auto* srcRow = indices + static_cast<std::size_t>(row) * stride;
+            for (std::uint32_t col = 0; col < width; ++col) {
+                if ((fullPalette[srcRow[col]] & 0xFF000000u) != 0u) {
+                    if (col < minX) minX = col;
+                    if (col > maxX) maxX = col;
+                    if (row < minY) minY = row;
+                    if (row > maxY) maxY = row;
+                }
+            }
+        }
+        if (minX > maxX || minY > maxY) return true;
+
+        const std::uint32_t cropW = maxX - minX + 1;
+        const std::uint32_t cropH = maxY - minY + 1;
+        const auto count = static_cast<std::size_t>(cropW) * cropH;
         if (count > maxPixels - pixels_) return false;
-        IndexedRegion region{x, y, width, height, {}, std::vector<std::uint8_t>(count)};
-        // Palette bytes include alpha. Unused slots stay transparent, matching
-        // the old zero-initialized BGRA destination for invalid indices.
-        std::memcpy(region.palette.data(), palette, colors * sizeof(std::uint32_t));
-        for (std::size_t row = 0; row < height; ++row)
-            std::memcpy(region.indices.data() + row * width, indices + row * stride, width);
+
+        IndexedRegion region{x + minX, y + minY, cropW, cropH, {}, std::vector<std::uint8_t>(count)};
+        region.palette.assign(fullPalette.begin(), fullPalette.begin() + colors);
+        for (std::uint32_t row = 0; row < cropH; ++row) {
+            std::memcpy(
+                region.indices.data() + static_cast<std::size_t>(row) * cropW,
+                indices + static_cast<std::size_t>(minY + row) * stride + minX,
+                cropW);
+        }
+        bytes_ += count + region.palette.size() * sizeof(std::uint32_t);
         regions_.push_back(std::move(region));
         pixels_ += count;
         return true;
@@ -82,7 +118,10 @@ public:
         for (const auto& src : regions_) {
             Region region{src.x, src.y, src.width, src.height, {}};
             region.bgra.reserve(src.indices.size());
-            for (auto index : src.indices) region.bgra.push_back(src.palette[index]);
+            const auto paletteSize = src.palette.size();
+            for (auto index : src.indices) {
+                region.bgra.push_back(index < paletteSize ? src.palette[index] : 0u);
+            }
             result->regions.push_back(std::move(region));
         }
         return result;
@@ -97,7 +136,7 @@ struct Display {
 
 inline bool supports(const GUID& subtype) {
 #ifdef MEDIA_GPUI_BITMAP_SUBTITLES
-    return subtype == pgs || subtype == vobSub;
+    return subtype == pgs || subtype == vobSub || subtype == dvbSub;
 #else
     return false;
 #endif
@@ -184,7 +223,11 @@ public:
         reset();
         if (!supports(media.subtype)) return true;
         if (!load()) return false;
-        const auto id = media.subtype == pgs ? AV_CODEC_ID_HDMV_PGS_SUBTITLE : AV_CODEC_ID_DVD_SUBTITLE;
+        const auto id = media.subtype == pgs
+            ? AV_CODEC_ID_HDMV_PGS_SUBTITLE
+            : media.subtype == dvbSub
+                ? AV_CODEC_ID_DVB_SUBTITLE
+                : AV_CODEC_ID_DVD_SUBTITLE;
         const auto* codec = find_(id);
         if (!codec || !(context_ = create_(codec))) return false;
         context_->pkt_timebase = {1, 10000000};

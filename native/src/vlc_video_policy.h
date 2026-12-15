@@ -9,6 +9,7 @@ namespace media::vlc_video {
 struct Display {
     bool hardwareCandidate = false;
     bool superResolution = false;
+    bool d3d11Display = false;
 };
 
 inline Display display(HWND video) noexcept {
@@ -23,9 +24,9 @@ inline Display display(HWND video) noexcept {
         if (!EnumDisplayDevicesW(nullptr, i, &device, 0)) break;
         if (_wcsicmp(device.DeviceName, info.szDevice)) continue;
         if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
-            (device.StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE)) ||
-            !rtx::supportedModel(device.DeviceString)) return {};
-        return {true, rtx::driverConsent(device)};
+            (device.StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE))) return {};
+        const bool rtxModel = rtx::supportedModel(device.DeviceString);
+        return {rtxModel, rtxModel && rtx::driverConsent(device), true};
     }
     return {};
 }
@@ -37,6 +38,35 @@ inline Display display(HWND video) noexcept {
 inline bool compactTransport(std::wstring_view path, bool local, Display output) noexcept {
     return local && output.hardwareCandidate && path.size() > 5 &&
            CompareStringOrdinal(path.data()+path.size()-5, 5, L".m2ts", 5, TRUE) == CSTR_EQUAL;
+}
+
+// Broadened bounded-memory playback policy across all local hardware-decoded
+// media (BUG-001). Preserves full HDR/Dolby Audio accuracy and RTX VSR toggle
+// without altering installed VLC preferences or NVIDIA driver settings.
+struct MemoryPolicy {
+    const char* hwAccel = "--avcodec-hw=any";
+    const char* avcodecThreads = nullptr;
+    const char* fileCaching = "--file-caching=150";
+    const char* networkCaching = "--network-caching=500";
+    bool dropLateFrames = true;
+    bool skipFrames = true;
+};
+
+inline MemoryPolicy memoryPolicy(std::wstring_view path, bool local, bool isDiscOrCapture, Display output) noexcept {
+    MemoryPolicy policy{};
+    const bool localFile = local && !isDiscOrCapture;
+    if (localFile && (output.d3d11Display || output.hardwareCandidate)) {
+        policy.hwAccel = "--avcodec-hw=d3d11va";
+        policy.avcodecThreads = "--avcodec-threads=1";
+        policy.fileCaching = "--file-caching=100";
+    } else if (localFile || compactTransport(path, local, output)) {
+        policy.avcodecThreads = "--avcodec-threads=2";
+    }
+    if (isDiscOrCapture) {
+        policy.dropLateFrames = false;
+        policy.skipFrames = false;
+    }
+    return policy;
 }
 
 // The bundled VLC 3 D3D11 output has no public upscaler getter. A request

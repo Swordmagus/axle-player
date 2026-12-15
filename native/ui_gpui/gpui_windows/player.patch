@@ -1,5 +1,5 @@
 diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
-index 754a975..67bb2ae 100644
+index 05a7b9b..4b104d1 100644
 --- a/crates/gpui/src/elements/div.rs
 +++ b/crates/gpui/src/elements/div.rs
 @@ -1437,6 +1437,12 @@ pub trait StatefulInteractiveElement: InteractiveElement {
@@ -50,7 +50,7 @@ index 754a975..67bb2ae 100644
          assert_eq!(node.value(), Some("15"));
          assert_eq!(node.placeholder(), Some("Search"));
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index ae10f6d..2bc7d67 100644
+index 9038f6f..7592f75 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -1371,6 +1371,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -68,7 +68,7 @@ index ae10f6d..2bc7d67 100644
  
      /// Adds a platform view beneath the window's rendered content, hidden
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 0ff98bb..ae81c4a 100644
+index 29cc14f..3cac7fd 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -2302,13 +2302,15 @@ impl Window {
@@ -91,7 +91,7 @@ index 0ff98bb..ae81c4a 100644
                              }
                          }
 diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
-index 83e2d2d..038f17b 100644
+index 7159f04..b193558 100644
 --- a/crates/gpui_windows/Cargo.toml
 +++ b/crates/gpui_windows/Cargo.toml
 @@ -60,6 +60,7 @@ windows = { workspace = true, features = [
@@ -103,7 +103,7 @@ index 83e2d2d..038f17b 100644
      "Win32_UI_HiDpi",
      "Win32_UI_Input_Ime",
 diff --git a/crates/gpui_windows/build.rs b/crates/gpui_windows/build.rs
-index 4b5c3d6..cca572b 100644
+index 09b548f..c722a39 100644
 --- a/crates/gpui_windows/build.rs
 +++ b/crates/gpui_windows/build.rs
 @@ -5,6 +5,40 @@ fn main() {
@@ -147,8 +147,261 @@ index 4b5c3d6..cca572b 100644
          // Compile HLSL shaders
          #[cfg(not(debug_assertions))]
          compile_shaders();
+diff --git a/crates/gpui_windows/src/direct_write.rs b/crates/gpui_windows/src/direct_write.rs
+index 7c2b79c..a5db449 100644
+--- a/crates/gpui_windows/src/direct_write.rs
++++ b/crates/gpui_windows/src/direct_write.rs
+@@ -29,7 +29,9 @@ struct FontInfo {
+     font_family_h: HSTRING,
+     font_face: IDWriteFontFace3,
+     features: IDWriteTypography,
++    fallback_spec: Option<FontFallbacks>,
+     fallbacks: Option<IDWriteFontFallback>,
++    fallbacks_resolved: bool,
+     font_collection: IDWriteFontCollection1,
+ }
+ 
+@@ -60,10 +62,11 @@ impl Drop for DirectWriteComponents {
+ 
+ struct DirectWriteState {
+     system_font_collection: IDWriteFontCollection1,
+-    custom_font_collection: IDWriteFontCollection1,
++    custom_font_collection: Option<IDWriteFontCollection1>,
+     fonts: Vec<FontInfo>,
+     font_to_font_id: HashMap<Font, FontId>,
+     font_info_cache: HashMap<usize, FontId>,
++    fallback_cache: HashMap<FontFallbacks, Option<IDWriteFontFallback>>,
+     layout_line_scratch: Vec<u16>,
+ }
+ 
+@@ -100,21 +103,15 @@ impl DirectWriteTextSystem {
+                 .GetSystemFontCollection(false, &mut result, false)?;
+             result.context("Failed to get system font collection")?
+         };
+-        let custom_font_set = unsafe { components.builder.CreateFontSet()? };
+-        let custom_font_collection = unsafe {
+-            components
+-                .factory
+-                .CreateFontCollectionFromFontSet(&custom_font_set)?
+-        };
+-
+         Ok(Self {
+             components,
+             state: RwLock::new(DirectWriteState {
+                 system_font_collection,
+-                custom_font_collection,
++                custom_font_collection: None,
+                 fonts: Vec::new(),
+                 font_to_font_id: HashMap::default(),
+                 font_info_cache: HashMap::default(),
++                fallback_cache: HashMap::default(),
+                 layout_line_scratch: Vec::new(),
+             }),
+         })
+@@ -205,14 +202,16 @@ impl DirectWriteState {
+         font: &Font,
+     ) -> Option<FontId> {
+         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
+-            let info = [&this.custom_font_collection, &this.system_font_collection]
++            let info = this
++                .custom_font_collection
++                .as_ref()
+                 .into_iter()
++                .chain(std::iter::once(&this.system_font_collection))
+                 .find_map(|font_collection| unsafe {
+                     DirectWriteState::make_font_from_font_collection(
+                         font,
+                         font_collection,
+                         &components.factory,
+-                        &this.system_font_collection,
+                         &components.system_ui_font_name,
+                     )
+                 })?;
+@@ -250,6 +249,9 @@ impl DirectWriteState {
+         components: &DirectWriteComponents,
+         fonts: Vec<Cow<'static, [u8]>>,
+     ) -> Result<()> {
++        if fonts.is_empty() {
++            return Ok(());
++        }
+         for font_data in fonts {
+             match font_data {
+                 Cow::Borrowed(data) => unsafe {
+@@ -278,7 +280,7 @@ impl DirectWriteState {
+         }
+         let set = unsafe { components.builder.CreateFontSet()? };
+         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
+-        self.custom_font_collection = collection;
++        self.custom_font_collection = Some(collection);
+ 
+         Ok(())
+     }
+@@ -360,7 +362,6 @@ impl DirectWriteState {
+         }: &Font,
+         collection: &IDWriteFontCollection1,
+         factory: &IDWriteFactory5,
+-        system_font_collection: &IDWriteFontCollection1,
+         system_ui_font_name: &SharedString,
+     ) -> Option<FontInfo> {
+         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
+@@ -388,16 +389,19 @@ impl DirectWriteState {
+                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                 let direct_write_features =
+                     unsafe { Self::generate_font_features(factory, features).log_err()? };
+-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
+-                        .log_err()
+-                        .flatten()
+-                });
++                // Defer DirectWrite fallback font-face loading until a shaped line actually
++                // contains a codepoint missing from the primary font face.
++                let fallback_spec = fallbacks
++                    .as_ref()
++                    .filter(|list| !list.fallback_list().is_empty())
++                    .cloned();
+                 let font_info = FontInfo {
+                     font_family_h: font_family_h.clone(),
+                     font_face,
+                     features: direct_write_features,
+-                    fallbacks,
++                    fallback_spec,
++                    fallbacks: None,
++                    fallbacks_resolved: false,
+                     font_collection: collection.clone(),
+                 };
+                 Some(font_info)
+@@ -409,6 +413,61 @@ impl DirectWriteState {
+         None
+     }
+ 
++    fn font_needs_fallback(font_face: &IDWriteFontFace3, text: &str) -> bool {
++        for ch in text.chars() {
++            if ch.is_control() {
++                continue;
++            }
++            let codepoint = ch as u32;
++            let mut glyph_index = 0u16;
++            // SAFETY: Both pointers reference valid 1-element locals matching `glyphcount = 1`.
++            let ok = unsafe {
++                font_face.GetGlyphIndices(&raw const codepoint, 1, &raw mut glyph_index)
++            }
++            .is_ok();
++            if !ok || glyph_index == 0 {
++                return true;
++            }
++        }
++        false
++    }
++
++    fn resolve_fallbacks_if_needed(
++        &mut self,
++        font_index: usize,
++        text: &str,
++        components: &DirectWriteComponents,
++    ) {
++        let needs_resolution = {
++            let info = &self.fonts[font_index];
++            !info.fallbacks_resolved
++                && info.fallback_spec.is_some()
++                && Self::font_needs_fallback(&info.font_face, text)
++        };
++        if !needs_resolution {
++            return;
++        }
++        let Some(spec) = self.fonts[font_index].fallback_spec.clone() else {
++            return;
++        };
++        let resolved = if let Some(cached) = self.fallback_cache.get(&spec) {
++            cached.clone()
++        } else {
++            let built = Self::generate_font_fallbacks(
++                &spec,
++                &components.factory,
++                &self.system_font_collection,
++            )
++            .log_err()
++            .flatten();
++            self.fallback_cache.insert(spec, built.clone());
++            built
++        };
++        let info = &mut self.fonts[font_index];
++        info.fallbacks = resolved;
++        info.fallbacks_resolved = true;
++    }
++
+     fn layout_line(
+         &mut self,
+         components: &DirectWriteComponents,
+@@ -489,6 +548,8 @@ impl DirectWriteState {
+                 ..Default::default()
+             });
+         }
++        let first_font_index = font_runs[0].font_id.0;
++        self.resolve_fallbacks_if_needed(first_font_index, text, components);
+         unsafe {
+             self.layout_line_scratch.clear();
+             self.layout_line_scratch.extend(text.encode_utf16());
+@@ -573,21 +634,27 @@ impl DirectWriteState {
+             }
+ 
+             let mut runs = Vec::new();
+-            let mut renderer_context = RendererContext {
+-                text_system: self,
+-                components,
+-                index_converter: StringIndexConverter::new(text),
+-                runs: &mut runs,
+-                layout: &text_layout,
+-                width: 0.0,
++            let width = {
++                let mut renderer_context = RendererContext {
++                    text_system: self,
++                    components,
++                    index_converter: StringIndexConverter::new(text),
++                    runs: &mut runs,
++                    layout: &text_layout,
++                    width: 0.0,
++                };
++                text_layout.Draw(
++                    Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
++                    &components.text_renderer.0,
++                    0.0,
++                    0.0,
++                )?;
++                px(renderer_context.width)
+             };
+-            text_layout.Draw(
+-                Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
+-                &components.text_renderer.0,
+-                0.0,
+-                0.0,
+-            )?;
+-            let width = px(renderer_context.width);
++            if self.layout_line_scratch.capacity() > 4096 {
++                self.layout_line_scratch.clear();
++                self.layout_line_scratch.shrink_to(1024);
++            }
+ 
+             Ok(LineLayout {
+                 font_size,
+@@ -1014,10 +1081,12 @@ impl DirectWriteState {
+     fn all_font_names(&self, components: &DirectWriteComponents) -> Vec<String> {
+         let mut result =
+             get_font_names_from_collection(&self.system_font_collection, &components.locale);
+-        result.extend(get_font_names_from_collection(
+-            &self.custom_font_collection,
+-            &components.locale,
+-        ));
++        if let Some(custom_font_collection) = &self.custom_font_collection {
++            result.extend(get_font_names_from_collection(
++                custom_font_collection,
++                &components.locale,
++            ));
++        }
+         result
+     }
+ }
 diff --git a/crates/gpui_windows/src/directx_renderer.rs b/crates/gpui_windows/src/directx_renderer.rs
-index ad733bd..47a7a69 100644
+index b623117..39b27fd 100644
 --- a/crates/gpui_windows/src/directx_renderer.rs
 +++ b/crates/gpui_windows/src/directx_renderer.rs
 @@ -8,7 +8,7 @@ use anyhow::{Context, Result};
@@ -160,18 +413,20 @@ index ad733bd..47a7a69 100644
          Graphics::{
              Direct3D::*,
              Direct3D11::*,
-@@ -21,6 +21,10 @@ use windows::{
+@@ -21,6 +21,12 @@ use windows::{
  };
  
  use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget};
 +#[cfg(feature = "test-support")]
 +use crate::display_color::read_rgba16;
-+use crate::display_color::{ColorMonitor, hdr_format, set_linear_composition};
++use crate::display_color::{
++    ColorMonitor, clear_hdr_video_active, hdr_format, set_linear_composition,
++};
 +use crate::video_plane::{PlaybackLayer, ResizeClockSample, ResizeTrace};
  use crate::*;
  use gpui::*;
  
-@@ -43,6 +47,9 @@ pub(crate) struct DirectXRenderer {
+@@ -43,6 +49,9 @@ pub(crate) struct DirectXRenderer {
      globals: DirectXGlobalElements,
      pipelines: DirectXRenderPipelines,
      direct_composition: Option<DirectComposition>,
@@ -181,7 +436,7 @@ index ad733bd..47a7a69 100644
      font_info: &'static FontInfo,
  
      width: u32,
-@@ -68,8 +75,12 @@ pub(crate) struct DirectXRendererDevices {
+@@ -68,8 +77,12 @@ pub(crate) struct DirectXRendererDevices {
  }
  
  struct DirectXResources {
@@ -196,7 +451,7 @@ index ad733bd..47a7a69 100644
      render_target: Option<ID3D11Texture2D>,
      render_target_view: Option<ID3D11RenderTargetView>,
      depth_stencil_texture: ID3D11Texture2D,
-@@ -115,8 +126,81 @@ impl Drop for Annotation<'_> {
+@@ -115,8 +128,81 @@ impl Drop for Annotation<'_> {
  
  struct DirectComposition {
      comp_device: IDCompositionDevice,
@@ -280,7 +535,7 @@ index ad733bd..47a7a69 100644
  }
  
  impl DirectXRendererDevices {
-@@ -174,15 +258,10 @@ impl DirectXRenderer {
+@@ -174,15 +260,10 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -298,7 +553,7 @@ index ad733bd..47a7a69 100644
              hwnd,
              atlas,
              devices: Some(devices),
-@@ -190,11 +269,17 @@ impl DirectXRenderer {
+@@ -190,11 +271,17 @@ impl DirectXRenderer {
              globals,
              pipelines,
              direct_composition,
@@ -317,7 +572,7 @@ index ad733bd..47a7a69 100644
      }
  
      pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-@@ -218,7 +303,8 @@ impl DirectXRenderer {
+@@ -218,7 +305,8 @@ impl DirectXRenderer {
                  subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                  is_bgr: self.font_info.is_bgr as u32,
                  depth_scale,
@@ -327,7 +582,7 @@ index ad733bd..47a7a69 100644
              }],
          )?;
          unsafe {
-@@ -267,6 +353,8 @@ impl DirectXRenderer {
+@@ -267,6 +355,8 @@ impl DirectXRenderer {
                  .as_ref()
                  .expect("resources missing")
                  .swap_chain
@@ -336,7 +591,7 @@ index ad733bd..47a7a69 100644
                  .Present(0, DXGI_PRESENT(0))
          };
          result.ok().context("Presenting swap chain failed")
-@@ -280,6 +368,7 @@ impl DirectXRenderer {
+@@ -280,6 +370,7 @@ impl DirectXRenderer {
      }
  
      fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -344,7 +599,7 @@ index ad733bd..47a7a69 100644
          let disable_direct_composition = self.direct_composition.is_none();
  
          unsafe {
-@@ -323,10 +412,7 @@ impl DirectXRenderer {
+@@ -323,10 +414,7 @@ impl DirectXRenderer {
          let direct_composition = if disable_direct_composition {
              None
          } else {
@@ -356,7 +611,7 @@ index ad733bd..47a7a69 100644
          };
  
          self.atlas
-@@ -343,7 +429,10 @@ impl DirectXRenderer {
+@@ -343,7 +431,10 @@ impl DirectXRenderer {
          self.globals = globals;
          self.pipelines = pipelines;
          self.direct_composition = direct_composition;
@@ -367,7 +622,7 @@ index ad733bd..47a7a69 100644
          Ok(())
      }
  
-@@ -351,14 +440,168 @@ impl DirectXRenderer {
+@@ -351,14 +442,179 @@ impl DirectXRenderer {
          &mut self,
          scene: &Scene,
          background_appearance: WindowBackgroundAppearance,
@@ -410,6 +665,7 @@ index ad733bd..47a7a69 100644
 +            }
 +            let picture = composition.playback.apply(
 +                &composition.comp_device,
++                &devices.device_context,
 +                self.hwnd,
 +                self.width,
 +                self.height,
@@ -466,15 +722,20 @@ index ad733bd..47a7a69 100644
 +    }
 +
 +    fn refresh_output_color(&mut self) -> Result<bool> {
-+        let Some(profile) = self.color_monitor.poll(self.hwnd) else {
++        let Some((profile, want_hdr)) = self.color_monitor.poll(self.hwnd) else {
 +            return Ok(false);
 +        };
 +        let devices = self.devices.as_ref().context("devices missing")?;
 +        let resources = self.resources.as_mut().context("resources missing")?;
-+        let mut reason = "output";
++        let mut reason = if want_hdr { "output-hdr" } else { "output-sdr" };
 +        if let Some(comp) = &mut self.direct_composition {
-+            let white = profile.white_scale().unwrap_or(0.0);
++            let white = if want_hdr {
++                profile.white_scale().unwrap_or(0.0)
++            } else {
++                0.0
++            };
 +            if white != resources.sc_rgb_white {
++                let previous_format = resources.format;
 +                if let Err(error) = comp.select_color(devices, resources, white) {
 +                    log::warn!("GPUI color surface could not be selected: {error:#}");
 +                    reason = "surface-fallback";
@@ -484,6 +745,11 @@ index ad733bd..47a7a69 100644
 +                        set_linear_composition(self.hwnd, false);
 +                        return Err(error);
 +                    }
++                }
++                if resources.format != previous_format {
++                    // SAFETY: `device_context` belongs to the live D3D11 device; flushing submits
++                    // pending releases so demoted FP16 targets return GPU/shared memory immediately.
++                    unsafe { devices.device_context.Flush() };
 +                }
 +            }
 +        } else {
@@ -539,7 +805,7 @@ index ad733bd..47a7a69 100644
      }
  
      /// Clear the render target for `background_appearance` and encode every
-@@ -374,7 +617,11 @@ impl DirectXRenderer {
+@@ -374,7 +630,11 @@ impl DirectXRenderer {
          let depth_scale = quad_depth_scale(scene.quads.len());
          self.pre_draw(
              &match background_appearance {
@@ -552,7 +818,7 @@ index ad733bd..47a7a69 100644
                  _ => [0.0f32; 4],
              },
              depth_scale,
-@@ -492,9 +739,11 @@ impl DirectXRenderer {
+@@ -492,9 +752,11 @@ impl DirectXRenderer {
          // A CPU-readable copy of the render target.
          let mut desc = D3D11_TEXTURE2D_DESC::default();
          unsafe { render_target.GetDesc(&mut desc) };
@@ -566,7 +832,7 @@ index ad733bd..47a7a69 100644
              Usage: D3D11_USAGE_STAGING,
              BindFlags: 0,
              CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-@@ -510,7 +759,17 @@ impl DirectXRenderer {
+@@ -510,7 +772,17 @@ impl DirectXRenderer {
          let mut staging: Option<ID3D11Texture2D> = None;
          unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
          let staging = staging.context("creating staging texture")?;
@@ -585,7 +851,7 @@ index ad733bd..47a7a69 100644
  
          let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
          unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-@@ -526,13 +785,23 @@ impl DirectXRenderer {
+@@ -526,13 +798,23 @@ impl DirectXRenderer {
              for row in 0..height as usize {
                  let s = src.add(row * mapped.RowPitch as usize);
                  let d = pixels.as_mut_ptr().add(row * row_bytes);
@@ -612,7 +878,7 @@ index ad733bd..47a7a69 100644
          }
          image::RgbaImage::from_raw(width, height, pixels)
              .context("Failed to build RgbaImage from staging readback")
-@@ -574,13 +843,27 @@ impl DirectXRenderer {
+@@ -574,40 +856,72 @@ impl DirectXRenderer {
          if self.width == width && self.height == height {
              return Ok(());
          }
@@ -626,23 +892,35 @@ index ad733bd..47a7a69 100644
          let resources = self.resources.as_mut().context("resources missing")?;
 +        let composed = resources.swap_chain.is_none();
 +        let (buffer_width, buffer_height) = resources.buffer_size;
-+        if composed && width <= buffer_width && height <= buffer_height {
++        let target_width = reserve_dimension(width);
++        let target_height = reserve_dimension(height);
++        let shrink = composed
++            && (buffer_width > target_width.saturating_add(512)
++                || buffer_height > target_height.saturating_add(512));
++        if composed && !shrink && width <= buffer_width && height <= buffer_height {
 +            resources.set_viewport_size(width, height);
 +            return Ok(());
 +        }
 +        let (buffer_width, buffer_height) = if composed {
-+            (
-+                buffer_width.max(reserve_dimension(width)),
-+                buffer_height.max(reserve_dimension(height)),
-+            )
++            if shrink {
++                (target_width, target_height)
++            } else {
++                (
++                    buffer_width.max(target_width),
++                    buffer_height.max(target_height),
++                )
++            }
 +        } else {
 +            (width, height)
 +        };
 +        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
          resources.render_target.take();
          resources.render_target_view.take();
++        if shrink {
++            resources.depth_stencil_view.take();
++        }
  
-@@ -588,20 +871,22 @@ impl DirectXRenderer {
+         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
          // The app might have moved to a monitor that's attached to a different graphics device.
          // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
          // But here we just return the error, because we are handling device lost scenarios elsewhere.
@@ -677,7 +955,17 @@ index ad733bd..47a7a69 100644
  
          unsafe {
              devices.device_context.OMSetRenderTargets(
-@@ -911,16 +1196,14 @@ impl DirectXResources {
+                 Some(slice::from_ref(&resources.render_target_view)),
+                 resources.depth_stencil_view.as_ref(),
+             );
++            if shrink {
++                // Flush so oversized fullscreen render/depth targets release memory promptly.
++                devices.device_context.Flush();
++            }
+         }
+ 
+         Ok(())
+@@ -911,16 +1225,14 @@ impl DirectXResources {
          hwnd: HWND,
          disable_direct_composition: bool,
      ) -> Result<Self> {
@@ -700,7 +988,7 @@ index ad733bd..47a7a69 100644
  
          let (
              render_target,
-@@ -928,17 +1211,28 @@ impl DirectXResources {
+@@ -928,17 +1240,28 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -732,7 +1020,7 @@ index ad733bd..47a7a69 100644
      }
  
      #[inline]
-@@ -954,14 +1248,35 @@ impl DirectXResources {
+@@ -954,14 +1277,35 @@ impl DirectXResources {
              depth_stencil_texture,
              depth_stencil_view,
              viewport,
@@ -769,7 +1057,7 @@ index ad733bd..47a7a69 100644
  }
  
  impl DirectXRenderPipelines {
-@@ -1035,23 +1350,210 @@ impl DirectXRenderPipelines {
+@@ -1035,23 +1379,205 @@ impl DirectXRenderPipelines {
  }
  
  impl DirectComposition {
@@ -881,12 +1169,7 @@ index ad733bd..47a7a69 100644
 +        let comp_root = unsafe { comp_device.CreateVisual() }?;
          let comp_visual = unsafe { comp_device.CreateVisual() }?;
 +        unsafe { comp_root.AddVisual(&comp_visual, true, None::<&IDCompositionVisual>)? };
-+        let playback = PlaybackLayer::new(
-+            &comp_device,
-+            &devices.device_context,
-+            &comp_root,
-+            &comp_visual,
-+        )?;
++        let playback = PlaybackLayer::new(&comp_device, &comp_root, &comp_visual)?;
 +        let chrome = unsafe {
 +            let surface =
 +                Self::create_chrome(&comp_device, &devices.device_context, RENDER_TARGET_FORMAT)?;
@@ -988,7 +1271,7 @@ index ad733bd..47a7a69 100644
          }
          Ok(())
      }
-@@ -1097,7 +1599,8 @@ struct GlobalParams {
+@@ -1097,7 +1623,8 @@ struct GlobalParams {
      subpixel_enhanced_contrast: f32,
      is_bgr: u32,
      depth_scale: f32,
@@ -998,15 +1281,16 @@ index ad733bd..47a7a69 100644
  }
  
  #[derive(Clone, Copy, Debug, Default)]
-@@ -1331,6 +1834,7 @@ impl OpaqueQuadPipeline {
+@@ -1331,6 +1858,8 @@ impl OpaqueQuadPipeline {
  
  impl Drop for DirectXRenderer {
      fn drop(&mut self) {
++        clear_hdr_video_active(self.hwnd.0 as usize);
 +        set_linear_composition(self.hwnd, false);
          #[cfg(debug_assertions)]
          if let Some(devices) = &self.devices {
              report_live_objects(&devices.device).ok();
-@@ -1343,32 +1847,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+@@ -1343,32 +1872,6 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
      Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
  }
  
@@ -1039,7 +1323,7 @@ index ad733bd..47a7a69 100644
  fn create_swap_chain(
      dxgi_factory: &IDXGIFactory6,
      device: &ID3D11Device,
-@@ -1403,9 +1881,10 @@ fn create_swap_chain(
+@@ -1403,9 +1906,10 @@ fn create_swap_chain(
  #[inline]
  fn create_resources(
      devices: &DirectXRendererDevices,
@@ -1051,7 +1335,7 @@ index ad733bd..47a7a69 100644
  ) -> Result<(
      ID3D11Texture2D,
      Option<ID3D11RenderTargetView>,
-@@ -1414,7 +1893,7 @@ fn create_resources(
+@@ -1414,7 +1918,7 @@ fn create_resources(
      D3D11_VIEWPORT,
  )> {
      let (render_target, render_target_view) =
@@ -1060,7 +1344,7 @@ index ad733bd..47a7a69 100644
      let (depth_stencil_texture, depth_stencil_view) =
          create_depth_stencil_texture_and_view(&devices.device, width, height)?;
      let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-@@ -1429,10 +1908,33 @@ fn create_resources(
+@@ -1429,10 +1933,33 @@ fn create_resources(
  
  #[inline]
  fn create_render_target_and_its_view(
@@ -1097,7 +1381,7 @@ index ad733bd..47a7a69 100644
      unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
      Ok((render_target, render_target_view))
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index d7511dc..fcefc50 100644
+index 287a9a6..fee23f8 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -29,8 +29,10 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
@@ -1857,6 +2141,7 @@ index d7511dc..fcefc50 100644
              force_render,
 diff --git a/crates/gpui_windows/src/frame_wake.rs b/crates/gpui_windows/src/frame_wake.rs
 new file mode 100644
+index 0000000..eee88de
 --- /dev/null
 +++ b/crates/gpui_windows/src/frame_wake.rs
 @@ -0,0 +1,73 @@
@@ -1934,9 +2219,10 @@ new file mode 100644
 +    }
 +}
 diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
+index 67b647d..c0d6d9b 100644
 --- a/crates/gpui_windows/src/gpui_windows.rs
 +++ b/crates/gpui_windows/src/gpui_windows.rs
-@@ -11,11 +11,14 @@
+@@ -11,11 +11,14 @@ mod directx_renderer;
  mod dispatcher;
  mod display;
  mod events;
@@ -1951,16 +2237,16 @@ diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/g
  mod vsync;
  mod window;
  mod wrapper;
-@@ -39,5 +42,7 @@
+@@ -39,5 +42,7 @@ pub(crate) use window::*;
  pub(crate) use wrapper::*;
  
  pub use platform::WindowsPlatform;
-+pub use display_color::uses_linear_composition;
++pub use display_color::{hdr_video_active, set_hdr_video_active, uses_linear_composition};
 +pub use video_plane::{PresentationProbe, PresentationStats, LIBRARY_MATTE_RGB, PictureRect, VideoPlane, VideoScene, VideoViewport, set_video_scene};
  
  pub(crate) use windows::Win32::Foundation::HWND;
 diff --git a/crates/gpui_windows/src/platform.rs b/crates/gpui_windows/src/platform.rs
-index 8145ae9..8a24e11 100644
+index 9354b17..2afb992 100644
 --- a/crates/gpui_windows/src/platform.rs
 +++ b/crates/gpui_windows/src/platform.rs
 @@ -458,7 +458,6 @@ impl WindowsPlatform {
@@ -2069,7 +2355,7 @@ index 8145ae9..8a24e11 100644
      Ok(())
  }
 diff --git a/crates/gpui_windows/src/shaders.hlsl b/crates/gpui_windows/src/shaders.hlsl
-index e849773..f6541c9 100644
+index 7047070..d3af79b 100644
 --- a/crates/gpui_windows/src/shaders.hlsl
 +++ b/crates/gpui_windows/src/shaders.hlsl
 @@ -7,7 +7,8 @@ cbuffer GlobalParams: register(b0) {
@@ -2205,9 +2491,10 @@ index e849773..f6541c9 100644
 +    return ui_output(polychrome_sprite_paint(input));
 +}
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index 71955b8..995f453 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
-@@ -45,6 +45,11 @@
+@@ -45,6 +45,11 @@ impl std::ops::Deref for WindowsWindow {
  pub struct WindowsWindowState {
      pub origin: Cell<Point<Pixels>>,
      pub logical_size: Cell<Size<Pixels>>,
@@ -2219,7 +2506,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      pub min_size: Option<Size<Pixels>>,
      pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
      pub border_offset: WindowBorderOffset,
-@@ -55,6 +60,8 @@
+@@ -55,6 +60,8 @@ pub struct WindowsWindowState {
  
      pub callbacks: Callbacks,
      pub frame_signal: Arc<PlatformFrameSignal>,
@@ -2228,7 +2515,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      pub input_handler: Cell<Option<PlatformInputHandler>>,
      pub ime_enabled: Cell<bool>,
      pub pending_surrogate: Cell<Option<u16>>,
-@@ -73,6 +80,8 @@
+@@ -73,6 +80,8 @@ pub struct WindowsWindowState {
      /// and when a forced render was requested while another draw was in
      /// progress and had to be deferred.
      pub force_render_pending: Cell<bool>,
@@ -2237,22 +2524,22 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
  
      pub click_state: ClickState,
      pub current_cursor: Cell<Option<HCURSOR>>,
-@@ -91,6 +100,14 @@
-     hwnd: HWND,
-     pub(crate) a11y: RefCell<Option<A11yState>>,
+@@ -93,6 +102,14 @@ pub struct WindowsWindowState {
      pub mouse_position: Cell<Point<Pixels>>,
-+}
-+
+ }
+ 
 +#[derive(Clone, Copy, PartialEq)]
 +pub(crate) struct ClientGeometry {
 +    pub(crate) size: Size<DevicePixels>,
 +    pub(crate) scale: f32,
 +    pub(crate) maximized: bool,
 +    pub(crate) fullscreen: bool,
- }
- 
++}
++
  pub(crate) struct WindowsWindowInner {
-@@ -162,6 +179,11 @@
+     hwnd: HWND,
+     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
+@@ -162,6 +179,11 @@ impl WindowsWindowState {
          Ok(Self {
              origin: Cell::new(origin),
              logical_size: Cell::new(logical_size),
@@ -2264,7 +2551,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
              fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
              border_offset,
              appearance: Cell::new(appearance),
-@@ -171,6 +193,8 @@
+@@ -171,6 +193,8 @@ impl WindowsWindowState {
              min_size,
              callbacks,
              frame_signal: Arc::new(PlatformFrameSignal::new()),
@@ -2273,7 +2560,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
              input_handler: Cell::new(input_handler),
              ime_enabled: Cell::new(true),
              pending_surrogate: Cell::new(pending_surrogate),
-@@ -180,6 +204,7 @@
+@@ -180,6 +204,7 @@ impl WindowsWindowState {
              last_visibility: Cell::new(None),
              renderer: RefCell::new(renderer),
              force_render_pending: Cell::new(false),
@@ -2281,7 +2568,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
              click_state,
              current_cursor: Cell::new(current_cursor),
              cursor_visible,
-@@ -256,6 +281,23 @@
+@@ -256,6 +281,23 @@ impl WindowsWindowState {
  }
  
  impl WindowsWindowInner {
@@ -2305,7 +2592,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      /// Whether the window is being presented: shown and not minimized. Windows
      /// has no notification for a window fully covered by other windows, so
      /// that case reports `Visible`.
-@@ -346,8 +388,14 @@
+@@ -346,8 +388,14 @@ impl WindowsWindowInner {
                          }
                      }
                  };
@@ -2320,7 +2607,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
                  unsafe {
                      SetWindowPos(
                          this.hwnd,
-@@ -360,6 +408,10 @@
+@@ -360,6 +408,10 @@ impl WindowsWindowInner {
                      )
                  }
                  .log_err();
@@ -2331,7 +2618,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
              })
              .detach();
      }
-@@ -406,7 +458,8 @@
+@@ -406,7 +458,8 @@ pub(crate) struct Callbacks {
      pub(crate) display_changed: Cell<Option<Box<dyn FnMut()>>>,
      pub(crate) should_close: Cell<Option<Box<dyn FnMut() -> bool>>>,
      pub(crate) close: Cell<Option<Box<dyn FnOnce()>>>,
@@ -2341,7 +2628,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
  }
  
-@@ -572,7 +625,9 @@
+@@ -572,7 +625,9 @@ impl WindowsWindow {
          register_drag_drop(&this)?;
          set_non_rude_hwnd(hwnd, true);
          configure_dwm_dark_mode(hwnd, appearance);
@@ -2352,7 +2639,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
          let placement =
              retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
          if params.show {
-@@ -972,6 +1027,19 @@
+@@ -972,6 +1027,19 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
@@ -2372,7 +2659,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
          self.state.callbacks.input.set(Some(callback));
      }
-@@ -1017,7 +1085,14 @@
+@@ -1017,7 +1085,14 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.close.set(Some(callback));
      }
  
@@ -2388,7 +2675,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
          self.0
              .state
              .callbacks
-@@ -1034,11 +1109,43 @@
+@@ -1034,11 +1109,43 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {
@@ -2437,7 +2724,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
      }
  
      #[cfg(feature = "test-support")]
-@@ -1079,7 +1186,7 @@
+@@ -1079,7 +1186,7 @@ impl PlatformWindow for WindowsWindow {
  
      fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
          let action_handler = A11yActionHandler(callbacks.action);
@@ -2446,7 +2733,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
  
          let adapter = accesskit_windows::Adapter::new(
              accesskit_windows::HWND(self.0.hwnd.0),
-@@ -1094,20 +1201,29 @@
+@@ -1094,20 +1201,29 @@ impl PlatformWindow for WindowsWindow {
          *self.state.a11y.borrow_mut() = Some(A11yState {
              adapter,
              activation_handler,
@@ -2480,7 +2767,7 @@ diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.
          if let Some(events) = events {
              events.raise();
          }
-@@ -1121,6 +1237,24 @@
+@@ -1121,6 +1237,24 @@ impl PlatformWindow for WindowsWindow {
  pub(crate) struct A11yState {
      pub(crate) adapter: accesskit_windows::Adapter,
      pub(crate) activation_handler: A11yActivationHandler,

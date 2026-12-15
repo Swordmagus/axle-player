@@ -7,15 +7,40 @@ namespace directshow_detail {
 // separate byte limit is per pin, in MiB, and is checked before enqueue so
 // one large packet can overshoot it. Neither option changes decoded samples.
 inline constexpr DWORD localQueueMiB = 32;
+inline constexpr DWORD compactQueueMiB = 6;
+inline constexpr DWORD compactQueuePackets = 150;
+inline constexpr DWORD remoteQueueMiB = 64;
+// Bound LAV Video decoder thread pool: 1 thread when D3D11VA hardware decode is
+// available (NVDEC/GPU ASIC decodes, avoiding multi-thread DPB staging pools),
+// 2 threads for software fallback (BUG-001).
+inline constexpr DWORD lavVideoHardwareThreads = 1;
+inline constexpr DWORD lavVideoDecodeThreads = 2;
+// Retire inactive local paused decoder pools after 120 seconds of continuous
+// background pause while retaining the last displayed frame and exact PTS (BUG-047).
+inline constexpr ULONGLONG pausedDwellRetireMs = 120000;
+
 template<class Settings>
-void configureLocalPrefetch(Settings& settings, bool fixedFile) {
+void configureLocalPrefetch(Settings& settings, bool fixedFile, DWORD queueMiB = localQueueMiB) {
     if (!fixedFile) return;
     // Runtime configuration only. Both settings are optional. Do not raise
     // stricter defaults or fail an otherwise usable source on refusal.
     if (settings.GetMaxQueueSize() > local_read::queuePackets)
         settings.SetMaxQueueSize(local_read::queuePackets);
-    if (settings.GetMaxQueueMemSize() > localQueueMiB)
-        settings.SetMaxQueueMemSize(localQueueMiB);
+    if (settings.GetMaxQueueMemSize() > queueMiB)
+        settings.SetMaxQueueMemSize(queueMiB);
+}
+
+template<class Settings>
+void configureBoundedQueue(Settings& settings, bool fixedFile) {
+    if (fixedFile) {
+        if (settings.GetMaxQueueSize() > compactQueuePackets)
+            settings.SetMaxQueueSize(compactQueuePackets);
+        if (settings.GetMaxQueueMemSize() > compactQueueMiB)
+            settings.SetMaxQueueMemSize(compactQueueMiB);
+        return;
+    }
+    if (settings.GetMaxQueueMemSize() > remoteQueueMiB)
+        settings.SetMaxQueueMemSize(remoteQueueMiB);
 }
 
 // A failed message wait does not prove that the foreign thread has completed
@@ -74,6 +99,7 @@ namespace bitmap_subtitles { struct Picture; }
 // An unchanged serial returns just the original metadata, without expanding pixels.
 std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(
     const Backend&, double seconds, std::uint64_t current = 0);
+std::optional<directshow_detail::OverdueRetirementNotice> directShowOverdueNotice(const Backend&);
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
 // Fault injection exists only in explicitly instrumented test builds.
 void directShowTestHold(Backend &backend, DWORD milliseconds);

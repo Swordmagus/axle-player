@@ -1,0 +1,8 @@
+[package]
+name = "axle_core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Cross-platform pure-Rust core for Axle Player: media-router-xd/1 routing, HDR/color standards, audio standards, RTX VSR policy, and media extensions."
+
+[dependencies]

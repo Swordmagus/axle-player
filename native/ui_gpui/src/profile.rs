@@ -1,14 +1,32 @@
 //! Record an opening only after the same generation starts playback.
 //! The disk writer owns no UI state. A queue edit or a privacy toggle
 //! crosses a barrier so an older automatic save cannot undo it.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use super::*;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::thread::{self, JoinHandle};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 pub(super) struct Opening {
     pub generation: u64,
     pub queue: OpenQueue,
     pub revision: u64,
+}
+
+pub(crate) fn evaluate_opening_guards(
+    open_generation: u64,
+    active_generation: u64,
+    open_revision: u64,
+    active_revision: u64,
+) -> (bool, bool) {
+    let generation_ok = open_generation == active_generation;
+    let queue_ok = generation_ok && open_revision == active_revision;
+    (generation_ok, queue_ok)
 }
 
 struct Update {
@@ -101,7 +119,13 @@ impl MediaApp {
         let Some(open) = self.pending_open.take() else {
             return;
         };
-        if generation != open.generation {
+        let (generation_ok, queue_ok) = evaluate_opening_guards(
+            open.generation,
+            generation,
+            open.revision,
+            self.browser.queue_revision(),
+        );
+        if !generation_ok {
             return;
         }
         let Some(path) = self.current.clone() else {
@@ -125,7 +149,7 @@ impl MediaApp {
             open.queue
         };
         let mut replace = false;
-        if self.browser.queue_revision() == open.revision {
+        if queue_ok {
             match queue {
                 _ if self.disc => {
                     self.queue.clear();
@@ -161,6 +185,7 @@ impl MediaApp {
             if !self.profile_writer.submit(job) {
                 self.profile_warning();
             }
+            self.wake.notify();
             if self.options.trace.is_some() {
                 self.options.record(&format!(
                     "profile submit_us={} replace={replace}",
@@ -228,5 +253,159 @@ impl MediaApp {
 
     pub(crate) fn flush_profile(&mut self) -> bool {
         self.drain_profile(true)
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use media_player_client::{Player, library::Source};
+    use std::{
+        env, fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn test_profile_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = env::var_os("MEDIA_PLAYER_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir);
+        let dir = base.join(format!("profile-r02-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn single_combined_atomic_snapshot_commits_queue_and_recent_together() {
+        let root = test_profile_dir("atomic");
+        let item_a = root.join("clip_a.mp4");
+        let item_b = root.join("clip_b.mp4");
+        fs::write(&item_a, b"a").unwrap();
+        fs::write(&item_b, b"b").unwrap();
+
+        let mut writer = Writer::default();
+        assert!(writer.submit(Update {
+            root: root.clone(),
+            opened: Some(item_a.clone()),
+            queue: Some(vec![item_a.clone(), item_b.clone()]),
+        }));
+        assert_eq!(writer.outstanding, 1);
+
+        let event = writer.results.as_ref().unwrap().recv().unwrap();
+        assert_eq!(event.outcome, Some(true));
+        assert_eq!(event.opened.as_deref(), Some(item_a.as_path()));
+
+        // Both queue and recent history landed together in one combined atomic write.
+        let saved_queue = library::list(&root, Source::Queue).unwrap();
+        assert_eq!(saved_queue, vec![item_a.clone(), item_b.clone()]);
+        let saved_recent = Player::recent_media(&root, None);
+        assert_eq!(saved_recent.first(), Some(&item_a));
+
+        // Verify no orphaned temporary files remain after atomic rename.
+        let userdata = root.join("userdata");
+        let leftover_temps = fs::read_dir(&userdata)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generation_and_revision_guards_supersede_stale_openings() {
+        // Exact generation + revision commits both recent and queue.
+        assert_eq!(evaluate_opening_guards(7, 7, 3, 3), (true, true));
+        // Stale generation (source changed while opening) blocks everything.
+        assert_eq!(evaluate_opening_guards(6, 7, 3, 3), (false, false));
+        // Matching generation after user edited queue preserves newer queue revision.
+        assert_eq!(evaluate_opening_guards(7, 7, 3, 4), (true, false));
+    }
+
+    #[test]
+    fn interrupted_write_recovery_preserves_saved_profile_and_handles_blocked_root() {
+        let root = test_profile_dir("recovery");
+        let first = root.join("first.mp4");
+        let second = root.join("second.mp4");
+        fs::write(&first, b"1").unwrap();
+        fs::write(&second, b"2").unwrap();
+
+        // Commit initial valid snapshot.
+        let mut writer = Writer::default();
+        assert!(writer.submit(Update {
+            root: root.clone(),
+            opened: Some(first.clone()),
+            queue: Some(vec![first.clone()]),
+        }));
+        assert_eq!(writer.results.as_ref().unwrap().recv().unwrap().outcome, Some(true));
+
+        // Simulate interrupted previous write leaving orphaned .tmp artifacts behind.
+        let userdata = root.join("userdata");
+        fs::write(userdata.join("queue.m3u8.99999.tmp"), b"corrupted partial").unwrap();
+        fs::write(userdata.join("recent.txt.99999.tmp"), b"corrupted partial").unwrap();
+
+        // Saved profile remains intact and readable despite orphaned temp files.
+        assert_eq!(library::list(&root, Source::Queue).unwrap(), vec![first.clone()]);
+
+        // Subsequent commit recovers cleanly and supersedes with the new snapshot.
+        assert!(writer.submit(Update {
+            root: root.clone(),
+            opened: Some(second.clone()),
+            queue: Some(vec![first.clone(), second.clone()]),
+        }));
+        assert_eq!(writer.results.as_ref().unwrap().recv().unwrap().outcome, Some(true));
+        assert_eq!(
+            library::list(&root, Source::Queue).unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+
+        // Blocked profile path (regular file occupying profile root) fails gracefully
+        // with outcome == None without panicking.
+        let blocked = root.join("occupied-file");
+        fs::write(&blocked, b"not-a-dir").unwrap();
+        assert!(writer.submit(Update {
+            root: blocked.clone(),
+            opened: Some(second.clone()),
+            queue: Some(vec![second]),
+        }));
+        let failed = writer.results.as_ref().unwrap().recv().unwrap();
+        assert_eq!(failed.outcome, None);
+        assert_eq!(fs::read(&blocked).unwrap(), b"not-a-dir");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writer_submit_dispatches_asynchronously_without_blocking_caller() {
+        let root = test_profile_dir("async");
+        let item = root.join("track.mp3");
+        fs::write(&item, b"mp3").unwrap();
+
+        let mut writer = Writer::default();
+        // Warm worker spawn once, then measure subsequent async enqueue latency.
+        assert!(writer.submit(Update {
+            root: root.clone(),
+            opened: Some(item.clone()),
+            queue: Some(vec![item.clone()]),
+        }));
+        let _ = writer.results.as_ref().unwrap().recv().unwrap();
+
+        let started = Instant::now();
+        for _ in 0..4 {
+            assert!(writer.submit(Update {
+                root: root.clone(),
+                opened: Some(item.clone()),
+                queue: Some(vec![item.clone()]),
+            }));
+        }
+        // Submitting 4 snapshots enqueues onto the sync_channel without blocking for disk sync.
+        let enqueue_elapsed = started.elapsed();
+        assert!(enqueue_elapsed < Duration::from_millis(200));
+        assert_eq!(writer.outstanding, 5);
+        for _ in 0..4 {
+            assert_eq!(writer.results.as_ref().unwrap().recv().unwrap().outcome, Some(true));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -103,7 +103,7 @@ if($Engine -contains 'vlc') {
 if($Engine -contains 'mpc-native') {
     $hashes[(Join-Path $build.cache 'runtimes/mpc-hc-x64/MPCVR/MpcVideoRenderer64.ax')]=$build.mpcSha
 }
-foreach($suffix in 'ui_gpui/src/main.rs','ui_gpui/src/controls.rs','ui_gpui/bridge.cpp',
+foreach($suffix in 'ui_gpui/src/main.rs','ui_gpui/src/controls/mod.rs','ui_gpui/bridge.cpp',
                     'playback_client/src/queue.rs','src/playback_controller.cpp') {
     $source=@($build.inputHashes | Where-Object { $_.Path.Replace('\','/').EndsWith("/$suffix") })
     if($source.Count -ne 1){throw "Missing or ambiguous build input $suffix."}

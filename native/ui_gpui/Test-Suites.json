@@ -11,7 +11,7 @@
         "tests/timing_commands_tests.cpp", "tests/transport_visibility_tests.cpp",
         "tests/video_geometry_tests.cpp", "tests/vlc_worker_request_queue_tests.cpp",
         "tests/scrub_preview_test.cpp", "tests/library_tests.cpp", "tests/backend_runtime_tests.cpp",
-        "tests/disc_input_tests.cpp"
+        "tests/disc_input_tests.cpp", "tests/security_hardening_tests.cpp"
       ]
     },
     {
@@ -47,9 +47,9 @@
       "name": "client", "category": "bridge", "runner": "client", "editions": ["full", "mpc-components"],
       "requires": "Rust x86_64-pc-windows-gnullvm and LLVM-MinGW. Uses the receipt's bridge, import library and native headers.",
       "files": [
-        "playback_client/Test-Client.ps1", "playback_client/src/contract_tests.rs", "playback_client/src/library.rs",
-        "playback_client/src/queue.rs", "playback_client/src/routing.rs", "playback_client/src/session.rs",
-        "playback_client/src/popup_windows.rs", "playback_client/src/windows_input.rs",
+        "playback_client/Test-Client.ps1", "playback_client/src/contract_tests.rs", "playback_client/src/ffi.rs",
+        "playback_client/src/library.rs", "playback_client/src/queue.rs", "playback_client/src/routing.rs",
+        "playback_client/src/session.rs", "playback_client/src/popup_windows.rs", "playback_client/src/windows_input.rs",
         "playback_client/tests/bridge.rs", "playback_client/tests/native_diagnostic.rs"
       ]
     },
@@ -58,12 +58,14 @@
       "requires": "Offline Release BuildRoot, LLVM-MinGW, x86_64-pc-windows-gnullvm. The ignored child helper runs from its parent tests.",
       "allowedIgnored": ["diagnostics::tests::owned_test_child"],
       "files": [
-        "ui_gpui/src/bug_report/evidence.rs", "ui_gpui/src/diagnostics.rs", "ui_gpui/src/library_ui.rs",
-        "ui_gpui/src/commands.rs", "ui_gpui/src/controls.rs", "ui_gpui/src/main.rs", "ui_gpui/src/overlay.rs", "ui_gpui/src/playback.rs", "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/timeline_scrub.rs",
-        "ui_gpui/src/browser/durations.rs", "ui_gpui/src/browser/projection.rs", "ui_gpui/src/browser/folders.rs",
-        "ui_gpui/src/search/edit.rs", "ui_gpui/src/thumbnail_cache.rs",
-        "ui_gpui/src/appearance.rs", "ui_gpui/src/source_route.rs", "ui_gpui/src/import.rs",
-        "ui_gpui/src/open_media.rs", "ui_gpui/src/transport_flyout.rs"
+        "ui_gpui/src/app/mod.rs", "ui_gpui/src/app/polling.rs", "ui_gpui/src/appearance.rs",
+        "ui_gpui/src/browser/durations.rs", "ui_gpui/src/browser/folders.rs", "ui_gpui/src/browser/projection.rs",
+        "ui_gpui/src/bug_report/evidence.rs", "ui_gpui/src/commands.rs", "ui_gpui/src/controls/menus.rs",
+        "ui_gpui/src/diagnostics.rs", "ui_gpui/src/import.rs", "ui_gpui/src/library_ui/mod.rs",
+        "ui_gpui/src/open_media.rs", "ui_gpui/src/overlay.rs", "ui_gpui/src/playback.rs",
+        "ui_gpui/src/profile.rs", "ui_gpui/src/search/edit.rs", "ui_gpui/src/source_route.rs",
+        "ui_gpui/src/source_route/pending.rs", "ui_gpui/src/thumbnail_cache.rs",
+        "ui_gpui/src/timeline_scrub.rs", "ui_gpui/src/transport_flyout.rs"
       ]
     },
     {
@@ -74,7 +76,7 @@
     {
       "name": "controls", "category": "desktop", "runner": "coordinator", "editions": ["full", "mpc-components"],
       "requires": "PowerShell 7, Python, LLVM-MinGW and owned-window bounds helper. Use Test-UI.ps1 -ComponentOnly for MPC.",
-      "files": ["ui_gpui/Test-UI.ps1", "ui_gpui/tests/VerifyBugReport.py", "ui_gpui/tests/BugReports.ps1",
+      "files": ["ui_gpui/Test-UI.ps1", "ui_gpui/tests/ui_helpers.ps1", "ui_gpui/tests/VerifyBugReport.py", "ui_gpui/tests/BugReports.ps1",
         "ui_gpui/tests/OverlayChecks.ps1", "ui_gpui/tests/LibraryRoots.ps1"]
     },
     {

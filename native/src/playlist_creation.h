@@ -1,4 +1,6 @@
 #pragma once
+#include "ffi_guard.h"
+#include "win32_handle.h"
 #include "windows_file_path.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -86,13 +88,87 @@ inline bool validateTitle(std::wstring_view title,std::wstring& error) {
 
 namespace detail {
 struct Handle {
+    media::win32::UniqueHandle owned;
     HANDLE value{INVALID_HANDLE_VALUE};
-    void close() noexcept {if(value!=INVALID_HANDLE_VALUE)CloseHandle(std::exchange(value,INVALID_HANDLE_VALUE));}
-    ~Handle(){close();}
-    Handle()=default;
-    Handle(Handle const&)=delete;Handle& operator=(Handle const&)=delete;
-    Handle(Handle&& other)noexcept:value(std::exchange(other.value,INVALID_HANDLE_VALUE)){}
+    void close() noexcept {
+        owned.reset();
+        value = INVALID_HANDLE_VALUE;
+    }
+    void reset(HANDLE h = INVALID_HANDLE_VALUE) noexcept {
+        owned.reset(h);
+        value = owned ? owned.get() : INVALID_HANDLE_VALUE;
+    }
+    ~Handle() = default;
+    Handle() = default;
+    Handle(Handle const&) = delete;
+    Handle& operator=(Handle const&) = delete;
+    Handle(Handle&& other) noexcept
+        : owned(std::move(other.owned)),
+          value(std::exchange(other.value, INVALID_HANDLE_VALUE)) {}
 };
+inline bool parseOrphanPlaylistPid(std::wstring_view filename, DWORD& pidOut) noexcept {
+    constexpr std::wstring_view prefix = L".playlist-save-";
+    if (!filename.starts_with(prefix) || !filename.ends_with(L".tmp")) return false;
+    auto rest = filename.substr(prefix.size());
+    rest.remove_suffix(4);
+    const auto sep = rest.find(L'-');
+    if (sep == 0 || sep == rest.npos) return false;
+    const auto pidPart = rest.substr(0, sep);
+    if (pidPart.size() > 10) return false;
+    std::uint64_t parsed = 0;
+    for (wchar_t ch : pidPart) {
+        if (ch < L'0' || ch > L'9') return false;
+        parsed = parsed * 10 + static_cast<std::uint64_t>(ch - L'0');
+    }
+    if (!parsed || parsed > (std::numeric_limits<DWORD>::max)()) return false;
+    const auto afterPid = rest.substr(sep + 1);
+    const auto sep2 = afterPid.find(L'-');
+    if (sep2 == 0 || sep2 == afterPid.npos) return false;
+    for (wchar_t ch : afterPid.substr(0, sep2)) {
+        if (ch < L'0' || ch > L'9') return false;
+    }
+    pidOut = static_cast<DWORD>(parsed);
+    return true;
+}
+inline bool isDeadOwnerPid(DWORD pid) noexcept {
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    media::win32::UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    if (!proc) return GetLastError() == ERROR_INVALID_PARAMETER;
+    return WaitForSingleObject(proc.get(), 0) == WAIT_OBJECT_0;
+}
+inline std::uint64_t cleanupOrphanedPlaylistTemps(fs::path const& folder) noexcept {
+    std::uint64_t removed = 0;
+    media::ffi::guardVoid("playlist_creation::cleanupOrphanedPlaylistTemps", [&] {
+        std::wstring base = media::extendedFilePath(folder);
+        if (base.empty()) return;
+        if (base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+        const std::wstring pattern = base + L".playlist-save-*.tmp";
+        WIN32_FIND_DATAW data{};
+        HANDLE raw = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (raw == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+            raw = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
+                                   FindExSearchNameMatch, nullptr, 0);
+        }
+        media::win32::UniqueFindHandle find(raw);
+        if (!find) return;
+        do {
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            DWORD ownerPid = 0;
+            if (!parseOrphanPlaylistPid(data.cFileName, ownerPid) || !isDeadOwnerPid(ownerPid)) continue;
+            const std::wstring candidate = base + data.cFileName;
+            media::win32::UniqueHandle h(CreateFileW(candidate.c_str(), DELETE | FILE_READ_ATTRIBUTES, 0, nullptr,
+                                                     OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (!h) continue;
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            if (!GetFileInformationByHandleEx(h.get(), FileAttributeTagInfo, &tag, sizeof(tag))) continue;
+            if (tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            FILE_DISPOSITION_INFO disp{TRUE};
+            if (SetFileInformationByHandle(h.get(), FileDispositionInfo, &disp, sizeof(disp))) ++removed;
+        } while (FindNextFileW(find.get(), &data));
+    });
+    return removed;
+}
 inline std::wstring nativePath(fs::path const& path) {
     return media::extendedFilePath(path);
 }
@@ -113,9 +189,9 @@ inline bool lockDirectory(fs::path const& path,Result& result,std::vector<Handle
     Handle handle;
     // Deny rename through every retained handle. Nonempty ancestors can share
     // writes while the final, potentially empty owned profile stays pinned.
-    handle.value=CreateFileW(nativePath(path).c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+    handle.reset(CreateFileW(nativePath(path).c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
                              ancestor ? FILE_SHARE_READ|FILE_SHARE_WRITE : FILE_SHARE_READ,nullptr,
-                             OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+                             OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(handle.value==INVALID_HANDLE_VALUE)
         return fail(result,L"The playlist profile directory could not be retained.",GetLastError());
     FILE_ATTRIBUTE_TAG_INFO attributes{};
@@ -192,6 +268,10 @@ struct LibraryList : Result {
     std::vector<std::wstring> paths;
 };
 
+inline std::uint64_t cleanupOrphanedTempFiles(fs::path const& profileRoot) noexcept {
+    return detail::cleanupOrphanedPlaylistTemps(profileRoot / L"userdata" / L"playlists");
+}
+
 inline LibraryList listOwnedPlaylists(fs::path const& profileRoot) {
     LibraryList out;
     fs::path directory;
@@ -202,19 +282,48 @@ inline LibraryList listOwnedPlaylists(fs::path const& profileRoot) {
         }
         return out;
     }
-    std::error_code ec;
-    for (fs::directory_iterator it(directory,ec), end; !ec && it!=end; it.increment(ec)) {
-        const auto& path=it->path();
-        const auto extension=path.extension().wstring();
-        if (_wcsicmp(extension.c_str(),L".m3u8") && _wcsicmp(extension.c_str(),L".m3u")) continue;
-        const auto attributes=GetFileAttributesW(detail::nativePath(path).c_str());
-        if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
-            out.paths.push_back(path.wstring());
+    // Single-pass enumeration using FindFirstFileExW + FindExInfoBasic +
+    // FIND_FIRST_EX_LARGE_FETCH, reusing WIN32_FIND_DATAW attributes without
+    // per-file GetFileAttributesW stat calls (BUG-048).
+    std::wstring pattern = detail::nativePath(directory);
+    if (!pattern.empty() && pattern.back() != L'\\' && pattern.back() != L'/') pattern.push_back(L'\\');
+    pattern.push_back(L'*');
+    WIN32_FIND_DATAW findData{};
+    HANDLE rawFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (rawFind == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+        rawFind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &findData,
+                                   FindExSearchNameMatch, nullptr, 0);
     }
-    if (ec) {
-        out.paths.clear();
-        detail::fail(out,L"The playlist library could not be listed.",static_cast<DWORD>(ec.value()));
-        return out;
+    media::win32::UniqueFindHandle findHandle(rawFind);
+    if (!findHandle) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
+            detail::fail(out, L"The playlist library could not be listed.", err);
+            return out;
+        }
+    } else {
+        for (;;) {
+            if (!(findData.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+                const std::wstring_view name(findData.cFileName);
+                const auto dot = name.rfind(L'.');
+                if (dot != name.npos) {
+                    const auto ext = name.substr(dot);
+                    if (_wcsicmp(ext.data(), L".m3u8") == 0 || _wcsicmp(ext.data(), L".m3u") == 0) {
+                        out.paths.push_back((directory / name).wstring());
+                    }
+                }
+            }
+            if (!FindNextFileW(findHandle.get(), &findData)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_NO_MORE_FILES) {
+                    out.paths.clear();
+                    detail::fail(out, L"The playlist library could not be listed.", err);
+                    return out;
+                }
+                break;
+            }
+        }
     }
     std::sort(out.paths.begin(),out.paths.end());
     out.ok=true;
@@ -242,8 +351,8 @@ inline Result createEmptyPlaylist(fs::path const& profileRoot,std::wstring_view 
         // Recheck owned output directories immediately before exclusive open.
         if(!detail::directory(folder.parent_path(),result)||!detail::directory(folder,result))return result;
         detail::Handle file;
-        file.value=CreateFileW(detail::nativePath(candidate).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
-                               CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        file.reset(CreateFileW(detail::nativePath(candidate).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
+                               CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         if(file.value==INVALID_HANDLE_VALUE) {
             const auto code=GetLastError();
             if(code==ERROR_FILE_EXISTS||code==ERROR_ALREADY_EXISTS)continue;
@@ -425,8 +534,8 @@ inline bool retainEntryMetadata(std::string_view original,std::string& body,Resu
     return true;
 }
 inline bool relaxedOutputDirectory(fs::path const& folder,Handle& replacement,Result& out) {
-    replacement.value=CreateFileW(nativePath(folder).c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    replacement.reset(CreateFileW(nativePath(folder).c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(replacement.value==INVALID_HANDLE_VALUE)return fail(out,L"The playlist output directory could not be retained for rename.",GetLastError());
     FILE_ATTRIBUTE_TAG_INFO info{};
     if(!GetFileInformationByHandleEx(replacement.value,FileAttributeTagInfo,&info,sizeof(info)))
@@ -435,19 +544,33 @@ inline bool relaxedOutputDirectory(fs::path const& folder,Handle& replacement,Re
         return fail(out,L"The playlist output directory is redirected.",ERROR_REPARSE_TAG_INVALID);
     return true;
 }
+inline bool setDeleteOnClose(Handle const& file,bool enable,Result& out) noexcept {
+    FILE_DISPOSITION_INFO disposition{static_cast<BOOLEAN>(enable ? TRUE : FALSE)};
+    if(!SetFileInformationByHandle(file.value,FileDispositionInfo,&disposition,sizeof(disposition))) {
+        if (enable) out.cleanupWin32Error = GetLastError();
+        return false;
+    }
+    return true;
+}
 inline bool stagePlaylist(fs::path const& folder,std::string_view bytes,Handle& temporary,Result& out) {
+    (void)cleanupOrphanedPlaylistTemps(folder);
     static std::atomic<std::uint64_t> sequence{};
     for(unsigned i=0;i<maximumCreationAttempts;++i) {
         const auto name=L".playlist-save-"+std::to_wstring(GetCurrentProcessId())+L"-"+
             std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(sequence.fetch_add(1))+L".tmp";
-        temporary.value=CreateFileW(nativePath(folder/name).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
-            CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        temporary.reset(CreateFileW(nativePath(folder/name).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
+            CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         if(temporary.value!=INVALID_HANDLE_VALUE)break;
         const DWORD error=GetLastError();
         if(error!=ERROR_FILE_EXISTS&&error!=ERROR_ALREADY_EXISTS)
             return fail(out,L"A private playlist save file could not be created.",error);
     }
     if(temporary.value==INVALID_HANDLE_VALUE)return fail(out,L"No private playlist save name is available.",ERROR_FILE_EXISTS);
+    // Arm kernel delete-on-close immediately so hard termination never leaves
+    // an orphaned temporary file on disk (BUG-011 / P09).
+    if(!setDeleteOnClose(temporary,true,out)) {
+        return fail(out,L"The private playlist save file could not arm cleanup.",GetLastError());
+    }
     while(!bytes.empty()) {
         const DWORD chunk=static_cast<DWORD>(std::min<std::size_t>(bytes.size(),1024*1024));
         DWORD written=0;
@@ -486,6 +609,9 @@ inline bool atomicRename(Handle const& source,fs::path const& destination,Handle
     static_assert(renameInfoEx==FileRenameInfoEx);
 #endif
     info->Flags=FILE_RENAME_FLAG_REPLACE_IF_EXISTS|FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    if (!setDeleteOnClose(source, false, out)) {
+        return fail(out, L"The playlist save file could not be prepared for atomic rename.", GetLastError());
+    }
     // Win32's wrapper rejected the relative RootDirectory form with87 on the
     // actual host. Use the fully qualified extended path with retained ancestors.
     if(SetFileInformationByHandle(source.value,renameInfoEx,info,DWORD(length)))return true;
@@ -517,14 +643,14 @@ auto retrySharing(Operation&& operation,bool reopenReplaced=false) {
                          (reopenReplaced && result.win32Error==ERROR_DELETE_PENDING);
         if (!retry || result.cleanupWin32Error || attempt==4)
             return result;
-        Sleep(1);
+        media::win32::waitBackoff(attempt, 1, 16);
     }
 }
 inline LoadResult loadForEditingOnce(fs::path const& profileRoot,fs::path const& playlistPath) {
     LoadResult out;fs::path folder;std::vector<detail::Handle> retained;retained.reserve(260);
     if(!detail::profileDirectories(profileRoot,out,folder,retained,false)||!detail::pathForEditing(folder,playlistPath,out))return out;
-    detail::Handle file;file.value=CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
-        OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    detail::Handle file;file.reset(CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(file.value==INVALID_HANDLE_VALUE){detail::fail(out,L"The playlist could not be opened for editing.",GetLastError());return out;}
     // All subsequent reads and identity checks use the opened file. Keeping
     // the directory chain pinned during parsing would block an atomic save.
@@ -552,11 +678,11 @@ inline Result saveEntriesOnce(fs::path const& profileRoot,fs::path const& playli
     if(!detail::profileDirectories(profileRoot,out,folder,retained,false)||!detail::pathForEditing(folder,playlistPath,out))return out;
     detail::Handle writer;
     const auto lockPath=detail::nativePath(folder/L".playlist-edit.lock");
-    writer.value=CreateFileW(lockPath.c_str(),GENERIC_READ|DELETE,0,nullptr,
-        CREATE_NEW,FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    writer.reset(CreateFileW(lockPath.c_str(),GENERIC_READ|DELETE,0,nullptr,
+        CREATE_NEW,FILE_ATTRIBUTE_HIDDEN|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_DELETE_ON_CLOSE,nullptr));
     const bool previousLock=writer.value==INVALID_HANDLE_VALUE && GetLastError()==ERROR_FILE_EXISTS;
     if(previousLock)
-        writer.value=CreateFileW(lockPath.c_str(),GENERIC_READ|DELETE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+        writer.reset(CreateFileW(lockPath.c_str(),GENERIC_READ|DELETE,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(writer.value==INVALID_HANDLE_VALUE){detail::fail(out,L"Another playlist save is busy. Reload and try again.",GetLastError());return out;}
     BY_HANDLE_FILE_INFORMATION lockInfo{};
     if(!GetFileInformationByHandle(writer.value,&lockInfo) || lockInfo.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) || lockInfo.nNumberOfLinks!=1){
@@ -571,8 +697,8 @@ inline Result saveEntriesOnce(fs::path const& profileRoot,fs::path const& playli
     detail::Handle original;
     // Save reads the old snapshot and replaces its directory entry. Requesting
     // data-write access here conflicts with readers that permit replacement.
-    original.value=CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,
-        FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    original.reset(CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,
+        FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(original.value==INVALID_HANDLE_VALUE){detail::fail(out,L"The playlist is busy or read-only. It was not changed.",GetLastError());return out;}
     LoadResult current;BY_HANDLE_FILE_INFORMATION originalInfo{};
     if(!detail::read(original,current,&originalInfo)){out.error=current.error;out.win32Error=current.win32Error;return out;}
@@ -594,8 +720,8 @@ inline Result saveEntriesOnce(fs::path const& profileRoot,fs::path const& playli
     // sharing needed by the native atomic rename, retaining its identity.
     retained.pop_back();
     detail::Handle recheck;
-    recheck.value=CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    recheck.reset(CreateFileW(detail::nativePath(out.path).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     BY_HANDLE_FILE_INFORMATION now{};
     if(recheck.value==INVALID_HANDLE_VALUE||!detail::fileInformation(recheck,now,out)||!detail::sameIdentity(originalInfo,now)) {
         detail::fail(out,L"The playlist changed before commit. Reload it.",ERROR_FILE_INVALID);detail::discardCreated(temporary,out);return out;
@@ -635,25 +761,30 @@ inline Result exportQueue(fs::path const& profileRoot,std::vector<std::wstring> 
             detail::Handle outputDirectory;
             if(detail::relaxedOutputDirectory(folder,outputDirectory,out)) {
                 retained.pop_back();
-                for(unsigned attempt=1;attempt<=maximumCreationAttempts;++attempt) {
-                    auto name=title;
-                    if(attempt>1)name+=L" ("+std::to_wstring(attempt)+L")";
-                    auto path=folder/(name+L".m3u8");
-                    auto request=detail::renameRequest(path);
-                    // Zero-initialized ReplaceIfExists=FALSE. Existing exports
-                    // stay intact, even when another instance picks the same tick.
-                    if(SetFileInformationByHandle(staged.value,FileRenameInfo,request.data(),
-                                                  static_cast<DWORD>(request.size()*sizeof(request.front())))) {
-                        out.path=std::move(path);out.ok=true;return out;
+                if (!detail::setDeleteOnClose(staged, false, out)) {
+                    detail::fail(out, L"The queue playlist could not be prepared for publication.", GetLastError());
+                } else {
+                    for(unsigned attempt=1;attempt<=maximumCreationAttempts;++attempt) {
+                        auto name=title;
+                        if(attempt>1)name+=L" ("+std::to_wstring(attempt)+L")";
+                        auto path=folder/(name+L".m3u8");
+                        auto request=detail::renameRequest(path);
+                        // Zero-initialized ReplaceIfExists=FALSE. Existing exports
+                        // stay intact, even when another instance picks the same tick.
+                        if(SetFileInformationByHandle(staged.value,FileRenameInfo,request.data(),
+                                                      static_cast<DWORD>(request.size()*sizeof(request.front())))) {
+                            out.path=std::move(path);out.ok=true;return out;
+                        }
+                        const DWORD code=GetLastError();
+                        if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS) {
+                            detail::fail(out,L"The queue playlist could not be published.",code);break;
+                        }
                     }
-                    const DWORD code=GetLastError();
-                    if(code!=ERROR_FILE_EXISTS && code!=ERROR_ALREADY_EXISTS) {
-                        detail::fail(out,L"The queue playlist could not be published.",code);break;
-                    }
+                    if(!out.win32Error)detail::fail(out,L"All queue playlist names for this save are in use.",ERROR_FILE_EXISTS);
                 }
-                if(!out.win32Error)detail::fail(out,L"All queue playlist names for this save are in use.",ERROR_FILE_EXISTS);
             }
         } catch(...) {
+            media::ffi::classifyCurrentException("playlist_creation::exportQueue");
             detail::discardCreated(staged,out);throw;
         }
         detail::discardCreated(staged,out);

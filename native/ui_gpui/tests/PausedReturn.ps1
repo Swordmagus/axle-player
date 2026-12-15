@@ -77,9 +77,10 @@ function Wait-PausedBackground($coverForm){
         if($away.samples%10 -eq 1 -or $ms -ge 1000*$AwaySeconds){
             [IO.File]::WriteAllText($nextMarker,($away|ConvertTo-Json))
             try{[IO.File]::Move($nextMarker,$marker,$true)}
-            catch [IO.IOException]{
-                if(($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32,33){throw}
-                # A progress reader may hold the old snapshot. The next sample will replace it.
+            catch [IO.IOException],[UnauthorizedAccessException]{
+                $code=($_.Exception.GetBaseException().HResult -band 0xffff)
+                if($_.Exception -is [IO.IOException] -and $code -notin 32,33){throw}
+                # A progress reader or AV scanner may hold the old snapshot. The next sample will replace it.
                 $away.markerContentions=1+[int]$away.markerContentions
             }
         }

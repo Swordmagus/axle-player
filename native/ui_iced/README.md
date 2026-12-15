@@ -1,3 +1,11 @@
+# Deprecated / Archived Prototype — Iced Comparison Shell (BUG-031)
+
+> **Status: DEPRECATED / ARCHIVED COMPARISON PROTOTYPE**
+>
+> This Iced shell is retained solely as a historical single-window composition comparison artifact.
+> The active, shipping UI is [`../ui_gpui/`](../ui_gpui/). Do not add new product features here;
+> idle/paused timer suspension (`BUG-017`) is applied to prevent background CPU burn when running legacy comparisons.
+
 # Iced playback comparison on Windows
 
 Run the [paired builds and headless checks](../playback_client/README.md#rebuild-and-check) with the same playback DLL and source hashes. Use a fresh output folder and a unique `--test-window-title`. The shell accepts one `--open` path and `--backend vlc` or `--backend mpc-native`.

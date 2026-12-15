@@ -178,7 +178,7 @@ $hashes=[ordered]@{}
 foreach ($path in $BuildReceipt,$PSCommandPath) { $hashes[$path]=(Get-FileHash -LiteralPath $path).Hash }
 $hashes[$shell]=$build.shellSha256
 $hashes[(Join-Path (Split-Path $shell) 'MediaPlayer.PlaybackBridge.dll')]=$build.bridgeSha256
-foreach ($suffix in 'src/main.rs','src/controls.rs','gpui_windows/player.patch','gpui_windows/video_plane.rs') {
+foreach ($suffix in 'src/main.rs','src/controls/mod.rs','gpui_windows/player.patch','gpui_windows/video_plane.rs') {
     $rows=@($build.inputHashes | Where-Object { $_.Path.Replace('\','/').EndsWith("/ui_gpui/$suffix") })
     if ($rows.Count -ne 1) { throw "Missing or ambiguous input $suffix." }
     $hashes[$rows[0].Path]=$rows[0].Hash

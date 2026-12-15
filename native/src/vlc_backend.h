@@ -6,6 +6,11 @@
 
 namespace media {
 namespace vlc_detail {
+// Retire audio-only paused libVLC pipelines after 120 seconds of continuous
+// background pause with exact-PTS resume, while preserving live video frames
+// and DirectComposition extent contracts on paused video windows (BUG-047).
+inline constexpr ULONGLONG pausedDwellRetireMs = 120000;
+
 inline void joinOpeningWorker(std::jthread& worker) {
     if (!worker.joinable()) return;
     worker.request_stop();
@@ -37,6 +42,7 @@ inline std::int64_t seekMilliseconds(double seconds, std::int64_t duration) noex
 class VlcBackend final : public Backend {
 public:
     explicit VlcBackend(std::filesystem::path runtime);
+    void setStateChangedCallback(StateChangedCallback callback) override;
     bool prepareRtx(bool enable) override;
     std::uint32_t rtxStatus() const override;
     ~VlcBackend() override;

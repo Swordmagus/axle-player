@@ -55,37 +55,61 @@ $actual=(git -C $zed rev-parse HEAD).Trim()
 if ($LASTEXITCODE -or $actual -ne $revision) { throw 'Unexpected GPUI source revision' }
 
 $patch=Join-Path $PSScriptRoot 'gpui_windows/player.patch'
-git -C $zed apply --check $patch 2>$null
-if (!$LASTEXITCODE) {
-    git -C $zed apply $patch
-    if ($LASTEXITCODE) { throw 'Could not apply the GPUI playback patch' }
-}
 $copies=[ordered]@{}
 foreach ($file in 'video_plane.rs','display_color.rs','display_color.cpp','window_corners.rs') {
     $copies["crates/gpui_windows/src/$file"]="$PSScriptRoot/gpui_windows/$file"
 }
 $copies['crates/gpui_windows/src/player_viewport.rs']="$PSScriptRoot/../playback_client/src/viewport.rs"
-foreach ($copy in $copies.GetEnumerator()) {
-    Copy-Item -LiteralPath $copy.Value -Destination (Join-Path $zed $copy.Key)
+$zedUpToDate=$false
+try {
+    $null=Assert-ZedInputs $zed $revision $patch $copies
+    $zedUpToDate=$true
+} catch { $zedUpToDate=$false }
+if (!$zedUpToDate) {
+    git -C $zed checkout -- . 2>$null
+    if ($LASTEXITCODE) { throw 'Could not reset the pinned GPUI worktree before patching' }
+    git -C $zed clean -fd 2>$null
+    if ($LASTEXITCODE) { throw 'Could not clean the pinned GPUI worktree before patching' }
+    git -C $zed apply --check $patch 2>$null
+    if ($LASTEXITCODE) { throw 'The GPUI playback patch failed applicability check' }
+    git -C $zed apply $patch
+    if ($LASTEXITCODE) { throw 'Could not apply the GPUI playback patch' }
+    foreach ($copy in $copies.GetEnumerator()) {
+        Copy-Item -LiteralPath $copy.Value -Destination (Join-Path $zed $copy.Key)
+    }
 }
 $gpuiInputs=@(Assert-ZedInputs $zed $revision $patch $copies)
 
-# Stage both crates from the same revision. Identical input lists feed the receipt.
+# Stage ui_gpui, playback_client, and axle_core from the same revision.
 $client=(Resolve-Path -LiteralPath "$PSScriptRoot/../playback_client").Path
+$core=(Resolve-Path -LiteralPath "$PSScriptRoot/../axle_core").Path
 $stagedRust=[ordered]@{}
-$rustInputs=@(foreach ($source in $PSScriptRoot,$client) {
+$rustInputs=@(foreach ($source in $PSScriptRoot,$client,$core) {
     $destination=Join-Path "$BuildRoot/native" (Split-Path $source -Leaf)
-    $files=@('Cargo.toml','Cargo.lock')
+    $files=@('Cargo.toml')
+    if (Test-Path -LiteralPath "$source/Cargo.lock") { $files+='Cargo.lock' }
     if ($source -eq $client) { $files+='build.rs' }
     $files+=@(Get-ChildItem -LiteralPath "$source/src" -File -Recurse -Filter '*.rs' |
         ForEach-Object { [IO.Path]::GetRelativePath($source,$_.FullName) })
+    if ($source -ne $destination -and (Test-Path -LiteralPath "$destination/src")) {
+        $wanted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($f in $files) { [void]$wanted.Add($f.Replace('\','/')) }
+        foreach ($old in Get-ChildItem -LiteralPath "$destination/src" -File -Recurse -Filter '*.rs') {
+            $rel=[IO.Path]::GetRelativePath($destination,$old.FullName).Replace('\','/')
+            if (!$wanted.Contains($rel)) { Remove-Item -LiteralPath $old.FullName -Force }
+        }
+    }
     foreach ($file in $files) {
         $inputFile=Join-Path $source $file
         $target=Join-Path $destination $file
         $stagedRust[[IO.Path]::GetFullPath($inputFile)]=$target
         if ($source -ne $destination) {
-            New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
-            Copy-Item -LiteralPath $inputFile -Destination $target
+            $needsCopy=!(Test-Path -LiteralPath $target) -or
+                ((Get-FileHash -LiteralPath $inputFile).Hash -ne (Get-FileHash -LiteralPath $target).Hash)
+            if ($needsCopy) {
+                New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+                Copy-Item -LiteralPath $inputFile -Destination $target
+            }
         }
         $inputFile
     }
@@ -113,15 +137,19 @@ New-Item -ItemType Directory -Force -Path "$ffmpegConfig/libavutil" | Out-Null
 #define AV_HAVE_FAST_UNALIGNED 1
 '@ | Set-Content -LiteralPath "$ffmpegConfig/libavutil/avconfig.h" -Encoding ascii
 $flags=@(
-    '-std=c++20','-O2','-DNDEBUG','-DMEDIA_ENABLE_ISOLATED_VLC','-DMEDIA_GPUI_BITMAP_SUBTITLES','-DUNICODE','-D_UNICODE',
-    '-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-DNTDDI_VERSION=0x0A00000B','-shared','-static',
-    '-Wl,--no-insert-timestamp','-Wall','-Wextra','-Wno-unused-parameter','-fms-extensions',
-    '-I',$ControllerSource,'-I',"$NativeSource/src",'-I',"$NativeSource/ui_winui",
+    '-std=c++20','-O2','-DNDEBUG','-D_FORTIFY_SOURCE=2','-DMEDIA_ENABLE_ISOLATED_VLC','-DMEDIA_GPUI_BITMAP_SUBTITLES',
+    '-DAXLE_ENABLE_VLC=1','-DAXLE_ENABLE_MPV=1','-DAXLE_ENABLE_MPC_COMPAT=1',
+    '-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-DNTDDI_VERSION=0x0A00000B',
+    '-shared','-static','-fstack-protector-strong','-ftrivial-auto-var-init=zero','-Wformat','-Wformat-security',
+    '-Wl,--no-insert-timestamp','-Wl,--dynamicbase','-Wl,--high-entropy-va','-Wl,--nxcompat',
+    '-Wall','-Wextra','-Wno-unused-parameter','-fms-extensions',
+    '-I',$ControllerSource,'-I',"$NativeSource/src",
     '-I',"$SharedProject/native/src",'-I',"$SharedProject/upstream/vlc/include",
+    '-I',"$SharedProject/upstream/mpv/include",
     '-I',$ffmpegConfig,'-I',$ffmpeg
 )
 $inputs=@("$PSScriptRoot/bridge.cpp","$ControllerSource/playback_controller.cpp")
-$inputs+=@('vlc_backend.cpp','isolated_vlc_backend.cpp','mpc_backend.cpp','media_probe.cpp' |
+$inputs+=@('vlc_backend.cpp','isolated_vlc_backend.cpp','mpv_backend.cpp','mpc_backend.cpp','media_probe.cpp' |
     ForEach-Object { Join-Path "$NativeSource/src" $_ })
 $localDirectShow=Join-Path $ControllerSource 'directshow_backend.cpp'
 $inputs+=if (Test-Path -LiteralPath $localDirectShow) { $localDirectShow } else { Join-Path "$NativeSource/src" 'directshow_backend.cpp' }
@@ -134,7 +162,7 @@ $sourceFiles=$nativeInputs+$rustInputs+$gpuiInputs+@(
     "$PSScriptRoot/gpui_windows/display_color.rs","$PSScriptRoot/gpui_windows/display_color.cpp",
     "$PSScriptRoot/gpui_windows/window_corners.rs")
 $sourceRoots=[ordered]@{
-    native=$NativeSource; controller=$ControllerSource; frontend=$PSScriptRoot; client=$client
+    native=$NativeSource; controller=$ControllerSource; frontend=$PSScriptRoot; client=$client; core=$core
     upstream="$SharedProject/upstream"; generated=$ffmpegConfig; zed=$zed; shared="$SharedProject/native/src"
 }
 $inputHashes=@(Get-InputRecords $sourceFiles $sourceRoots)
@@ -154,7 +182,7 @@ Assert-StagedInputs
 $linkMap=Join-Path $BuildRoot 'bridge.map'
 $output=@(
     '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
-    '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
+    '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lbcrypt','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
     "-Wl,-Map,$linkMap","-Wl,--out-implib,$bin/libMediaPlayer.PlaybackBridge.dll.a",'-o',"$bin/MediaPlayer.PlaybackBridge.dll"
 )
 & $clang @flags @inputs @output *> "$BuildRoot/bridge-build.log"
@@ -176,12 +204,15 @@ if ($Configuration -eq 'Release') {
     if ($fxc) { $env:GPUI_FXC_PATH=$fxc.Source }
     else {
         $env:GPUI_FXC_PATH=Join-Path $BuildRoot 'Compile-GpuiShader.exe'
-        & $clang '-std=c++20' -O2 -static -municode "$PSScriptRoot/Compile-GpuiShader.cpp" -ld3dcompiler -o $env:GPUI_FXC_PATH
+        & $clang '-std=c++20' '-O2' '-static' '-municode' '-fstack-protector-strong' '-Wl,--dynamicbase' '-Wl,--high-entropy-va' '-Wl,--nxcompat' "$PSScriptRoot/Compile-GpuiShader.cpp" '-ld3dcompiler' '-o' $env:GPUI_FXC_PATH
         if ($LASTEXITCODE) { throw 'Could not build the local Shader Model 4.1 compiler driver' }
     }
     $args+='--release'
 }
-$args+=@('--','-C','link-self-contained=no')
+$args+=@('--','-C','link-self-contained=no',
+    '-C','link-arg=-Wl,--dynamicbase',
+    '-C','link-arg=-Wl,--high-entropy-va',
+    '-C','link-arg=-Wl,--nxcompat')
 & cargo @args *> "$BuildRoot/gpui-$Configuration.log"
 if ($LASTEXITCODE) { Get-Content "$BuildRoot/gpui-$Configuration.log" -Tail 65; throw 'GPUI compilation failed' }
 
@@ -218,7 +249,38 @@ if ($LASTEXITCODE -or !$imports -or $imports -match '(?i)(microsoft\.ui\.|window
 }
 Assert-ClosedLayout $runtime $runtimeFiles -RuntimeTarget $sourceRuntimes
 $componentPackage = if (!$SkipComponentPackage) {
-    & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components')
+    $compBridgeDir = Join-Path $BuildRoot 'mpc-components-bridge'
+    New-Item -ItemType Directory -Force -Path $compBridgeDir | Out-Null
+    $compBridge = Join-Path $compBridgeDir 'MediaPlayer.PlaybackBridge.dll'
+    $compLinkMap = Join-Path $BuildRoot 'bridge-components.map'
+    $compFlags = @(
+        '-std=c++20','-O2','-DNDEBUG','-D_FORTIFY_SOURCE=2','-DMEDIA_GPUI_BITMAP_SUBTITLES',
+        '-DAXLE_ENABLE_VLC=0','-DAXLE_ENABLE_MPV=0','-DAXLE_ENABLE_MPC_COMPAT=0',
+        '-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-DNTDDI_VERSION=0x0A00000B',
+        '-shared','-static','-fstack-protector-strong','-ftrivial-auto-var-init=zero','-Wformat','-Wformat-security',
+        '-Wl,--no-insert-timestamp','-Wl,--dynamicbase','-Wl,--high-entropy-va','-Wl,--nxcompat',
+        '-Wall','-Wextra','-Wno-unused-parameter','-fms-extensions',
+        '-I',$ControllerSource,'-I',"$NativeSource/src",
+        '-I',"$SharedProject/native/src",'-I',$ffmpegConfig,'-I',$ffmpeg
+    )
+    $compDirectShow = if (Test-Path -LiteralPath $localDirectShow) { $localDirectShow } else { Join-Path "$NativeSource/src" 'directshow_backend.cpp' }
+    $compInputs = @("$PSScriptRoot/bridge.cpp","$ControllerSource/playback_controller.cpp",
+        (Join-Path "$NativeSource/src" 'media_probe.cpp'),
+        $compDirectShow)
+    $compOutput = @(
+        '-ldcomp','-ld3d11','-ldxgi','-ld2d1','-ldwrite','-ldwmapi','-lole32','-loleaut32','-luuid','-luser32',
+        '-lgdi32','-lshell32','-lcomdlg32','-lcomctl32','-ladvapi32','-lbcrypt','-lstrmiids','-lversion','-lwindowscodecs','-lshlwapi',
+        "-Wl,-Map,$compLinkMap",'-o',$compBridge
+    )
+    & $clang @compFlags @compInputs @compOutput *> "$BuildRoot/bridge-components-build.log"
+    if ($LASTEXITCODE) { Get-Content "$BuildRoot/bridge-components-build.log" -Tail 45; throw 'Component-only playback bridge compilation failed' }
+    $mapText = Get-Content -LiteralPath $compLinkMap -Raw
+    foreach ($forbidden in 'VlcBackend','IsolatedVlcBackend','MpvBackend','MpcBackend','libvlc_') {
+        if ($mapText -match $forbidden) {
+            throw "Component-only bridge link map unexpectedly contains inactive adapter symbol: $forbidden"
+        }
+    }
+    & "$PSScriptRoot/Stage-MpcComponents.ps1" -Runtime $runtime -Destination (Join-Path $OutputRoot 'mpc-components') -BridgeOverride $compBridge -BridgeMap $compLinkMap
 }
 Assert-StagedInputs
 $null=Assert-ZedInputs $zed $revision $patch $copies
@@ -250,7 +312,7 @@ $materials=[ordered]@{
     componentPackage=$componentPackage;
     gpuiRevision=$revision; configuration=$Configuration; imports=$imports;
     sourceId=$env:MEDIA_PLAYER_SOURCE_ID; sourceIdVersion=2; inputHashes=$inputHashes
-    edition='full'; capabilities=@('directshow','vlc','mpc-hc'); compiledAdapters=@('directshow','vlc','mpc-hc')
+    edition='full'; capabilities=@('directshow','vlc','mpv','mpc-hc'); compiledAdapters=@('directshow','vlc','mpv','mpc-hc')
     materials=$materials
     importLibrarySha256=(Get-FileHash -LiteralPath "$bin/libMediaPlayer.PlaybackBridge.dll.a").Hash
 } | ConvertTo-Json -Depth 8 | Tee-Object -FilePath "$OutputRoot/build-$Configuration.json"

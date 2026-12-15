@@ -3,22 +3,59 @@
 #define UNICODE
 #define _UNICODE
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <filesystem>
+#include <functional>
+#include <future>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
-#include <memory>
-#include <filesystem>
-#include <future>
-#include <array>
-#include <optional>
-#include <algorithm>
-#include <cmath>
 #include "timing_commands.h"
 #include "native_diagnostic.h"
 
+// Compile-time backend adapter gating (A11 / BUG-039).
+// Full edition enables VLC, libmpv, and optional MPC-HC compatibility.
+// Component-only builds define AXLE_ENABLE_VLC=0, AXLE_ENABLE_MPV=0,
+// AXLE_ENABLE_MPC_COMPAT=0 so unused adapters are omitted from the binary.
+#ifndef AXLE_ENABLE_VLC
+#define AXLE_ENABLE_VLC 1
+#endif
+#ifndef AXLE_ENABLE_MPV
+#define AXLE_ENABLE_MPV 1
+#endif
+#ifndef AXLE_ENABLE_MPC_COMPAT
+#define AXLE_ENABLE_MPC_COMPAT 1
+#endif
+
 namespace media {
+enum class BackendKind : std::uint32_t {
+    vlc = 1,
+    directShow = 2,
+    mpc = 3,
+    mpv = 4,
+};
+
+inline constexpr const wchar_t* backendChoiceName(BackendKind kind) noexcept {
+    switch (kind) {
+    case BackendKind::vlc: return L"vlc";
+    case BackendKind::directShow: return L"directshow";
+    case BackendKind::mpc: return L"mpc";
+    case BackendKind::mpv: return L"mpv";
+    }
+    return L"";
+}
+
 enum class Status { stopped, opening, playing, paused, ended, error };
 enum class BackendRetirement { useShutdown, pending, overdue };
 struct Track { int id; std::wstring name; bool selected = false; };
@@ -80,11 +117,24 @@ struct Snapshot {
     diagnostic::Origin origin{};
 };
 class Backend {
+public:
+    using StateChangedCallback = std::function<void()>;
 protected:
     diagnostic::Origin openingOrigin_{};
     diagnostic::Sink diagnosticSink_{};
+    StateChangedCallback stateChangedCallback_{};
+    void notifyStateChanged() const noexcept {
+        if (!stateChangedCallback_) return;
+        try { stateChangedCallback_(); } catch (...) {}
+    }
 public:
     virtual void setDiagnosticSink(diagnostic::Sink sink) { diagnosticSink_=std::move(sink); }
+    // Optional event-driven dirty notification hook (BUG-016 / R07).
+    // Backends may invoke this from worker threads; callbacks must be thread-safe
+    // and non-blocking (e.g. SetEvent / PostMessageW).
+    virtual void setStateChangedCallback(StateChangedCallback callback) {
+        stateChangedCallback_ = std::move(callback);
+    }
     diagnostic::Origin openingDiagnostic() const noexcept { return openingOrigin_; }
     virtual ~Backend() = default;
     virtual const wchar_t* id() const = 0;
@@ -185,6 +235,21 @@ public:
 };
 std::unique_ptr<Backend> makeVlc(const std::filesystem::path& runtime);
 std::unique_ptr<Backend> makeMpc(const std::filesystem::path& runtime, const std::filesystem::path& config);
+std::unique_ptr<Backend> makeMpv(const std::filesystem::path& runtime);
+
+using MpvFactoryFn = std::unique_ptr<Backend> (*)(const std::filesystem::path&);
+namespace detail {
+inline std::atomic<MpvFactoryFn>& mpvFactoryStorage() noexcept {
+    static std::atomic<MpvFactoryFn> fn{nullptr};
+    return fn;
+}
+} // namespace detail
+inline void registerMpvFactory(MpvFactoryFn factory) noexcept {
+    detail::mpvFactoryStorage().store(factory, std::memory_order_release);
+}
+inline MpvFactoryFn registeredMpvFactory() noexcept {
+    return detail::mpvFactoryStorage().load(std::memory_order_acquire);
+}
 }
 
 namespace media::navigation {

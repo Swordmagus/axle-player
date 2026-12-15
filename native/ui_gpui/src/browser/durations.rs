@@ -1,6 +1,9 @@
 //! The native probe returns either a positive duration or no result. It
 //! cannot distinguish a transient reader error from durationless media, so
 //! retry the latter at most once per scan, only if the item is still visible.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -307,6 +310,80 @@ mod tests {
         assert_eq!(cache.next(due + BACKOFF).unwrap().1, new);
         assert!(cache.finish(path.clone(), new, Some(9), due + BACKOFF));
         assert_eq!(cache.duration(&path), Some(9));
+    }
+
+    #[test]
+    fn slow_cancelled_reads_retain_worker_slots_and_never_double_probe() {
+        let mut cache = Durations::default();
+        let now = Instant::now();
+        cache.viewport(visible(&["slow1", "slow2", "waiting"]));
+        let (p1, s1, c1) = cache.next(now).unwrap();
+        let (p2, s2, c2) = cache.next(now).unwrap();
+        // Both MAX_RUNNING slots occupied; third item cannot launch yet.
+        assert!(cache.next(now).is_none());
+        assert!(cache.retry_deadline().is_none());
+
+        // Scroll viewport completely away -> both slow in-flight reads are marked cancelled,
+        // yet their slots stay reserved until the native threads return.
+        cache.viewport(visible(&["fresh1", "fresh2"]));
+        assert!(c1.load(Ordering::Relaxed));
+        assert!(c2.load(Ordering::Relaxed));
+        assert!(cache.next(now).is_none());
+
+        // Scrolling back onto "slow1" while still in-flight must NEVER double-probe it.
+        cache.viewport(visible(&["slow1", "fresh1"]));
+        assert!(cache.next(now).is_none());
+
+        // When slow1 returns, its cancelled result is discarded and because slow1 is visible
+        // again it transitions back to Queued; freeing the slot lets it be re-probed cleanly.
+        assert!(!cache.finish(p1.clone(), s1, Some(5000), now));
+        assert_eq!(cache.duration(&p1), None);
+        let (requeued, _, c_requeued) = cache.next(now).unwrap();
+        assert_eq!(requeued, p1);
+        assert!(!c_requeued.load(Ordering::Relaxed));
+        assert!(cache.finish(requeued, s1, Some(5000), now));
+        assert_eq!(cache.duration(&p1), Some(5000));
+
+        // slow2 is no longer visible; finishing it removes it cleanly without caching stale data.
+        assert!(!cache.finish(p2.clone(), s2, Some(9000), now));
+        assert_eq!(cache.duration(&p2), None);
+    }
+
+    #[test]
+    fn stale_revision_and_epoch_results_are_rejected_and_viewport_coalesces_bursts() {
+        let mut cache = Durations::default();
+        let t0 = Instant::now();
+        let rev1 = Some(SystemTime::UNIX_EPOCH);
+        let rev2 = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(60));
+
+        // Rapid viewport bursts within SETTLE coalesce into a single settled probe.
+        for step in 0..10 {
+            let t = t0 + Duration::from_millis(step * 10);
+            cache.publish(
+                vec![(PathBuf::from(format!("burst-{step}.mp4")), rev1)],
+                t,
+            );
+            assert!(cache.next(t).is_none());
+        }
+        let settled_at = t0 + Duration::from_millis(90) + SETTLE;
+        assert_eq!(cache.retry_deadline(), Some(settled_at));
+        let (path, old_stamp, token) = cache.next(settled_at).unwrap();
+        assert_eq!(path, PathBuf::from("burst-9.mp4"));
+        assert_eq!(old_stamp, rev1);
+
+        // File is rewritten on disk and library refreshes while rev1 probe is still running.
+        cache.refresh(std::iter::once((path.as_path(), rev2)));
+        cache.viewport(vec![(path.clone(), rev2)]);
+        assert!(token.load(Ordering::Relaxed));
+
+        // Delayed rev1 result must be rejected; rev2 must then be probed and stored.
+        assert!(!cache.finish(path.clone(), rev1, Some(1111), settled_at));
+        assert_eq!(cache.duration(&path), None);
+        let (retry_path, retry_stamp, _) = cache.next(settled_at).unwrap();
+        assert_eq!(retry_path, path);
+        assert_eq!(retry_stamp, rev2);
+        assert!(cache.finish(path.clone(), rev2, Some(2222), settled_at));
+        assert_eq!(cache.duration(&path), Some(2222));
     }
 }
 

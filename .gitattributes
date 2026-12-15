@@ -1,5 +1,15 @@
 # Keep the Windows release inputs byte-identical across fresh checkouts.
+Dependencies.lock text eol=lf
+.clang-tidy text eol=lf
+.github/workflows/*.yml text eol=lf
 native/src/* text eol=crlf
+native/src/win32_handle.h text eol=lf
+native/src/crypto_sha256.h text eol=lf
+native/src/ffi_guard.h text eol=lf
+native/src/presentation_policy.h text eol=lf
+native/src/reference_transport_values.h text eol=lf
+native/src/transport_visibility.h text eol=lf
+native/tests/security_hardening_tests.cpp text eol=lf
 native/src/disc_folder.h text eol=lf
 native/src/directshow_*_subtitles.h text eol=lf
 # Mixed line endings in the released header.

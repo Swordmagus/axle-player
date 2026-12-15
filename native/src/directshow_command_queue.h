@@ -1,6 +1,15 @@
 #pragma once
 #include "backend.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <deque>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <utility>
 
 namespace media::directshow_detail {
@@ -38,6 +47,168 @@ struct Command {
   NavigationKind navigation = NavigationKind::videoTrack;
   int title = -1;
   std::uint64_t token = 0;
+};
+
+// Interruptible timed wait backed by std::condition_variable::wait_until
+// (BUG-019). Replaces blocking Sleep() inside command queue threads so
+// shutdown, stop, and cancellation wake immediately without polling.
+class InterruptibleWait {
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool cancelled_{false};
+
+public:
+  template <typename Predicate>
+  bool waitUntil(std::chrono::steady_clock::time_point deadline, Predicate&& stopRequested) {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_until(lock, deadline, [&] { return cancelled_ || stopRequested(); });
+  }
+
+  template <typename Predicate>
+  bool waitFor(std::chrono::milliseconds duration, Predicate&& stopRequested) {
+    if (duration <= std::chrono::milliseconds::zero()) {
+      std::lock_guard lock(mutex_);
+      return cancelled_ || stopRequested();
+    }
+    return waitUntil(std::chrono::steady_clock::now() + duration, std::forward<Predicate>(stopRequested));
+  }
+
+  bool waitFor(std::chrono::milliseconds duration) {
+    return waitFor(duration, [] { return false; });
+  }
+
+  void notify() {
+    {
+      std::lock_guard lock(mutex_);
+      cancelled_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void reset() {
+    std::lock_guard lock(mutex_);
+    cancelled_ = false;
+  }
+};
+
+// Explicit DirectShow cooperative retirement state machine and overdue notice
+// hook (BUG-012 / C06). Prevents launching a second playback pipeline while a
+// stalled in-process COM graph is quarantined and surfaces an explicit notice
+// for the UI once the shutdown budget expires.
+enum class RetirementPhase { active, retiring, overdue, joined };
+
+struct OverdueRetirementNotice {
+  std::uint64_t startedAtMs{};
+  std::uint64_t observedAtMs{};
+  std::uint64_t budgetMs{};
+  std::wstring message;
+};
+
+class RetirementQuarantine {
+public:
+  static constexpr std::uint64_t defaultBudgetMs = 8000;
+  using OverdueCallback = std::function<void(const OverdueRetirementNotice&)>;
+
+private:
+  mutable std::mutex mutex_;
+  RetirementPhase phase_{RetirementPhase::active};
+  std::uint64_t startedAtMs_{0};
+  std::uint64_t budgetMs_{defaultBudgetMs};
+  bool overdueNotified_{false};
+  std::optional<OverdueRetirementNotice> notice_;
+  OverdueCallback onOverdue_;
+
+public:
+  void setOverdueCallback(OverdueCallback callback) {
+    std::lock_guard lock(mutex_);
+    onOverdue_ = std::move(callback);
+  }
+
+  RetirementPhase phase() const noexcept {
+    std::lock_guard lock(mutex_);
+    return phase_;
+  }
+
+  bool isQuarantined() const noexcept {
+    std::lock_guard lock(mutex_);
+    return phase_ == RetirementPhase::retiring || phase_ == RetirementPhase::overdue;
+  }
+
+  // Strictly enforces the single active pipeline invariant: no second graph may
+  // launch while the previous graph is still retiring or overdue.
+  bool canAdmitNewPipeline() const noexcept {
+    std::lock_guard lock(mutex_);
+    return phase_ == RetirementPhase::active || phase_ == RetirementPhase::joined;
+  }
+
+  std::optional<OverdueRetirementNotice> activeNotice() const {
+    std::lock_guard lock(mutex_);
+    return notice_;
+  }
+
+  RetirementPhase beginRetirement(std::uint64_t nowMs, std::uint64_t budgetMs = defaultBudgetMs) {
+    std::lock_guard lock(mutex_);
+    if (phase_ == RetirementPhase::active || phase_ == RetirementPhase::joined) {
+      phase_ = RetirementPhase::retiring;
+      startedAtMs_ = nowMs;
+      budgetMs_ = budgetMs;
+      overdueNotified_ = false;
+      notice_.reset();
+    }
+    return phase_;
+  }
+
+  RetirementPhase poll(std::uint64_t nowMs, bool workerExited) {
+    OverdueCallback callback;
+    OverdueRetirementNotice payload{};
+    bool invoke = false;
+    RetirementPhase current{};
+    {
+      std::lock_guard lock(mutex_);
+      if (workerExited) {
+        if (phase_ == RetirementPhase::retiring || phase_ == RetirementPhase::overdue) {
+          phase_ = RetirementPhase::joined;
+          notice_.reset();
+        }
+        return phase_;
+      }
+      if (phase_ == RetirementPhase::retiring && nowMs >= startedAtMs_ &&
+          nowMs - startedAtMs_ >= budgetMs_) {
+        phase_ = RetirementPhase::overdue;
+        payload = OverdueRetirementNotice{
+            startedAtMs_,
+            nowMs,
+            budgetMs_,
+            L"Waiting for the previous native DirectShow graph to finish cleanup. "
+            L"Playback is quarantined until teardown completes."};
+        notice_ = payload;
+        if (!overdueNotified_ && onOverdue_) {
+          overdueNotified_ = true;
+          callback = onOverdue_;
+          invoke = true;
+        }
+      }
+      current = phase_;
+    }
+    if (invoke) {
+      callback(payload);
+    }
+    return current;
+  }
+
+  // Resets quarantine only after confirmed join; refuses to clear while a live
+  // stalled COM filter graph is still running.
+  bool resetAfterJoin() noexcept {
+    std::lock_guard lock(mutex_);
+    if (phase_ == RetirementPhase::retiring || phase_ == RetirementPhase::overdue) {
+      return false;
+    }
+    phase_ = RetirementPhase::active;
+    startedAtMs_ = 0;
+    overdueNotified_ = false;
+    notice_.reset();
+    return true;
+  }
 };
 
 // Callers that own a geometry slot can always keep the latest dimensions.

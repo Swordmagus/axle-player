@@ -1,6 +1,7 @@
 //! Independent lifetimes for playback alerts, fullscreen headings and the pointer.
 //! Never change the process-wide ShowCursor counter or a system preference.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use gpui::SharedString;
 use media_player_client::windows_appearance::update_cursor;
@@ -39,6 +40,18 @@ impl Overlay {
         false
     }
 
+    pub fn alert_deadline(&self) -> Option<Instant> {
+        self.message.as_ref().map(|(_, start)| *start + ALERT)
+    }
+
+    pub fn cursor_deadline(&self) -> Option<Instant> {
+        if self.cursor_hidden {
+            None
+        } else {
+            self.last_pointer.map(|(_, _, last)| last + IDLE)
+        }
+    }
+
     pub fn reveal_title(
         &mut self,
         full: bool,
@@ -51,10 +64,14 @@ impl Overlay {
             self.title_changed = None;
             self.title = 0.0;
         } else {
-            if self.title_changed.is_none_or(|(_, _, old)| old != show) {
-                self.title_changed = Some((now, before, show));
-            }
-            let (start, from, _) = self.title_changed.unwrap();
+            let (start, from, _) = match self.title_changed {
+                Some(state) if state.2 == show => state,
+                _ => {
+                    let state = (now, before, show);
+                    self.title_changed = Some(state);
+                    state
+                }
+            };
             let t = if reduce_motion {
                 1.0
             } else {

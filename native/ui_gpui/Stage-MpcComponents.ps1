@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Runtime,
-    [Parameter(Mandatory)][string]$Destination
+    [Parameter(Mandatory)][string]$Destination,
+    [string]$BridgeOverride,
+    [string]$BridgeMap
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,7 +43,11 @@ New-Item -ItemType Directory -Force -Path $Destination | Out-Null
 Assert-ClosedLayout $Destination $layout -AllowMissing
 
 $hashes = foreach ($relative in $files) {
-    $source = Join-Path $Runtime $relative
+    $source = if ($BridgeOverride -and $relative -eq "$binaryFolder/MediaPlayer.PlaybackBridge.dll") {
+        (Resolve-Path -LiteralPath $BridgeOverride).ProviderPath
+    } else {
+        Join-Path $Runtime $relative
+    }
     $target = Join-Path $Destination $relative
     $folder = Split-Path $target -Parent
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
@@ -58,12 +64,17 @@ $launcher = Join-Path $Destination 'Launch Media Player.cmd'
 @echo off
 start "" "%~dp0artifacts\native-gpui\MediaPlayer.GPUI.exe" %*
 '@ | Set-Content -LiteralPath $launcher -Encoding ascii
+$compiledAdapters = if ($BridgeOverride) { @('directshow') } else { @('directshow','vlc','mpv','mpc-hc') }
 $receipt = Join-Path $Destination 'component-manifest.json'
-[ordered]@{
+$manifestBody = [ordered]@{
     edition = 'mpc-components'; engine = 'mpc-native'; capabilities = @('directshow')
-    compiledAdapters = @('directshow','vlc','mpc-hc')
+    compiledAdapters = $compiledAdapters
     files = @($hashes); launcherSha256 = (Get-FileHash -LiteralPath $launcher).Hash
-} |
+}
+if ($BridgeMap -and (Test-Path -LiteralPath $BridgeMap)) {
+    $manifestBody.bridgeLinkMapSha256 = (Get-FileHash -LiteralPath $BridgeMap).Hash
+}
+$manifestBody |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding utf8
 Assert-ClosedLayout $Destination $layout
 [ordered]@{

@@ -173,6 +173,7 @@ fn matches_native_headers() {
 
 #[test]
 fn routes_do_not_conflate_the_two_mpc_paths() {
+    assert_eq!(Engine::from_cli("mpv").unwrap().id(), "mpv");
     assert_eq!(Engine::from_cli("mpc-native").unwrap().id(), "directshow");
     assert_eq!(Engine::from_cli("mpc").unwrap().id(), "mpc");
     assert_eq!(Engine::from_cli("vlc").unwrap().id(), "vlc");

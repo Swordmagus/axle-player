@@ -56,7 +56,8 @@ function CheckedProcess([string]$File,[string[]]$Arguments,[string]$Log,[int]$Se
         $p.Dispose()
     }
 }
-$flags=@('-std=c++20','-O2','-Wall','-Wextra','-Werror','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-DNTDDI_VERSION=0x0A00000B','-DNOMINMAX=','-Inative/src')
+$flags=@('-std=c++20','-O2','-Wall','-Wextra','-Werror','-fstack-protector-strong','-ftrivial-auto-var-init=zero','-D_FORTIFY_SOURCE=2','-Wformat','-Wformat-security','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-DWINVER=0x0A00','-DNTDDI_VERSION=0x0A00000B','-DNOMINMAX=','-Inative/src')
+$linkFlags=@('-Wl,--dynamicbase','-Wl,--high-entropy-va','-Wl,--nxcompat')
 $winrt=@()
 if($projection){$winrt=@('-fms-extensions','-isystem',"$projection/projection-winui",'-isystem',"$projection/projection-os")}
 Push-Location -LiteralPath $source
@@ -77,7 +78,7 @@ try {
       'mpc_status_layout_test','mpc_picture_session_tests','mpc_composition_handoff','mpc_composition_color','playlist_creation_test',
       'playlist_editing_test','library_tests','ab_restart_tests','control_acknowledgement_test','frame_index_pattern_tests','timing_commands_tests',
       'controller_restore_audit','transport_commands_tests','resource_replay_test','resource_checkpoint_io_test','video_surface_paint_test',
-      'owned_process_cleanup_test','isolated_vlc_link_probe')
+      'owned_process_cleanup_test','isolated_vlc_link_probe','scrub_preview_test','security_hardening_tests')
     if($projection){
         $cases+=@('transport_visibility_animation_compile','timing_backend_idle_test','directshow_shutdown_tests','vlc_delivery_tests')
     }
@@ -87,8 +88,14 @@ try {
         $program=Join-Path $results "$name.exe"
         $log=Join-Path $results "$name.log"
         $extra=@();$arguments=@()
-        if($name -in 'playlist_creation_test','playlist_editing_test','library_tests','resource_checkpoint_io_test'){
-            $extra+='-municode';$arguments+=Join-Path $results "$name-fixture"
+        if($name -in 'playlist_creation_test','playlist_editing_test','library_tests','resource_checkpoint_io_test','scrub_preview_test','security_hardening_tests'){
+            $extra+='-municode'
+            $fixtureDir=Join-Path $results "$name-fixture"
+            if($name -eq 'scrub_preview_test'){$null=[IO.Directory]::CreateDirectory($fixtureDir)}
+            $arguments+=$fixtureDir
+        }
+        if($name -eq 'security_hardening_tests'){
+            $extra+=@('native/src/media_probe.cpp','-ladvapi32','-lbcrypt','-luuid')
         }
         if($name -eq 'controller_restore_audit'){$extra+='native/src/playback_controller.cpp'}
         if($name -eq 'transport_visibility_animation_compile'){$extra+=$winrt+@('-lruntimeobject','-loleaut32')}
@@ -105,17 +112,17 @@ try {
             $extra+=@('-I',"$dependencyRoot/upstream/vlc/include",'native/src/vlc_backend.cpp','native/src/mpc_backend.cpp')
         }
         if($name -in 'isolated_vlc_link_probe','vlc_composition_output'){
-            $extra+=@('native/src/isolated_vlc_backend.cpp','-ldcomp','-luuid','-lshell32','-ladvapi32')
+            $extra+=@('native/src/isolated_vlc_backend.cpp','-ldcomp','-luuid','-lshell32','-ladvapi32','-lbcrypt')
         }
         if($name -eq 'vlc_delivery_tests'){
             $extra+=@('-municode','-I',"$dependencyRoot/upstream/vlc/include",'native/src/vlc_backend.cpp',
-                'native/src/isolated_vlc_backend.cpp','-lshell32','-ladvapi32')
+                'native/src/isolated_vlc_backend.cpp','-lshell32','-ladvapi32','-lbcrypt')
         }
         if($name -eq 'vlc_composition_output'){
             $extra+='-municode'
             $arguments+=@("$PlaybackRuntime/runtimes/vlc-x64","$PlaybackRuntime/artifacts/native-winui/MediaPlayer.VlcWorker.exe",$VideoFixture,$VideoWidth,$VideoHeight)
         }
-        CheckedProcess $compilerCommand ($flags+@('-static',$file)+$extra+@('-lgdi32','-luser32','-ldwmapi','-lole32','-o',$program)) $log 600
+        CheckedProcess $compilerCommand ($flags+$linkFlags+@('-static',$file)+$extra+@('-lgdi32','-luser32','-ldwmapi','-lole32','-o',$program)) $log 600
         CheckedProcess $program $arguments $log 60
         Record $name $file $program 'executed'
     }

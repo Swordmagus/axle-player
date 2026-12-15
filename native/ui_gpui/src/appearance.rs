@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::{fs, io, path::Path};
 use media_player_client::windows_appearance::ContrastColors;
@@ -360,6 +361,35 @@ fn gradient(degrees: f32, from: Rgba, to: Rgba) -> Background {
     )
 }
 
+/// WCAG 2.1 relative luminance for a 24-bit sRGB hex color `0xRRGGBB`.
+#[cfg(test)]
+pub(crate) fn relative_luminance(rgb: u32) -> f64 {
+    fn channel(byte: u32) -> f64 {
+        let s = f64::from(byte & 0xff) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb)
+}
+
+/// WCAG 2.1 contrast ratio between two opaque 24-bit sRGB colors (range 1.0..=21.0).
+#[cfg(test)]
+pub(crate) fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Convert a logical DIP dimension into rounded physical device pixels at `scale_factor`.
+#[cfg(test)]
+pub(crate) fn physical_pixels(dip: f32, scale_factor: f32) -> u32 {
+    (dip.max(0.0) * scale_factor.max(0.5)).round() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +439,160 @@ mod tests {
         assert!(style.set_captions(Some(&root), CaptionStyle::ALL[1]).is_err());
         assert!(before == style);
         assert_eq!(fs::read_to_string(&root).unwrap(), "occupied");
+    }
+
+    #[test]
+    fn dpi_scaling_at_125_150_and_200_percent_preserves_geometry_and_caption_bounds() {
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let mut prev_title = 0u32;
+        let mut prev_min_w = 0u32;
+        let mut prev_min_h = 0u32;
+        let mut prev_mini_w = 0u32;
+        for scale in scales {
+            let title_px = physical_pixels(crate::TITLE_HEIGHT, scale);
+            let min_w_px = physical_pixels(390.0, scale);
+            let min_h_px = physical_pixels(300.0, scale);
+            let mini_w_px = physical_pixels(450.0, scale);
+            assert!(title_px > prev_title);
+            assert!(min_w_px > prev_min_w);
+            assert!(min_h_px > prev_min_h);
+            assert!(mini_w_px > prev_mini_w);
+            prev_title = title_px;
+            prev_min_w = min_w_px;
+            prev_min_h = min_h_px;
+            prev_mini_w = mini_w_px;
+
+            // Caption sizing scales proportionally across 720p/1080p/2160p logical heights
+            // and never collapses below minimum legible size or exceeds physical frame bounds.
+            for physical_h in [720.0_f32, 1080.0, 2160.0] {
+                let logical_h = physical_h / scale;
+                let base_size = CaptionStyle::Default.font_size(logical_h);
+                let large_size = CaptionStyle::Large.font_size(logical_h);
+                assert!((16.0..=46.0).contains(&base_size));
+                assert!(large_size > base_size);
+                assert!(physical_pixels(large_size, scale) <= physical_h as u32 / 4);
+            }
+        }
+        assert_eq!(physical_pixels(32.0, 1.25), 40);
+        assert_eq!(physical_pixels(32.0, 1.5), 48);
+        assert_eq!(physical_pixels(32.0, 2.0), 64);
+    }
+
+    #[test]
+    fn dark_light_and_windows_high_contrast_themes_meet_wcag_contrast_ratios() {
+        // Verify built-in Dark (library + playback) and Light palettes meet WCAG AA (>= 4.5:1)
+        // for primary text, menu text, muted text, and button accent ink.
+        for (theme, playing) in [
+            (Theme::Dark, false),
+            (Theme::Dark, true),
+            (Theme::Light, false),
+        ] {
+            let style = Appearance {
+                theme,
+                ..Appearance::default()
+            };
+            let p = style.palette(playing);
+            assert!(
+                contrast_ratio(p.text, p.chrome) >= 4.5,
+                "theme={theme:?} playing={playing} text/chrome contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.menu_text, p.popup) >= 4.5,
+                "theme={theme:?} playing={playing} menu_text/popup contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.muted, p.chrome) >= 4.5,
+                "theme={theme:?} playing={playing} muted/chrome contrast too low"
+            );
+            assert!(
+                contrast_ratio(p.accent_ink, p.accent) >= 4.5,
+                "theme={theme:?} playing={playing} accent_ink/accent contrast too low"
+            );
+        }
+
+        // Verify all 4 Windows 11 High-Contrast system themes (Aquatic, Desert, Dusk, Night Sky).
+        let windows_hc_presets = [
+            (
+                "Aquatic",
+                ContrastColors {
+                    window: 0x202020,
+                    window_text: 0xffffff,
+                    menu: 0x202020,
+                    menu_text: 0xffffff,
+                    highlight: 0x8ee3f0,
+                    highlight_text: 0x263b50,
+                    disabled: 0x3ff23f,
+                    button_face: 0x202020,
+                },
+            ),
+            (
+                "Desert",
+                ContrastColors {
+                    window: 0xfffaef,
+                    window_text: 0x3d3d3d,
+                    menu: 0xfffaef,
+                    menu_text: 0x3d3d3d,
+                    highlight: 0x903909,
+                    highlight_text: 0xfff5e3,
+                    disabled: 0x676767,
+                    button_face: 0xfffaef,
+                },
+            ),
+            (
+                "Dusk",
+                ContrastColors {
+                    window: 0x2d3236,
+                    window_text: 0xffffff,
+                    menu: 0x2d3236,
+                    menu_text: 0xffffff,
+                    highlight: 0xa1bfde,
+                    highlight_text: 0x212d3b,
+                    disabled: 0xa6a6a6,
+                    button_face: 0x2d3236,
+                },
+            ),
+            (
+                "Night Sky",
+                ContrastColors {
+                    window: 0x000000,
+                    window_text: 0xffffff,
+                    menu: 0x000000,
+                    menu_text: 0xffffff,
+                    highlight: 0xd6b4fd,
+                    highlight_text: 0x2b2b2b,
+                    disabled: 0x3ff23f,
+                    button_face: 0x000000,
+                },
+            ),
+        ];
+
+        for (name, roles) in windows_hc_presets {
+            let style = Appearance {
+                theme: Theme::Dark,
+                contrast: Some(roles),
+                ..Appearance::default()
+            };
+            for playing in [false, true] {
+                let p = style.palette(playing);
+                assert!(p.high_contrast, "{name} must set high_contrast");
+                assert!(
+                    contrast_ratio(p.text, p.chrome) >= 7.0,
+                    "{name} text/chrome contrast < 7.0 (WCAG AAA)"
+                );
+                assert!(
+                    contrast_ratio(p.menu_text, p.popup) >= 7.0,
+                    "{name} menu_text/popup contrast < 7.0 (WCAG AAA)"
+                );
+                assert!(
+                    contrast_ratio(p.accent_ink, p.accent) >= 4.5,
+                    "{name} accent_ink/accent contrast < 4.5"
+                );
+            }
+        }
+
+        // Caption styles must also guarantee strong contrast over their solid/dark backdrops.
+        for caption in CaptionStyle::ALL {
+            assert!(contrast_ratio(caption.ink(), 0x000000) >= 15.0);
+        }
     }
 }

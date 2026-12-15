@@ -6,23 +6,103 @@ use std::{
     os::windows::ffi::OsStrExt,
 };
 
-/// Native strings end at the first NUL. Never submit a shortened path or command.
-pub(crate) fn wide(value: impl AsRef<OsStr>) -> Result<Vec<u16>, &'static str> {
-    let mut units: Vec<u16> = value.as_ref().encode_wide().collect();
-    if units.contains(&0) {
-        return Err("The input contains a null character.");
+/// Stack-backed UTF-16 NUL-terminated buffer avoiding heap allocations for
+/// short strings such as engine names, commands, and standard MAX_PATH paths (`BUG-006`).
+const STACK_WIDE_CAP: usize = 260;
+
+// Intentionally unboxed: avoids heap allocation for short engine IDs and MAX_PATH strings.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum WideBuf {
+    Stack {
+        buf: [u16; STACK_WIDE_CAP],
+        #[cfg(test)]
+        len: usize,
+    },
+    Heap(Vec<u16>),
+}
+
+impl WideBuf {
+    pub(crate) fn as_ptr(&self) -> *const u16 {
+        match self {
+            Self::Stack { buf, .. } => buf.as_ptr(),
+            Self::Heap(vec) => vec.as_ptr(),
+        }
     }
-    units.push(0);
-    Ok(units)
+
+    #[cfg(test)]
+    pub(crate) fn is_stack(&self) -> bool {
+        matches!(self, Self::Stack { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Native strings end at the first NUL. Never submit a shortened path or command.
+/// Uses stack storage for inputs <= 259 UTF-16 code units (zero heap allocation).
+pub(crate) fn wide(value: impl AsRef<OsStr>) -> Result<WideBuf, &'static str> {
+    let mut stack = [0u16; STACK_WIDE_CAP];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<u16>> = None;
+
+    for unit in value.as_ref().encode_wide() {
+        if unit == 0 {
+            return Err("The input contains a null character.");
+        }
+        if let Some(vec) = &mut overflow {
+            vec.push(unit);
+        } else if len + 1 < STACK_WIDE_CAP {
+            stack[len] = unit;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(STACK_WIDE_CAP * 2);
+            vec.extend_from_slice(&stack[..len]);
+            vec.push(unit);
+            overflow = Some(vec);
+        }
+    }
+
+    if let Some(mut vec) = overflow {
+        vec.push(0);
+        Ok(WideBuf::Heap(vec))
+    } else {
+        stack[len] = 0;
+        Ok(WideBuf::Stack {
+            buf: stack,
+            #[cfg(test)]
+            len: len + 1,
+        })
+    }
+}
+
+/// Guard helper preventing any Rust panic from unwinding across `extern "C"` callbacks (`BUG-006`).
+#[inline]
+pub(crate) fn catch_ffi_callback(body: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
 }
 
 unsafe extern "C" {
+    pub(crate) fn mp_compiled_adapters() -> u32;
     pub(crate) fn mp_create(
         window: *mut c_void,
         runtime: *const u16,
         worker: *const u16,
     ) -> *mut c_void;
     pub(crate) fn mp_destroy(player: *mut c_void);
+    pub(crate) fn mp_dirty_sequence(player: *mut c_void) -> u64;
+    pub(crate) fn mp_state_event(player: *mut c_void) -> usize;
+    pub(crate) fn mp_wait_dirty(player: *mut c_void, seen_sequence: u64, timeout_ms: u32) -> bool;
+    pub(crate) fn mp_set_state_callback(
+        player: *mut c_void,
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
+        context: *mut c_void,
+    );
+    pub(crate) fn mp_wake_waiters(player: *mut c_void);
     pub(crate) fn mp_native_diagnostic(
         player: *mut c_void,
         current: bool,
@@ -214,4 +294,29 @@ unsafe extern "C" {
         visit: Visitor,
         output: *mut c_void,
     ) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_uses_stack_buffer_for_short_strings_and_heap_for_long_paths() {
+        let short = wide("mpv").unwrap();
+        assert!(short.is_stack());
+        assert_eq!(short.as_slice(), &[b'm' as u16, b'p' as u16, b'v' as u16, 0]);
+
+        let long_str = "a".repeat(300);
+        let long = wide(&long_str).unwrap();
+        assert!(!long.is_stack());
+        assert_eq!(long.as_slice().len(), 301);
+        assert_eq!(long.as_slice()[300], 0);
+
+        assert!(wide("bad\0nul").is_err());
+    }
+
+    #[test]
+    fn catch_ffi_callback_absorbs_panics() {
+        catch_ffi_callback(|| panic!("simulated panic across FFI"));
+    }
 }

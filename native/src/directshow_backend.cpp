@@ -12,12 +12,15 @@
 #include "mpc_picture_clock.h"
 #include "rtx_adapter.h"
 #include "utf_conversion.h"
+#include "win32_handle.h"
 #include <dshow.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <dvdmedia.h>
 #include <d3d9.h>
 #include <d3d11.h>
+#include <dxgi1_3.h>
+#include <dxgi1_6.h>
 #include <versionhelpers.h>
 #include <wincodec.h>
 #include <shlwapi.h>
@@ -52,6 +55,347 @@ constexpr GUID rendererConfigId = {
     0x37cbdf10, 0xd65e, 0x4e5a, {0x8f, 0x37, 0x40, 0xe0, 0xc8, 0xea, 0x16, 0x95}};
 constexpr GUID nativeD3D11InputId = {
     0x2bb66002, 0x46b7, 0x4f13, {0x90, 0x36, 0x70, 0x53, 0x32, 0x87, 0x42, 0xbe}};
+
+struct DisplayColorMetrics {
+  bool isHdr{false};
+  int maxLuminanceNits{HDR_NITS_DEF};
+  int sdrWhiteNits{SDR_NITS_DEF};
+};
+
+// Read-only display HDR/white-level inspection for MPCVR configuration.
+// Dynamically loads dxgi.dll so minimal unit-test targets need no -ldxgi link.
+DisplayColorMetrics queryDisplayColor(HWND window) noexcept {
+  DisplayColorMetrics metrics{};
+  const HMONITOR monitor = window
+      ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+      : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  if (!monitor) return metrics;
+
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(monitor, &mi)) {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS &&
+        pathCount > 0) {
+      std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+      std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+      if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+                             &modeCount, modes.data(), nullptr) == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < pathCount; ++i) {
+          DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+          sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+          sourceName.header.size = sizeof(sourceName);
+          sourceName.header.adapterId = paths[i].sourceInfo.adapterId;
+          sourceName.header.id = paths[i].sourceInfo.id;
+          if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) continue;
+          if (_wcsicmp(sourceName.viewGdiDeviceName, mi.szDevice) != 0) continue;
+
+          DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
+          whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+          whiteLevel.header.size = sizeof(whiteLevel);
+          whiteLevel.header.adapterId = paths[i].targetInfo.adapterId;
+          whiteLevel.header.id = paths[i].targetInfo.id;
+          if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS &&
+              whiteLevel.SDRWhiteLevel >= 1000) {
+            const double rawNits = (static_cast<double>(whiteLevel.SDRWhiteLevel) * 80.0) / 1000.0;
+            const int stepped = static_cast<int>(std::lround(rawNits / SDR_NITS_STEP)) * SDR_NITS_STEP;
+            metrics.sdrWhiteNits = std::clamp(stepped, SDR_NITS_MIN, SDR_NITS_MAX);
+          }
+
+          DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO colorInfo{};
+          colorInfo.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+          colorInfo.header.size = sizeof(colorInfo);
+          colorInfo.header.adapterId = paths[i].targetInfo.adapterId;
+          colorInfo.header.id = paths[i].targetInfo.id;
+          if (DisplayConfigGetDeviceInfo(&colorInfo.header) == ERROR_SUCCESS &&
+              colorInfo.advancedColorEnabled) {
+            metrics.isHdr = true;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  win32::UniqueModule dxgi(LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+  if (!dxgi) return metrics;
+  using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+  const auto createFactory = dxgi.proc<CreateFactoryFn>("CreateDXGIFactory1");
+  if (!createFactory) return metrics;
+  void* rawFactory = nullptr;
+  if (FAILED(createFactory(__uuidof(IDXGIFactory1), &rawFactory)) || !rawFactory) return metrics;
+  auto factory = win32::ComPtr<IDXGIFactory1>::attach(static_cast<IDXGIFactory1*>(rawFactory));
+  for (UINT i = 0; i < 32; ++i) {
+    win32::ComPtr<IDXGIAdapter1> adapter;
+    if (factory->EnumAdapters1(i, adapter.put()) != S_OK || !adapter) break;
+    for (UINT j = 0; j < 32; ++j) {
+      win32::ComPtr<IDXGIOutput> output;
+      if (adapter->EnumOutputs(j, output.put()) != S_OK || !output) break;
+      DXGI_OUTPUT_DESC desc{};
+      if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
+      win32::ComPtr<IDXGIOutput6> output6;
+      if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6),
+                                           reinterpret_cast<void**>(output6.put()))) && output6) {
+        DXGI_OUTPUT_DESC1 desc1{};
+        if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+          if (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            metrics.isHdr = true;
+          if (desc1.MaxLuminance > 0.0f) {
+            metrics.maxLuminanceNits = std::clamp(
+                static_cast<int>(std::lround(desc1.MaxLuminance)), HDR_NITS_MIN, HDR_NITS_MAX);
+          }
+        }
+      }
+      return metrics;
+    }
+  }
+  return metrics;
+}
+
+inline UINT compositionChangedMessage() noexcept {
+  static const UINT message = RegisterWindowMessageW(vlc_composition::changedMessage);
+  return message;
+}
+
+inline void notifyShellComposition(HWND shell) noexcept {
+  const UINT msg = compositionChangedMessage();
+  if (msg && shell && mpc_composition::ownedBy(shell, GetCurrentProcessId()))
+    PostMessageW(shell, msg, 0, 0);
+}
+
+// Intercepts MPCVR's ready/extent signals so paused-dwell retirement can tear
+// down the heavy DirectShow graph and hand off the exact same DirectComposition
+// surface to a lightweight 1-frame still without ever dropping shell extent to 0.
+struct CompositionProxy {
+  HANDLE realSurface{nullptr};
+  HANDLE realReady{nullptr};
+  HANDLE realExtentSection{nullptr};
+  volatile LONG* realExtent{nullptr};
+  HWND realHost{nullptr};
+  HWND realShell{nullptr};
+  win32::UniqueHandle proxyReady;
+  win32::UniqueHandle proxyExtentSection;
+  volatile LONG* proxyExtent{nullptr};
+  bool suppressWithdraw{false};
+  LONG lastPublishedExtent{0};
+
+  CompositionProxy() = default;
+  CompositionProxy(const CompositionProxy&) = delete;
+  CompositionProxy& operator=(const CompositionProxy&) = delete;
+
+  ~CompositionProxy() {
+    if (!suppressWithdraw && lastPublishedExtent != 0 && realReady && realExtent) {
+      ResetEvent(realReady);
+      InterlockedExchange(realExtent, 0);
+      notifyShellComposition(realShell);
+    }
+    if (proxyExtent) UnmapViewOfFile(const_cast<LONG*>(proxyExtent));
+    if (realExtent) UnmapViewOfFile(const_cast<LONG*>(realExtent));
+  }
+
+  bool initialize(HWND host, HANDLE surface, HANDLE ready, HANDLE extentSection,
+                  bool initiallySuppressWithdraw) noexcept {
+    realHost = host;
+    realShell = GetAncestor(host, GA_ROOT);
+    realSurface = surface;
+    realReady = ready;
+    realExtentSection = extentSection;
+    suppressWithdraw = initiallySuppressWithdraw;
+    realExtent = static_cast<volatile LONG*>(
+        MapViewOfFile(realExtentSection, FILE_MAP_WRITE, 0, 0, sizeof(LONG)));
+    if (!realExtent) return false;
+    if (initiallySuppressWithdraw)
+      lastPublishedExtent = InterlockedCompareExchange(realExtent, 0, 0);
+
+    proxyReady.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    proxyExtentSection.reset(
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LONG), nullptr));
+    if (!proxyReady || !proxyExtentSection) return false;
+    proxyExtent = static_cast<volatile LONG*>(
+        MapViewOfFile(proxyExtentSection.get(), FILE_MAP_WRITE, 0, 0, sizeof(LONG)));
+    if (!proxyExtent) return false;
+    InterlockedExchange(proxyExtent, 0);
+    return true;
+  }
+
+  void syncFromRenderer() noexcept {
+    if (!proxyReady || !proxyExtent || !realReady || !realExtent) return;
+    const LONG ext = InterlockedCompareExchange(proxyExtent, 0, 0);
+    const bool ready = WaitForSingleObject(proxyReady.get(), 0) == WAIT_OBJECT_0;
+    if (ready && ext != 0) {
+      suppressWithdraw = false;
+      if (lastPublishedExtent != ext || WaitForSingleObject(realReady, 0) != WAIT_OBJECT_0) {
+        InterlockedExchange(realExtent, ext);
+        SetEvent(realReady);
+        lastPublishedExtent = ext;
+        notifyShellComposition(realShell);
+      }
+    } else if (!suppressWithdraw) {
+      if (lastPublishedExtent != 0 || WaitForSingleObject(realReady, 0) == WAIT_OBJECT_0) {
+        ResetEvent(realReady);
+        InterlockedExchange(realExtent, 0);
+        lastPublishedExtent = 0;
+        notifyShellComposition(realShell);
+      }
+    }
+  }
+
+  static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+    if (msg == compositionChangedMessage() && msg != 0) {
+      if (auto* proxy = reinterpret_cast<CompositionProxy*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
+        proxy->syncFromRenderer();
+      return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+
+  static LPCWSTR windowClassName() noexcept {
+    static const wchar_t* const name = []() -> LPCWSTR {
+      WNDCLASSEXW wc{};
+      wc.cbSize = sizeof(wc);
+      wc.lpfnWndProc = wndProc;
+      wc.hInstance = GetModuleHandleW(nullptr);
+      wc.lpszClassName = L"AxleDShowCompProxy";
+      if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return L"STATIC";
+      return wc.lpszClassName;
+    }();
+    return name;
+  }
+};
+
+struct CapturedFrame {
+  UINT width{0}, height{0}, stride{0};
+  std::vector<std::uint8_t> pixels;
+};
+
+// Lightweight 1-frame still presenter that holds the last displayed frame on
+// the DirectComposition surface while the DirectShow/LAV/MPCVR decoder pool is
+// retired during long (>120s) background pauses (BUG-047).
+class DormantStillPresenter {
+  win32::UniqueModule d3d11Module_;
+  win32::ComPtr<ID3D11Device> device_;
+  win32::ComPtr<ID3D11DeviceContext> context_;
+  win32::ComPtr<IDXGISwapChain1> swapChain_;
+
+public:
+  ~DormantStillPresenter() { reset(); }
+
+  void reset() noexcept {
+    swapChain_.reset();
+    if (context_) {
+      context_->ClearState();
+      context_->Flush();
+    }
+    context_.reset();
+    device_.reset();
+    d3d11Module_.reset();
+  }
+
+  bool present(HANDLE surfaceHandle, const CapturedFrame& frame) noexcept {
+    reset();
+    if (!surfaceHandle || !frame.width || !frame.height ||
+        frame.pixels.size() < static_cast<std::size_t>(frame.stride) * frame.height)
+      return false;
+
+    d3d11Module_.reset(LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    if (!d3d11Module_) return false;
+    using CreateDeviceFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+                                            const D3D_FEATURE_LEVEL*, UINT, UINT,
+                                            ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+    const auto createDevice = d3d11Module_.proc<CreateDeviceFn>("D3D11CreateDevice");
+    if (!createDevice) return false;
+
+    constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    HRESULT hr = createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                              static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                              device_.put(), nullptr, context_.put());
+    if (FAILED(hr) || !device_ || !context_) {
+      hr = createDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                        static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                        device_.put(), nullptr, context_.put());
+      if (FAILED(hr) || !device_ || !context_) { reset(); return false; }
+    }
+
+    win32::ComPtr<IDXGIDevice> dxgiDevice;
+    if (FAILED(device_->QueryInterface(__uuidof(IDXGIDevice),
+                                       reinterpret_cast<void**>(dxgiDevice.put()))) || !dxgiDevice) {
+      reset(); return false;
+    }
+    win32::ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgiDevice->GetAdapter(adapter.put())) || !adapter) { reset(); return false; }
+    win32::ComPtr<IDXGIFactoryMedia> mediaFactory;
+    if (FAILED(adapter->GetParent(__uuidof(IDXGIFactoryMedia),
+                                  reinterpret_cast<void**>(mediaFactory.put()))) || !mediaFactory) {
+      reset(); return false;
+    }
+
+    // Cap still buffer to 1280x720 preserving aspect ratio (~7 MB double-buffered VRAM max).
+    UINT dstW = frame.width, dstH = frame.height;
+    constexpr UINT maxW = 1280, maxH = 720;
+    if (dstW > maxW || dstH > maxH) {
+      const double scale = std::min(static_cast<double>(maxW) / dstW,
+                                    static_cast<double>(maxH) / dstH);
+      dstW = std::max<UINT>(8, static_cast<UINT>(std::lround(dstW * scale)));
+      dstH = std::max<UINT>(8, static_cast<UINT>(std::lround(dstH * scale)));
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = dstW;
+    desc.Height = dstH;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    if (FAILED(mediaFactory->CreateSwapChainForCompositionSurfaceHandle(
+            device_.get(), surfaceHandle, &desc, nullptr, swapChain_.put())) || !swapChain_) {
+      reset();
+      return false;
+    }
+
+    win32::ComPtr<ID3D11Texture2D> backBuffer;
+    if (FAILED(swapChain_->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                     reinterpret_cast<void**>(backBuffer.put()))) || !backBuffer) {
+      reset();
+      return false;
+    }
+
+    if (dstW == frame.width && dstH == frame.height) {
+      context_->UpdateSubresource(backBuffer.get(), 0, nullptr, frame.pixels.data(),
+                                  frame.stride, frame.stride * frame.height);
+    } else {
+      std::vector<std::uint8_t> scaled(static_cast<std::size_t>(dstW) * dstH * 4u);
+      const UINT dstStride = dstW * 4u;
+      for (UINT y = 0; y < dstH; ++y) {
+        const UINT srcY = std::min<UINT>(frame.height - 1, static_cast<UINT>((static_cast<std::uint64_t>(y) * frame.height) / dstH));
+        const auto* srcRow = frame.pixels.data() + static_cast<std::size_t>(srcY) * frame.stride;
+        auto* dstRow = scaled.data() + static_cast<std::size_t>(y) * dstStride;
+        for (UINT x = 0; x < dstW; ++x) {
+          const UINT srcX = std::min<UINT>(frame.width - 1, static_cast<UINT>((static_cast<std::uint64_t>(x) * frame.width) / dstW));
+          std::memcpy(dstRow + static_cast<std::size_t>(x) * 4u,
+                      srcRow + static_cast<std::size_t>(srcX) * 4u, 4u);
+        }
+      }
+      context_->UpdateSubresource(backBuffer.get(), 0, nullptr, scaled.data(),
+                                  dstStride, dstStride * dstH);
+    }
+
+    DXGI_PRESENT_PARAMETERS params{};
+    if (FAILED(swapChain_->Present1(0, 0, &params))) {
+      reset();
+      return false;
+    }
+    context_->Flush();
+    return true;
+  }
+};
 template <class T> struct Release {
   void operator()(T *pointer) const {
     if (pointer)
@@ -192,8 +536,16 @@ std::wstring dvdTrackLabel(const wchar_t* category, ULONG index, LCID language) 
 
 struct NativeGraph {
   struct DestroyWindow {
-    void operator()(HWND window) const noexcept { ::DestroyWindow(window); }
+    void operator()(HWND window) const noexcept {
+      if (window) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        ::DestroyWindow(window);
+      }
+    }
   };
+  // Declared before compositionHost and COM filters so proxy handles remain
+  // valid until MpcCompositionOutput detaches during graph teardown.
+  std::unique_ptr<CompositionProxy> compositionProxy;
   // The worker owns this message site for as long as the graph can render.
   std::unique_ptr<HWND__, DestroyWindow> compositionHost;
   mpc_picture::Mapping pictureClock;
@@ -416,25 +768,51 @@ struct NativeGraph {
     return Com<IBaseFilter>(filter);
   }
 
-  HWND attachCompositionHost(HWND host) {
+  HWND attachCompositionHost(HWND host, bool initiallySuppressWithdraw = false) {
     using namespace mpc_composition;
     const wchar_t* const names[]{surfaceProperty, readyProperty, extentProperty};
     HANDLE inputs[]{GetPropW(host, names[0]), GetPropW(host, names[1]), GetPropW(host, names[2])};
     if (!inputs[0] && !inputs[1] && !inputs[2]) return host;
     if (!inputs[0] || !inputs[1] || !inputs[2] || !ownedBy(host, GetCurrentProcessId()))
       throw std::runtime_error("The video composition contract is incomplete.");
-    // MPCVR finds the three handles on its native root. The graph and host
-    // share a process, so the graph borrows them through its own hidden site.
-    compositionHost.reset(CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
-        WS_POPUP | WS_DISABLED, 0, 0, 16, 16, GetAncestor(host, GA_ROOT), nullptr, nullptr, nullptr));
+
+    auto proxy = std::make_unique<CompositionProxy>();
+    if (!proxy->initialize(host, inputs[0], inputs[1], inputs[2], initiallySuppressWithdraw))
+      throw std::runtime_error("Could not initialize the MPC composition proxy.");
+
+    // Place the hidden site on the player window's actual monitor so MPCVR's
+    // FillDisplayParams() and IDXGISwapChain1::GetContainingOutput() bind to
+    // the real display output instead of hardcoding primary-monitor (0, 0) (R01).
+    const HWND root = GetAncestor(host, GA_ROOT);
+    int originX = 0, originY = 0;
+    if (const HMONITOR monitor = MonitorFromWindow(root ? root : host, MONITOR_DEFAULTTONEAREST)) {
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (GetMonitorInfoW(monitor, &mi)) {
+        originX = mi.rcMonitor.left;
+        originY = mi.rcMonitor.top;
+      }
+    }
+
+    // MPCVR finds the three handles on its native root. The graph borrows the
+    // real DirectComposition surface handle while proxying ready/extent through
+    // its worker-owned window so paused-dwell retirement never flashes extent=0.
+    compositionHost.reset(CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, CompositionProxy::windowClassName(), L"",
+        WS_POPUP | WS_DISABLED, originX, originY, 16, 16, root, nullptr,
+        GetModuleHandleW(nullptr), nullptr));
     if (!compositionHost)
       throw std::runtime_error("Could not create the MPC composition site.");
+    SetWindowLongPtrW(compositionHost.get(), GWLP_USERDATA, reinterpret_cast<LONG_PTR>(proxy.get()));
+
+    HANDLE proxyInputs[]{inputs[0], proxy->proxyReady.get(), proxy->proxyExtentSection.get()};
     for (std::size_t i = 0; i < std::size(names); ++i) {
-      if (!SetPropW(compositionHost.get(), names[i], inputs[i]))
+      if (!SetPropW(compositionHost.get(), names[i], proxyInputs[i]))
         throw std::runtime_error("Could not publish the MPC composition surface.");
     }
-    if (!SetPropW(compositionHost.get(), noticeHostProperty, host))
+    if (!SetPropW(compositionHost.get(), noticeHostProperty, compositionHost.get()))
       throw std::runtime_error("Could not publish the MPC composition notice endpoint.");
+    compositionProxy = std::move(proxy);
     return compositionHost.get();
   }
 
@@ -499,7 +877,7 @@ struct NativeGraph {
   }
 
   void open(const std::filesystem::path &runtime, const std::wstring &path, HWND host,
-            const std::function<void()> &cancelled) {
+            const std::function<void()> &cancelled, bool initiallySuppressWithdraw = false) {
     IGraphBuilder *raw = nullptr;
     require(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder,
                              reinterpret_cast<void **>(&raw)),
@@ -523,7 +901,7 @@ struct NativeGraph {
       source = load(runtime / L"LAVFilters64" / L"LAVSplitter.ax", sourceClass);
       auto sourceSettings = query<ILAVFSettings>(source.get(), IID_ILAVFSettings);
       require(sourceSettings->SetRuntimeConfig(TRUE), L"Set splitter runtime configuration");
-      directshow_detail::configureLocalPrefetch(*sourceSettings, local_read::boundedPrefetch(path));
+      directshow_detail::configureBoundedQueue(*sourceSettings, local_read::boundedPrefetch(path));
       require(sourceSettings->SetSubtitleMode(LAVSubtitleMode_Default), L"Enable local subtitle tracks");
       require(graph->AddFilter(source.get(), L"App-local LAV Splitter Source"), L"Add splitter");
       auto file = query<IFileSourceFilter>(source.get(), IID_IFileSourceFilter);
@@ -533,30 +911,52 @@ struct NativeGraph {
     cancelled();
     const bool hasVideo = disc || findPin(source.get(), PINDIR_OUTPUT, &MEDIATYPE_Video);
     if (hasVideo) {
-      auto helper = runtime / L"D3DX9_43.dll";
-      if (std::filesystem::exists(helper)) {
-        DWORD loadError=0;
-        auto module = loadFilterModule(helper,loadError);
-        if (module)
-          modules.emplace_back(module);
-      }
+      // MPC Video Renderer runs strictly in D3D11 mode (`bUseD3D11 = true`), so
+      // skip eagerly loading and pinning legacy DirectX 9 `D3DX9_43.dll` (~3 MB).
       video = load(runtime / L"LAVFilters64" / L"LAVVideo.ax", videoClass);
       auto settings = query<ILAVVideoSettings>(video.get(), IID_ILAVVideoSettings);
       require(settings->SetRuntimeConfig(TRUE), L"Set video runtime configuration");
+      // Use 1 FFmpeg feeder thread when D3D11VA hardware decode is supported so
+      // hardware decoding avoids duplicating multi-thread DPB staging pools (BUG-001).
+      const DWORD decodeThreads = settings->CheckHWAccelSupport(HWAccel_D3D11) != 0
+          ? directshow_detail::lavVideoHardwareThreads
+          : directshow_detail::lavVideoDecodeThreads;
+      settings->SetNumThreads(decodeThreads);
       require(settings->SetHWAccel(HWAccel_D3D11), L"Choose D3D11 decoding");
       require(settings->SetHWAccelResolutionFlags(LAVHWResFlag_SD | LAVHWResFlag_HD | LAVHWResFlag_UHD),
               L"Choose hardware resolution classes");
       require(graph->AddFilter(video.get(), L"App-local LAV Video"), L"Add video decoder");
-      const HWND target = attachCompositionHost(host);
+      const HWND target = attachCompositionHost(host, initiallySuppressWithdraw);
       playerWindow = GetAncestor(host, GA_ROOT);
+      const auto display = queryDisplayColor(playerWindow ? playerWindow : host);
       renderer = loadRenderer(runtime / L"MPCVR" / L"MpcVideoRenderer64.ax");
       videoSettings = query<IVideoRenderer>(renderer.get(), rendererSettingsId);
       Settings_t configured;
       configured.bUseD3D11 = true;
+      configured.bShowStats = false;
+      // Keep internal processing at 4 B/px (8-bit on SDR, 10-bit on HDR) instead
+      // of 8 B/px FP16 (BUG-001).
+      configured.iTexFormat = display.isHdr ? TEXFMT_10INT : TEXFMT_8INT;
+      // Fix R01: eliminate the hidden-HWND Flip swap chain on SDR (MpcCompositionOutput
+      // owns its own FLIP_SEQUENTIAL composition swap chain) and pace Present1 with
+      // kernel IDXGIOutput::WaitForVBlank() (0% CPU) instead of letting unpaced
+      // Present1(1, 0) enter NVIDIA nvwgf2umx's user-mode Sleep(0)/QPC busy-wait loop.
+      configured.iSwapEffect = SWAPEFFECT_Discard;
+      configured.bExclusiveFS = false;
+      configured.bVBlankBeforePresent = true;
+      configured.bAdjustPresentTime = false;
+      configured.bReinitByDisplay = false;
+      // Configure HDR/Dolby Vision accurately without altering system display settings.
       configured.iHdrToggleDisplay = HDRTD_Disabled;
+      configured.bHdrPassthrough = display.isHdr;
+      configured.bHdrPreferDoVi = true;
+      configured.bHdrLocalToneMapping = false;
+      configured.iHdrDoviToneMappingType = 6; // ST 2094-10
+      configured.iHdrDisplayMaxNits = display.maxLuminanceNits;
+      configured.bConvertToSdr = !display.isHdr;
+      configured.iSDRDisplayNits = display.sdrWhiteNits;
       configured.bVPRTXVideoHDR = false;
       configured.iVPSuperRes = SUPERRES_Disable;
-      configured.bHdrLocalToneMapping = false;
       videoSettings->SetSettings(configured);
       require(graph->AddFilter(renderer.get(), L"App-local MPC Video Renderer"), L"Add video renderer");
       videoWindow = query<IVideoWindow>(renderer.get(), IID_IVideoWindow);
@@ -850,6 +1250,7 @@ struct NativeGraph {
   }
   Snapshot poll(Snapshot snapshot) {
     if (layoutChecks > 0) configureStereoFold(false);
+    if (compositionProxy) compositionProxy->syncFromRenderer();
     if (compositionHost) require(updateCompositionSize(), L"Fit the MPC composition source");
     long event = 0;
     LONG_PTR one = 0, two = 0;
@@ -895,6 +1296,29 @@ struct NativeGraph {
         snapshot.rate = rate;
     }
     return snapshot;
+  }
+  std::optional<CapturedFrame> captureDisplayedImage() noexcept {
+    if (!renderer) return {};
+    IExFilterConfig* rawConfig = nullptr;
+    if (FAILED(renderer->QueryInterface(rendererConfigId, reinterpret_cast<void**>(&rawConfig))) || !rawConfig)
+      return {};
+    Com<IExFilterConfig> config(rawConfig);
+    void* dib = nullptr;
+    unsigned size = 0;
+    const HRESULT hr = config->Flt_GetBin("displayedImage", &dib, &size);
+    win32::UniqueLocalMem freeDib(dib);
+    if (FAILED(hr) || !dib || size < sizeof(BITMAPINFOHEADER)) return {};
+    const auto* header = static_cast<const BITMAPINFOHEADER*>(dib);
+    const auto layout = directshow_detail::snapshotLayout(*header, size);
+    if (!layout) return {};
+    const auto byteCount = static_cast<std::size_t>(layout->stride) * layout->height;
+    try {
+      CapturedFrame frame{layout->width, layout->height, layout->stride, std::vector<std::uint8_t>(byteCount)};
+      std::memcpy(frame.pixels.data(), static_cast<const std::uint8_t*>(dib) + header->biSize, byteCount);
+      return frame;
+    } catch (...) {
+      return {};
+    }
   }
   void savePng(const std::wstring &path) {
     if (!renderer)
@@ -964,6 +1388,7 @@ TrackList updatedTracks(TrackList previous, std::vector<Track> tracks) {
 struct Shared {
   diagnostic::Sink diagnosticSink;
   std::mutex mutex;
+  Backend::StateChangedCallback stateChanged;
   Snapshot snapshot;
   TrackList audio, subtitles;
   directshow_detail::ActiveFormats formats;
@@ -989,26 +1414,40 @@ struct Shared {
 #endif
   std::atomic<unsigned> generation{0};
   std::atomic<DWORD> workerId{0};
-  HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  win32::UniqueHandle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   int desiredVolume = 70;
   bool desiredMute = false;
   double desiredRate = 1;
   bool hasVideo = false;
   std::filesystem::path runtime;
   explicit Shared(std::filesystem::path path) : runtime(std::move(path)) {}
-  ~Shared() {
-    if (wake)
-      CloseHandle(wake);
+  void notifyStateChanged() noexcept {
+    Backend::StateChangedCallback callback;
+    {
+      std::lock_guard lock(mutex);
+      callback = stateChanged;
+    }
+    if (!callback) return;
+    try { callback(); } catch (...) {}
   }
   void publish(unsigned generationId, Snapshot value, TrackList tracks = {},
                directshow_detail::ActiveFormats current = {}, std::uint32_t rtxReport = 0) {
-    std::lock_guard lock(mutex);
-    if (generationId != generation.load())
-      return;
-    snapshot = std::move(value);
-    audio = std::move(tracks);
-    formats = current;
-    rtxFlags = rtxReport;
+    bool changed = false;
+    {
+      std::lock_guard lock(mutex);
+      if (generationId != generation.load())
+        return;
+      changed = snapshot.status != value.status ||
+                std::fabs(snapshot.position - value.position) >= 0.05 ||
+                std::fabs(snapshot.duration - value.duration) >= 0.05 ||
+                snapshot.error != value.error ||
+                rtxFlags != rtxReport;
+      snapshot = std::move(value);
+      audio = std::move(tracks);
+      formats = current;
+      rtxFlags = rtxReport;
+    }
+    if (changed) notifyStateChanged();
   }
   void publishNavigation(unsigned generationId, NavigationChoices choices, TrackList tracks,
                          std::shared_ptr<text_subtitles::Timeline> timeline = {}) {
@@ -1027,49 +1466,105 @@ struct Shared {
     missedWarnings = 0;
   }
   void complete(Command& command, Outcome outcome, diagnostic::Origin origin = {}, std::wstring warning = {}) {
-    std::lock_guard lock(mutex);
-    history.finish(command, outcome, origin);
-    command.token = 0;
-    if (outcome == Outcome::applied && command.generation == generation.load() && !stopping) {
-      lastApplied = command.kind;
-      if (command.kind == Kind::volume) desiredVolume = static_cast<int>(command.value);
-      if (command.kind == Kind::mute) desiredMute = command.value != 0;
-      if (command.kind == Kind::rate) desiredRate = command.value;
-    }
-    if (!warning.empty() && !stopping && command.generation == generation.load()) {
-      // Resize and other successes cannot erase a warning before the UI polls.
-      if (warnings.size() == 128) {
-        warnings.pop_front();
-        ++missedWarnings;
+    {
+      std::lock_guard lock(mutex);
+      history.finish(command, outcome, origin);
+      command.token = 0;
+      if (outcome == Outcome::applied && command.generation == generation.load() && !stopping) {
+        lastApplied = command.kind;
+        if (command.kind == Kind::volume) desiredVolume = static_cast<int>(command.value);
+        if (command.kind == Kind::mute) desiredMute = command.value != 0;
+        if (command.kind == Kind::rate) desiredRate = command.value;
       }
-      warnings.push_back({std::move(warning), origin});
+      if (!warning.empty() && !stopping && command.generation == generation.load()) {
+        // Resize and other successes cannot erase a warning before the UI polls.
+        if (warnings.size() == 128) {
+          warnings.pop_front();
+          ++missedWarnings;
+        }
+        warnings.push_back({std::move(warning), origin});
+      }
     }
+    notifyStateChanged();
   }
   void finish() {
-    std::lock_guard lock(mutex);
-    if (stopping) {
-      snapshot.status = Status::stopped;
-      snapshot.position = 0;
+    {
+      std::lock_guard lock(mutex);
+      if (stopping) {
+        snapshot.status = Status::stopped;
+        snapshot.position = 0;
+      }
+      cancelPendingLocked();
+      audio.reset();
+      subtitles.reset();
+      navigation = {};
+      textTimeline.reset();
+      hasVideo = false;
+      rtxFlags = 0;
+      workerId = 0;
+      cleanupComplete = true;
     }
-    cancelPendingLocked();
-    audio.reset();
-    subtitles.reset();
-    navigation = {};
-    textTimeline.reset();
-    hasVideo = false;
-    rtxFlags = 0;
-    workerId = 0;
-    cleanupComplete = true;
+    notifyStateChanged();
   }
   void workerFailure(const wchar_t* message, diagnostic::Origin origin) noexcept {
     try {
-      std::lock_guard lock(mutex);
-      snapshot.status=Status::error;
-      snapshot.error=message;
-      snapshot.origin=origin;
-      diagnosticSink.publish(snapshot.origin);
+      {
+        std::lock_guard lock(mutex);
+        snapshot.status=Status::error;
+        snapshot.error=message;
+        snapshot.origin=origin;
+        diagnosticSink.publish(snapshot.origin);
+      }
+      notifyStateChanged();
     } catch (...) { debugCaughtBackendException("DirectShow failure report: "); }
   }
+};
+
+struct DormantSession {
+  std::wstring path;
+  HWND videoHost{nullptr};
+  double position{0.0};
+  double duration{0.0};
+  double rate{1.0};
+  int volume{70};
+  bool muted{false};
+  int activeAudioTrack{-1};
+  int activeSubtitleTrack{-1};
+  std::wstring externalSubtitlePath;
+  double subtitleDelay{0.0};
+  bool rtxRequested{false};
+  bool hasVideo{false};
+  HANDLE realReady{nullptr};
+  HANDLE realExtentSection{nullptr};
+  HWND realShell{nullptr};
+  directshow_detail::ActiveFormats formats{};
+  std::uint32_t rtxFlags{0};
+  std::unique_ptr<DormantStillPresenter> still;
+
+  void releaseSurfaceOwnershipWithoutWithdraw() noexcept {
+    still.reset();
+    realReady = nullptr;
+    realExtentSection = nullptr;
+    realShell = nullptr;
+  }
+
+  void withdrawRealSurface() noexcept {
+    still.reset();
+    if (realReady && realExtentSection) {
+      if (auto* ext = static_cast<volatile LONG*>(
+              MapViewOfFile(realExtentSection, FILE_MAP_WRITE, 0, 0, sizeof(LONG)))) {
+        ResetEvent(realReady);
+        InterlockedExchange(ext, 0);
+        UnmapViewOfFile(const_cast<LONG*>(ext));
+        notifyShellComposition(realShell);
+      }
+    }
+    realReady = nullptr;
+    realExtentSection = nullptr;
+    realShell = nullptr;
+  }
+
+  ~DormantSession() { withdrawRealSurface(); }
 };
 DWORD WINAPI worker(void *argument) noexcept {
   std::unique_ptr<std::shared_ptr<Shared>> incoming(static_cast<std::shared_ptr<Shared> *>(argument));
@@ -1097,10 +1592,76 @@ DWORD WINAPI worker(void *argument) noexcept {
     if (state->testStartupFailure.exchange(false)) throw E_FAIL;
 #endif
     std::unique_ptr<NativeGraph> graph;
+    std::unique_ptr<DormantSession> dormant;
     unsigned activeGeneration = 0;
     Snapshot snapshot;
     TrackList trackCache, subtitleCache;
     bool subtitlesChanged = false;
+    std::wstring openPath;
+    HWND openHost = nullptr;
+    std::wstring externalSubPath;
+    double externalSubDelay = 0.0;
+    ULONGLONG pausedSinceMs = 0;
+
+    auto cancelled = [&] {
+      if (state->stopping || activeGeneration != state->generation.load())
+        throw std::runtime_error("Media opening was cancelled.");
+    };
+
+    auto wakeDormant = [&](bool startPlaying, std::optional<double> overrideSeek) {
+      if (!dormant) return;
+      auto saved = std::move(dormant);
+      // Unbind the 1-frame still from the DirectComposition surface handle before
+      // MPCVR creates its composition swap chain, without ever dropping extent to 0.
+      saved->releaseSurfaceOwnershipWithoutWithdraw();
+      auto next = std::make_unique<NativeGraph>();
+      next->open(state->runtime, saved->path, saved->videoHost, cancelled, saved->hasVideo);
+      cancelled();
+      require(next->setVolume(saved->volume, saved->muted), L"Restore audio level");
+      if (saved->rate != 1.0 && !next->dvdInfo)
+        require(next->setRate(saved->rate), L"Restore playback rate");
+      if (saved->activeAudioTrack >= 0) {
+        try { next->audioTrack(saved->activeAudioTrack); } catch (...) {}
+      }
+      if (next->textTimeline) {
+        if (!saved->externalSubtitlePath.empty())
+          next->textTimeline->external(saved->externalSubtitlePath);
+        if (saved->subtitleDelay != 0.0)
+          next->textTimeline->delay(saved->subtitleDelay);
+        try { next->subtitleTrack(saved->activeSubtitleTrack); } catch (...) {}
+      }
+      const double resumePos = overrideSeek.value_or(saved->position);
+      if (next->seeking && resumePos > 0.0) {
+        const double clamped = saved->duration > 0.0
+            ? std::clamp(resumePos, 0.0, saved->duration)
+            : std::max(0.0, resumePos);
+        require(next->seek(clamped), L"Restore paused position");
+      }
+      if (startPlaying) {
+        require(next->control->Run(), L"Resume playback");
+      } else {
+        require(next->control->Pause(), L"Preroll resumed frame");
+        OAFilterState prerollState = State_Stopped;
+        next->control->GetState(500, &prerollState);
+      }
+      cancelled();
+      if (saved->rtxRequested) next->refreshRtx(true);
+      trackCache = updatedTracks(trackCache, next->audioTracks());
+      subtitlesChanged = true;
+      {
+        std::lock_guard lock(state->mutex);
+        state->hasVideo = static_cast<bool>(next->renderer);
+      }
+      openPath = saved->path;
+      openHost = saved->videoHost;
+      externalSubPath = saved->externalSubtitlePath;
+      externalSubDelay = saved->subtitleDelay;
+      snapshot.position = resumePos;
+      snapshot.status = startPlaying ? Status::playing : Status::paused;
+      pausedSinceMs = startPlaying ? 0 : GetTickCount64();
+      graph = std::move(next);
+    };
+
     while (!state->stopping) {
       std::deque<Command> commands;
       struct BatchGuard {
@@ -1127,10 +1688,12 @@ DWORD WINAPI worker(void *argument) noexcept {
         if (command.kind == Kind::testSilentGraph && command.generation == state->generation.load()) {
           // An inert graph exercises the real savePng audio-only refusal and
           // subsequent silent volume and resize handlers without a renderer.
+          dormant.reset();
           activeGeneration = command.generation;
           graph = std::make_unique<NativeGraph>();
           snapshot = {};
           snapshot.status = Status::paused;
+          pausedSinceMs = 0;
           state->complete(command, Outcome::applied);
           continue;
         }
@@ -1151,18 +1714,20 @@ DWORD WINAPI worker(void *argument) noexcept {
 #endif
         try {
           if (command.kind == Kind::open) {
+            dormant.reset();
             graph.reset();
             trackCache.reset();
             subtitleCache.reset();
+            externalSubPath.clear();
+            externalSubDelay = 0.0;
+            pausedSinceMs = 0;
+            openPath = command.text;
+            openHost = command.video;
             activeGeneration = command.generation;
             snapshot = {};
             snapshot.path = command.text;
             snapshot.title = std::filesystem::path(command.text).filename().wstring();
             snapshot.status = Status::opening;
-            auto cancelled = [&] {
-              if (state->stopping || activeGeneration != state->generation.load())
-                throw std::runtime_error("Media opening was cancelled.");
-            };
             auto next = std::make_unique<NativeGraph>();
             next->open(state->runtime, command.text, command.video, cancelled);
             cancelled();
@@ -1192,7 +1757,97 @@ DWORD WINAPI worker(void *argument) noexcept {
               state->hasVideo = static_cast<bool>(next->renderer);
             }
             graph = std::move(next);
+          } else if (dormant && !graph) {
+            // Serve non-decoding updates directly while keeping the decoder pool
+            // retired, and transparently wake at exact PTS on play/seek/scrub/track.
+            switch (command.kind) {
+            case Kind::pause:
+              break;
+            case Kind::volume:
+              dormant->volume = static_cast<int>(command.value);
+              snapshot.volume = dormant->volume;
+              break;
+            case Kind::mute:
+              dormant->muted = command.value != 0;
+              snapshot.muted = dormant->muted;
+              break;
+            case Kind::resize:
+              // DirectComposition stretches the retained still surface automatically.
+              break;
+            case Kind::stop:
+              dormant.reset();
+              snapshot.status = Status::stopped;
+              snapshot.position = 0;
+              break;
+            case Kind::play:
+              wakeDormant(true, std::nullopt);
+              break;
+            case Kind::preview:
+            case Kind::seek: {
+              const double target = std::min(
+                  command.value, snapshot.duration > 0 ? snapshot.duration : command.value);
+              wakeDormant(false, target);
+              break;
+            }
+            case Kind::rate:
+              wakeDormant(false, std::nullopt);
+              require(graph->setRate(command.value), L"Set playback rate");
+              snapshot.rate = command.value;
+              break;
+            case Kind::audio:
+              wakeDormant(false, std::nullopt);
+              graph->audioTrack(static_cast<int>(command.value));
+              trackCache = updatedTracks(trackCache, graph->audioTracks());
+              break;
+            case Kind::subtitle:
+              wakeDormant(false, std::nullopt);
+              graph->subtitleTrack(static_cast<int>(command.value));
+              subtitlesChanged = true;
+              break;
+            case Kind::subtitleFile:
+              wakeDormant(false, std::nullopt);
+              if (!graph->textTimeline || !graph->textTimeline->external(command.text))
+                throw std::runtime_error("The subtitle file has no readable SRT, WebVTT or ASS text cues.");
+              externalSubPath = command.text;
+              subtitlesChanged = true;
+              break;
+            case Kind::subtitleDelay:
+              wakeDormant(false, std::nullopt);
+              if (!graph->textTimeline) throw std::runtime_error("Subtitle timing is unavailable.");
+              graph->textTimeline->delay(command.value);
+              externalSubDelay = command.value;
+              break;
+            case Kind::snapshot:
+              wakeDormant(false, std::nullopt);
+              graph->savePng(command.text);
+              break;
+            case Kind::rtx:
+              wakeDormant(false, std::nullopt);
+              if (!graph->refreshRtx(command.value != 0))
+                throw std::runtime_error("RTX Video Super Resolution is unavailable for this video or display.");
+              break;
+            case Kind::navigation:
+            case Kind::chapter:
+              wakeDormant(false, std::nullopt);
+              if (command.kind == Kind::navigation)
+                require(graph->selectNavigation(command.navigation, static_cast<int>(command.value),
+                                                command.title), L"Select DVD navigation");
+              else
+                require(graph->chapter(static_cast<int>(command.value)), L"Change DVD chapter");
+              break;
+#ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
+            case Kind::testHold:
+            case Kind::testSilentGraph:
+              break;
+#endif
+            case Kind::open:
+              break;
+            }
           } else if (graph) {
+            if (command.kind != Kind::volume && command.kind != Kind::mute &&
+                command.kind != Kind::resize) {
+              pausedSinceMs = 0;
+            }
             switch (command.kind) {
             case Kind::play:
               if (graph->ended && !graph->dvdInfo)
@@ -1234,11 +1889,13 @@ DWORD WINAPI worker(void *argument) noexcept {
             case Kind::subtitleFile:
               if (!graph->textTimeline || !graph->textTimeline->external(command.text))
                 throw std::runtime_error("The subtitle file has no readable SRT, WebVTT or ASS text cues.");
+              externalSubPath = command.text;
               subtitlesChanged = true;
               break;
             case Kind::subtitleDelay:
               if (!graph->textTimeline) throw std::runtime_error("Subtitle timing is unavailable.");
               graph->textTimeline->delay(command.value);
+              externalSubDelay = command.value;
               break;
             case Kind::navigation:
               require(graph->selectNavigation(command.navigation, static_cast<int>(command.value),
@@ -1272,17 +1929,19 @@ DWORD WINAPI worker(void *argument) noexcept {
           state->complete(command, Outcome::applied);
         } catch (const std::exception &failure) {
           if (activeGeneration != state->generation.load() || state->stopping) {
+            dormant.reset();
             graph.reset();
             state->complete(command, Outcome::cancelled);
             continue;
           }
-          if (graph && command.kind != Kind::open) {
+          if ((graph || dormant) && command.kind != Kind::open) {
             // A rejected control leaves the graph alive. The next poll still
             // reports its true transport state and any separate EC_ERRORABORT.
             auto origin = failureOrigin(failure,MEDIA_ORIGIN(transportRejected)).warning(diagnostic::Cause::transportRejected);
             state->diagnosticSink.publish(origin, diagnostic::Publication::command);
             state->complete(command, Outcome::failed, origin, widen(failure.what()));
           } else {
+            dormant.reset();
             graph.reset();
             snapshot.status = Status::error;
             snapshot.error = widen(failure.what());
@@ -1308,8 +1967,76 @@ DWORD WINAPI worker(void *argument) noexcept {
             graph->sampleFormats();
             graph->refreshRtx();
           }
-          state->publish(activeGeneration, snapshot, trackCache, graph->formats, graph->rtxFlags);
+          // BUG-047: After 120s continuously paused on seekable non-DVD media,
+          // retire the LAV/MPCVR decoder pool while retaining the last displayed
+          // frame on the DirectComposition surface and exact PTS for instant wake.
+          if (snapshot.status == Status::paused && !graph->dvdInfo && !graph->ended &&
+              graph->seeking && snapshot.duration > 0.0 && !openPath.empty() &&
+              (graph->compositionProxy || !graph->renderer)) {
+            const auto now = GetTickCount64();
+            if (!pausedSinceMs) {
+              pausedSinceMs = now;
+            } else if (now - pausedSinceMs >= directshow_detail::pausedDwellRetireMs) {
+              const bool hadVideo = static_cast<bool>(graph->renderer);
+              std::optional<CapturedFrame> stillFrame;
+              if (hadVideo) stillFrame = graph->captureDisplayedImage();
+              if (!hadVideo || stillFrame) {
+                auto session = std::make_unique<DormantSession>();
+                session->path = openPath;
+                session->videoHost = openHost;
+                session->position = snapshot.position;
+                session->duration = snapshot.duration;
+                session->rate = snapshot.rate;
+                session->volume = snapshot.volume;
+                session->muted = snapshot.muted;
+                if (trackCache) {
+                  for (const auto& tr : *trackCache) {
+                    if (tr.selected) { session->activeAudioTrack = tr.id; break; }
+                  }
+                }
+                if (graph->textTimeline)
+                  session->activeSubtitleTrack = graph->textTimeline->selection().first;
+                session->externalSubtitlePath = externalSubPath;
+                session->subtitleDelay = externalSubDelay;
+                session->rtxRequested = (graph->rtxFlags & rtx::requested) != 0;
+                session->hasVideo = hadVideo;
+                session->formats = graph->formats;
+                session->rtxFlags = graph->rtxFlags;
+                HANDLE surfaceHandle = nullptr;
+                if (graph->compositionProxy) {
+                  surfaceHandle = graph->compositionProxy->realSurface;
+                  session->realReady = graph->compositionProxy->realReady;
+                  session->realExtentSection = graph->compositionProxy->realExtentSection;
+                  session->realShell = graph->compositionProxy->realShell;
+                  graph->compositionProxy->suppressWithdraw = true;
+                }
+                // Release LAV Splitter, LAV Video, LAV Audio, MPCVR & D3D11VA DPB.
+                graph.reset();
+                bool presented = !hadVideo;
+                if (hadVideo && stillFrame && surfaceHandle) {
+                  session->still = std::make_unique<DormantStillPresenter>();
+                  presented = session->still->present(surfaceHandle, *stillFrame);
+                }
+                dormant = std::move(session);
+                if (!presented) {
+                  // Fail closed: immediately restore live graph if still presentation failed.
+                  wakeDormant(false, std::nullopt);
+                }
+              } else {
+                pausedSinceMs = now;
+              }
+            }
+          } else {
+            pausedSinceMs = 0;
+          }
+
+          if (graph) {
+            state->publish(activeGeneration, snapshot, trackCache, graph->formats, graph->rtxFlags);
+          } else if (dormant) {
+            state->publish(activeGeneration, snapshot, trackCache, dormant->formats, dormant->rtxFlags);
+          }
         } catch (const std::exception &failure) {
+          dormant.reset();
           graph.reset();
           snapshot.status = Status::error;
           snapshot.error = widen(failure.what());
@@ -1318,12 +2045,15 @@ DWORD WINAPI worker(void *argument) noexcept {
           state->publishNavigation(activeGeneration, {}, {});
           state->publish(activeGeneration, snapshot);
         }
-      } else if (activeGeneration)
+      } else if (dormant && activeGeneration) {
+        state->publish(activeGeneration, snapshot, trackCache, dormant->formats, dormant->rtxFlags);
+      } else if (activeGeneration) {
         state->publish(activeGeneration, snapshot);
+      }
       if (state->stopping)
         break;
       DWORD timeout = graph ? (snapshot.status == Status::playing ? 100 : 500) : INFINITE;
-      HANDLE wake = state->wake;
+      HANDLE wake = state->wake.get();
       if (MsgWaitForMultipleObjects(1, &wake, FALSE, timeout, QS_ALLINPUT)==WAIT_FAILED)
         throw std::runtime_error("The native media worker wait failed.");
       MSG message{};
@@ -1334,6 +2064,7 @@ DWORD WINAPI worker(void *argument) noexcept {
         }
       }
     }
+    dormant.reset();
     graph.reset();
   } catch (...) {
     debugCaughtBackendException("DirectShow worker: ");
@@ -1343,11 +2074,12 @@ DWORD WINAPI worker(void *argument) noexcept {
 }
 
 class DirectShowBackend final : public Backend {
-  static constexpr DWORD shutdownBudgetMs = 8000;
+  static constexpr DWORD shutdownBudgetMs = static_cast<DWORD>(directshow_detail::RetirementQuarantine::defaultBudgetMs);
   std::shared_ptr<Shared> state_;
   HANDLE thread_ = nullptr;
   bool shuttingDown_ = false;
   std::optional<ULONGLONG> retirementStarted_;
+  directshow_detail::RetirementQuarantine quarantine_;
   bool waitForWorker(DWORD waitMs) const {
     // The graph's apartment may send synchronous window messages to this thread
     // during Stop or detach. Service those without dispatching queued UI work.
@@ -1367,10 +2099,12 @@ class DirectShowBackend final : public Backend {
   void requestStop() noexcept {
     if (retirementStarted_)
       return;
-    retirementStarted_ = GetTickCount64();
+    const auto now = GetTickCount64();
+    retirementStarted_ = now;
+    quarantine_.beginRetirement(now, shutdownBudgetMs);
     state_->stopping = true;
     ++state_->generation;
-    SetEvent(state_->wake);
+    SetEvent(state_->wake.get());
     // Drop pending path buffers and finish their tokens even if a filter is
     // blocked. A batch already owned by the worker keeps its own BatchGuard.
     // Never wait on the graph thread here. finish() handles any contention.
@@ -1403,7 +2137,8 @@ class DirectShowBackend final : public Backend {
     return true;
   }
   CommandAdmission pushLocked(Command command) {
-    if (shuttingDown_ || state_->stopping || !thread_ || state_->cleanupComplete)
+    if (shuttingDown_ || state_->stopping || !thread_ || state_->cleanupComplete ||
+        !quarantine_.canAdmitNewPipeline())
       return {};
     command.generation = state_->generation.load();
     command.token = state_->nextToken + 1;
@@ -1411,7 +2146,7 @@ class DirectShowBackend final : public Backend {
     if (!directshow_detail::enqueueCommand(state_->commands, std::move(command), &state_->geometry, &replaced))
       return {Admission::busy, state_->generation.load()};
     if (replaced.token) state_->history.finish(replaced, Outcome::superseded);
-    SetEvent(state_->wake);
+    SetEvent(state_->wake.get());
     return {Admission::queued, state_->generation.load(), ++state_->nextToken};
   }
   CommandAdmission push(Command command) {
@@ -1421,7 +2156,16 @@ class DirectShowBackend final : public Backend {
 
 public:
   explicit DirectShowBackend(const std::filesystem::path &runtime)
-      : state_(std::make_shared<Shared>(runtime)) {}
+      : state_(std::make_shared<Shared>(runtime)) {
+    quarantine_.setOverdueCallback([weak = std::weak_ptr<Shared>(state_)](
+                                       const directshow_detail::OverdueRetirementNotice&) {
+      if (auto shared = weak.lock()) {
+        auto origin = MEDIA_ORIGIN(retirement);
+        shared->diagnosticSink.publish(origin);
+        shared->notifyStateChanged();
+      }
+    });
+  }
   ~DirectShowBackend() override {
     shutdown();
     if (thread_) {
@@ -1430,11 +2174,21 @@ public:
       shuttingDown_ = true;
       directshow_detail::joinWorker(thread_, [this] { return waitForWorker(INFINITE); });
       CloseHandle(thread_);
+      quarantine_.poll(GetTickCount64(), true);
+      quarantine_.resetAfterJoin();
     }
   }
   void setDiagnosticSink(diagnostic::Sink sink) override {
     Backend::setDiagnosticSink(sink);
     state_->diagnosticSink=std::move(sink);
+  }
+  void setStateChangedCallback(StateChangedCallback callback) override {
+    Backend::setStateChangedCallback(callback);
+    std::lock_guard lock(state_->mutex);
+    state_->stateChanged = std::move(callback);
+  }
+  std::optional<directshow_detail::OverdueRetirementNotice> overdueNotice() const {
+    return quarantine_.activeNotice();
   }
   const wchar_t *id() const override { return L"directshow"; }
   const wchar_t *name() const override { return L"DirectShow (experimental)"; }
@@ -1446,12 +2200,16 @@ public:
   bool open(const std::wstring &path, HWND video, HWND, std::wstring &error) override {
     error.clear();
     openingOrigin_ = {};
-    if (retirementStarted_) {
+    if (retirementStarted_ || !quarantine_.canAdmitNewPipeline()) {
       if (requestCooperativeRetirement() != BackendRetirement::useShutdown) {
         error = L"The previous graph has not finished cleanup; this backend cannot be reused.";
         return false;
       }
       shutdown();
+      if (!quarantine_.canAdmitNewPipeline()) {
+        error = L"The previous graph has not finished cleanup; this backend cannot be reused.";
+        return false;
+      }
     }
     if (shuttingDown_ || !IsWindow(video)) {
       error = L"A valid video host is required.";
@@ -1500,7 +2258,7 @@ public:
       state_->commands.push_back({Kind::open, path, 0, 0, 0, video, generation});
       state_->commands.back().token = ++state_->nextToken;
     }
-    SetEvent(state_->wake);
+    SetEvent(state_->wake.get());
     return true;
   }
   Snapshot poll() override {
@@ -1686,15 +2444,22 @@ public:
   BackendRetirement requestCooperativeRetirement() noexcept override {
     if (shuttingDown_)
       return BackendRetirement::pending;
-    if (!thread_ || WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0)
+    if (!thread_ || WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0) {
+      quarantine_.poll(GetTickCount64(), true);
       return BackendRetirement::useShutdown;
+    }
     requestStop();
-    return GetTickCount64() - *retirementStarted_ >= shutdownBudgetMs
+    const auto phase = quarantine_.poll(GetTickCount64(), false);
+    return phase == directshow_detail::RetirementPhase::overdue
         ? BackendRetirement::overdue : BackendRetirement::pending;
   }
   void shutdown() override {
-    if (!thread_)
+    if (!thread_) {
+      quarantine_.poll(GetTickCount64(), true);
+      quarantine_.resetAfterJoin();
+      retirementStarted_.reset();
       return;
+    }
     if (shuttingDown_) return;
     shuttingDown_ = true;
     struct Reset { bool& value; ~Reset() { value=false; } } reset{shuttingDown_};
@@ -1702,6 +2467,7 @@ public:
     const auto elapsed = GetTickCount64() - *retirementStarted_;
     const DWORD remaining = elapsed < shutdownBudgetMs ? shutdownBudgetMs - static_cast<DWORD>(elapsed) : 0;
     if (!waitForWorker(remaining)) {
+      quarantine_.poll(GetTickCount64(), false);
       state_->workerFailure(L"Waiting for the previous native graph to finish cleanup.",MEDIA_ORIGIN(retirement));
       return;
     }
@@ -1712,6 +2478,9 @@ public:
     }
     CloseHandle(std::exchange(thread_, nullptr));
     retirementStarted_.reset();
+    quarantine_.poll(GetTickCount64(), true);
+    quarantine_.resetAfterJoin();
+    state_->notifyStateChanged();
   }
 };
 } // namespace
@@ -1746,6 +2515,12 @@ std::shared_ptr<const bitmap_subtitles::Picture> directShowBitmapAt(
     const Backend& backend, double seconds, std::uint64_t current) {
   if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
     if (const auto timeline = player->subtitles()) return timeline->bitmapAt(seconds, current);
+  return {};
+}
+std::optional<directshow_detail::OverdueRetirementNotice> directShowOverdueNotice(
+    const Backend& backend) {
+  if (const auto* player = dynamic_cast<const DirectShowBackend*>(&backend))
+    return player->overdueNotice();
   return {};
 }
 #ifdef FLUENTMEDIA_DIRECTSHOW_TEST_HOOKS
